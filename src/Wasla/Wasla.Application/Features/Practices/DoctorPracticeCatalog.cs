@@ -266,15 +266,23 @@ internal sealed class UpdateDoctorPracticeSegmentCommandHandler(IWaslaDataStore 
             return Result<DoctorPracticeSegmentResponse>.Fail(supplied.Errors);
         }
 
-        if (request.Priority != segment.Priority || request.ReservedDailyQuota != segment.ReservedDailyQuota || request.QuotaReleaseBeforeMinutes != segment.QuotaReleaseBeforeMinutes)
+        var priority = request.Priority;
+        var quota = request.ReservedDailyQuota;
+        var release = request.QuotaReleaseBeforeMinutes;
+        if (priority != segment.Priority || quota != segment.ReservedDailyQuota || release != segment.QuotaReleaseBeforeMinutes)
         {
             var advanced = await subscriptions.EvaluateForPracticeAsync(access.Value.Practice.DoctorId, access.Value.Practice.Id, "ADVANCED_SEGMENTS_PRIORITY_QUOTA",
                 Wasla.Domain.Subscriptions.FeatureAccessLevel.Full, cancellationToken);
-            if (advanced.IsFailure) return Result<DoctorPracticeSegmentResponse>.Fail(advanced.Errors);
+            if (advanced.IsFailure)
+            {
+                if (priority != 0 || quota.HasValue || release.HasValue)
+                    return Result<DoctorPracticeSegmentResponse>.Fail(advanced.Errors);
+                // A basic payload can omit advanced fields even when settings are saved.
+                (priority, quota, release) = (segment.Priority, segment.ReservedDailyQuota, segment.QuotaReleaseBeforeMinutes);
+            }
         }
         var updated = segment.Update(
-            request.NameAr, request.NameEn, request.Priority, request.ReservedDailyQuota,
-            request.QuotaReleaseBeforeMinutes, request.IsActive, access.Value.ActorId);
+            request.NameAr, request.NameEn, priority, quota, release, request.IsActive, access.Value.ActorId);
         if (updated.IsFailure)
         {
             return Result<DoctorPracticeSegmentResponse>.Fail(updated.Errors);

@@ -2,7 +2,11 @@ using System.Linq.Expressions;
 
 namespace Wasla.Application.Features.Subscriptions;
 
-public sealed record SubscriptionReadWindow(string FeatureCode, DateTime? StartsAtUtc, DateTime EndsAtUtc, Guid? PracticeId = null, Guid? SubscriptionId = null, bool Current = false, Wasla.Domain.Subscriptions.FeatureAccessLevel AccessLevel = Wasla.Domain.Subscriptions.FeatureAccessLevel.ReadOnly);
+public sealed record SubscriptionReadWindow(string FeatureCode, DateTime? StartsAtUtc, DateTime EndsAtUtc, Guid? PracticeId = null, Guid? SubscriptionId = null, bool Current = false, Wasla.Domain.Subscriptions.FeatureAccessLevel AccessLevel = Wasla.Domain.Subscriptions.FeatureAccessLevel.ReadOnly,
+    Guid? AllocationId = null, Guid? AddOnPeriodId = null)
+{
+    public bool Contains(DateTime utc) => (StartsAtUtc is null || StartsAtUtc <= utc) && utc < EndsAtUtc;
+}
 public sealed record SubscriptionReadScope(bool CurrentEntitlement, IReadOnlyList<SubscriptionReadWindow> Windows, IReadOnlyList<Guid>? CurrentPracticeIds = null)
 {
     public bool HasAccess => CurrentEntitlement || Windows.Count != 0 || CurrentPracticeIds?.Count > 0;

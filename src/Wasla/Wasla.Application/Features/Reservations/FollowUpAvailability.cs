@@ -1,5 +1,6 @@
 using BuildingBlock.Domain.Results;
 using Wasla.Application.Features.PublicDiscovery;
+using Wasla.Application.Features.Subscriptions;
 using Wasla.Domain.Clinical;
 using Wasla.Domain.Common;
 using Wasla.Domain.Practices;
@@ -32,6 +33,9 @@ internal sealed partial class ReservationApplicationService
         var doctorUser = doctor is null ? null : await dataStore.FindUserByIdAsync(doctor.ApplicationUserId, ct);
         if (doctor?.ApprovalStatus != DoctorApprovalStatus.Approved || doctorUser is not { IsActive: true })
             return Result<IReadOnlyDictionary<DateOnly, IReadOnlyList<ReservationAvailableSlotResponse>>>.Fail(FollowUpErrors.InvalidDoctor);
+        var entitled = await subscriptionEntitlements.EvaluateForPracticeAsync(practice.DoctorId, practiceId,
+            channel == ReservationAvailabilityChannel.Patient ? "ONLINE_BOOKING" : "RESERVATION_MANAGEMENT", Wasla.Domain.Subscriptions.FeatureAccessLevel.Full, ct);
+        if (entitled.IsFailure) return Result<IReadOnlyDictionary<DateOnly, IReadOnlyList<ReservationAvailableSlotResponse>>>.Fail(entitled.Errors);
         var today = await followUp.TodayAsync(practiceId, ct);
         var scope = eligibility.ValidateScope(targetPatientId, practiceId, practice.DoctorId);
         if (scope.IsFailure) return Result<IReadOnlyDictionary<DateOnly, IReadOnlyList<ReservationAvailableSlotResponse>>>.Fail(scope.Errors);
@@ -52,6 +56,7 @@ internal sealed partial class ReservationApplicationService
         var followUpTypes = visitTypes.Where(v => v.IsActive && v.Type == DoctorPracticeVisitTypeCode.FollowUp).Select(v => v.Id).ToHashSet();
         var pricedSegments = prices.Where(p => followUpTypes.Contains(p.VisitTypeId)).Select(p => p.SegmentId).ToHashSet();
         var activeSegments = segments.Where(s => s.IsActive).ToArray();
+        var advancedScheduling = await subscriptionEntitlements.AdvancedSchedulingAsync(practice.DoctorId, practiceId, ct);
         var zone = TimeZoneInfo.FindSystemTimeZoneById(configuration.TimeZoneId);
         var now = new DateTimeOffset(EnsureUtc(clock.UtcNow));
         var localNow = TimeZoneInfo.ConvertTime(now, zone);
@@ -66,10 +71,10 @@ internal sealed partial class ReservationApplicationService
             var day = occupancy.GetValueOrDefault((practiceId, date), PracticeOccupancySnapshot.Empty);
             var capacity = configuration.EffectiveDailyCapacity(generated.Length);
             var protectedCapacity = activeSegments.Where(s => !s.IsDefault).Sum(s => s.ProtectedCapacity(
-                day.SegmentReservationCounts.GetValueOrDefault(s.Id), date, effective, now, zone));
+                day.SegmentReservationCounts.GetValueOrDefault(s.Id), date, effective, now, zone, advancedScheduling));
             var general = Math.Max(0, capacity - day.TotalReservations - protectedCapacity);
             var canChooseSegment = activeSegments.Any(s => pricedSegments.Contains(s.Id) &&
-                (general > 0 || s.ProtectedCapacity(day.SegmentReservationCounts.GetValueOrDefault(s.Id), date, effective, now, zone) > 0));
+                (general > 0 || s.ProtectedCapacity(day.SegmentReservationCounts.GetValueOrDefault(s.Id), date, effective, now, zone, advancedScheduling) > 0));
             var blocked = hasFutureConsultation || conflicts.Any(c => c.DoctorPracticeId == practiceId && c.BusinessDate == date &&
                 c.Status is ReservationStatus.Active or ReservationStatus.NoShow);
             result[date] = blocked || !canChooseSegment || day.TotalReservations >= capacity ? [] : generated.Where(slot =>

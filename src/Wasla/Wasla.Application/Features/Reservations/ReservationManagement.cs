@@ -15,6 +15,7 @@ using Wasla.Application.Email;
 using Wasla.Application.Features.Doctors;
 using Wasla.Application.Features.Practices;
 using Wasla.Application.Features.PublicDiscovery;
+using Wasla.Application.Features.Subscriptions;
 using Wasla.Application.Persistence;
 using Wasla.Domain.Common;
 using Wasla.Domain.Doctors;
@@ -803,6 +804,7 @@ internal sealed partial class ReservationApplicationService(
             if (eligibilityAccess.IsFailure) return Result<ReservationDetailsResponse>.Fail(eligibilityAccess.Errors);
         }
 
+        var advancedScheduling = await subscriptionEntitlements.AdvancedSchedulingAsync(doctor.Id, practiceId, cancellationToken);
         var conflicts = await ValidateCapacityAndConflictsAsync(
             patientId,
             doctor.Id,
@@ -812,7 +814,7 @@ internal sealed partial class ReservationApplicationService(
             slot.Value,
             configuration,
             excludingReservationId: null,
-            cancellationToken);
+            cancellationToken, advancedScheduling);
         if (conflicts.IsFailure)
         {
             return Result<ReservationDetailsResponse>.Fail(conflicts.Errors);
@@ -842,7 +844,7 @@ internal sealed partial class ReservationApplicationService(
             slot.Value.DurationMinutes,
             segment.NameAr,
             segment.NameEn,
-            segment.Priority,
+            segment.EffectivePriority(advancedScheduling),
             visitType.Type.ToString(),
             visitType.NameAr,
             visitType.NameEn,
@@ -1488,8 +1490,19 @@ internal sealed partial class ReservationApplicationService(
                 ReservationErrors.OnlineBookingDisabled);
         }
 
+        if (channel == ReservationAvailabilityChannel.Patient &&
+            (await subscriptionEntitlements.EvaluateForPracticeAsync(practice.DoctorId, practiceId, "ONLINE_BOOKING",
+                Wasla.Domain.Subscriptions.FeatureAccessLevel.Full, cancellationToken)).IsFailure)
+            return Result<IReadOnlyList<ReservationAvailableDateResponse>>.Fail(ReservationErrors.OnlineBookingDisabled);
+        var advanced = await subscriptionEntitlements.AdvancedSchedulingAsync(practice.DoctorId, practiceId, cancellationToken);
+        var segments = advanced ? await dataStore.ListDoctorPracticeSegmentsAsync(practiceId, cancellationToken) : [];
+        var prices = advanced ? await dataStore.ListDoctorPracticePricesAsync(practiceId, cancellationToken) : [];
+        var visitTypes = advanced ? await dataStore.ListDoctorPracticeVisitTypesAsync(practiceId, cancellationToken) : [];
+        var consultationTypes = visitTypes.Where(v => v.IsActive && v.Type == DoctorPracticeVisitTypeCode.NewConsultation).Select(v => v.Id).ToHashSet();
+        var priced = prices.Where(p => consultationTypes.Contains(p.VisitTypeId)).Select(p => p.SegmentId).ToHashSet();
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById(configuration.TimeZoneId);
-        var localNow = TimeZoneInfo.ConvertTime(new DateTimeOffset(EnsureUtc(clock.UtcNow)), timeZone);
+        var now = new DateTimeOffset(EnsureUtc(clock.UtcNow));
+        var localNow = TimeZoneInfo.ConvertTime(now, timeZone);
         var today = DateOnly.FromDateTime(localNow.DateTime);
         var through = today.AddDays(ReservationPolicy.MaximumAdvanceBookingDays - 1);
         var periods = await dataStore.ListDoctorPracticeSchedulePeriodsAsync(practiceId, cancellationToken);
@@ -1504,6 +1517,15 @@ internal sealed partial class ReservationApplicationService(
             var hasFutureSlot = generated.Any(time =>
                 (date != today || time > TimeOnly.FromDateTime(localNow.DateTime)) &&
                 !snapshot.OccupiedSlots.Contains(time));
+            if (advanced && hasFutureSlot)
+            {
+                var effective = DoctorPracticeAvailabilityCalculator.GetEffectiveWorkingPeriods(date, periods, exceptions);
+                var protectedUnused = segments.Where(s => !s.IsDefault).Sum(s => s.ProtectedCapacity(
+                    snapshot.SegmentReservationCounts.GetValueOrDefault(s.Id), date, effective, now, timeZone));
+                if (capacity - snapshot.TotalReservations <= protectedUnused)
+                    hasFutureSlot = segments.Any(s => priced.Contains(s.Id) && s.ProtectedCapacity(
+                        snapshot.SegmentReservationCounts.GetValueOrDefault(s.Id), date, effective, now, timeZone) > 0);
+            }
             response.Add(new ReservationAvailableDateResponse(
                 date, hasFutureSlot && snapshot.TotalReservations < capacity));
         }
@@ -1555,6 +1577,8 @@ internal sealed partial class ReservationApplicationService(
             return Result<IReadOnlyList<ReservationAvailableSlotResponse>>.Fail(
                 ReservationErrors.BookingHorizonExceeded);
         }
+        if (!dates.Value.Any(item => item.Date == date && item.IsAvailable))
+            return Result<IReadOnlyList<ReservationAvailableSlotResponse>>.Ok([]);
 
         var configuration = await dataStore.FindDoctorPracticeConfigurationAsync(practiceId, cancellationToken);
         var periods = await dataStore.ListDoctorPracticeSchedulePeriodsAsync(practiceId, cancellationToken);
@@ -1666,6 +1690,7 @@ internal sealed partial class ReservationApplicationService(
             reservation.PatientId, today, through, reservation.Id, cancellationToken);
         var segments = await dataStore.ListDoctorPracticeSegmentsAsync(practiceId, cancellationToken);
         var activeSegments = segments.Where(item => item.IsActive).ToArray();
+        var advancedScheduling = await subscriptionEntitlements.AdvancedSchedulingAsync(reservation.DoctorId, practiceId, cancellationToken);
         var hasOtherFutureConsultation = conflicts.Any(item =>
             item.Status == ReservationStatus.Active && item.DoctorId == reservation.DoctorId &&
             item.ScheduledStartUtc > clock.UtcNow &&
@@ -1700,14 +1725,14 @@ internal sealed partial class ReservationApplicationService(
                     date,
                     effective,
                     new DateTimeOffset(EnsureUtc(clock.UtcNow)),
-                    timeZone));
+                    timeZone, advancedScheduling));
             var generalRemaining = Math.Max(0, dailyCapacity - occupiedCount - protectedUnused);
             var selectedProtected = segment.ProtectedCapacity(
                 segmentCounts.GetValueOrDefault(segment.Id),
                 date,
                 effective,
                 new DateTimeOffset(EnsureUtc(clock.UtcNow)),
-                timeZone);
+                timeZone, advancedScheduling);
             var capacityAvailable = occupiedCount < dailyCapacity &&
                                     (selectedProtected > 0 || generalRemaining > 0);
             var dateBlocked = hasOtherFutureConsultation || conflicts.Any(item =>
@@ -1791,6 +1816,8 @@ internal sealed partial class ReservationApplicationService(
             (practiceId, date), PracticeOccupancySnapshot.Empty);
         var now = new DateTimeOffset(EnsureUtc(clock.UtcNow));
         var activeSegments = segments.Where(item => item.IsActive).ToArray();
+        var practice = await dataStore.FindDoctorPracticeAsync(practiceId, cancellationToken);
+        var advancedScheduling = practice is not null && await subscriptionEntitlements.AdvancedSchedulingAsync(practice.DoctorId, practiceId, cancellationToken);
         var protectedCapacity = activeSegments
             .Where(item => !item.IsDefault)
             .Sum(item => item.ProtectedCapacity(
@@ -1798,7 +1825,7 @@ internal sealed partial class ReservationApplicationService(
                 date,
                 effectivePeriods,
                 now,
-                timeZone));
+                timeZone, advancedScheduling));
         var generalRemaining = Math.Max(
             0,
             effectiveCapacity - dayOccupancy.TotalReservations - protectedCapacity);
@@ -1809,7 +1836,7 @@ internal sealed partial class ReservationApplicationService(
             .ToHashSet();
         var result = activeSegments
             .Where(segment =>
-                segment.ReservedDailyQuota.HasValue &&
+                advancedScheduling && segment.ReservedDailyQuota.HasValue &&
                 segment.ProtectedCapacity(
                     dayOccupancy.SegmentReservationCounts.GetValueOrDefault(segment.Id),
                     date,
@@ -1817,11 +1844,13 @@ internal sealed partial class ReservationApplicationService(
                     now,
                     timeZone) > 0 ||
                 generalRemaining > 0)
+            .OrderByDescending(segment => segment.EffectivePriority(advancedScheduling))
+            .ThenBy(segment => segment.NameAr)
             .Select(segment => new ReservationBookingSegmentOptionResponse(
                 segment.Id,
                 segment.NameAr,
                 segment.NameEn,
-                segment.Priority,
+                segment.EffectivePriority(advancedScheduling),
                 prices.Where(price => price.SegmentId == segment.Id && consultationIds.Contains(price.VisitTypeId))
                     .Join(visitTypes, price => price.VisitTypeId, visitType => visitType.Id,
                         (price, visitType) => new ReservationBookingPriceResponse(
@@ -1953,7 +1982,8 @@ internal sealed partial class ReservationApplicationService(
         ResolvedReservationSlot slot,
         DoctorPracticeConfiguration configuration,
         Guid? excludingReservationId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool? advancedScheduling = null)
     {
         var snapshot = await dataStore.GetReservationConflictSnapshotAsync(
             patientId,
@@ -1998,6 +2028,7 @@ internal sealed partial class ReservationApplicationService(
 
         var segments = await dataStore.ListDoctorPracticeSegmentsAsync(practiceId, cancellationToken);
         var now = new DateTimeOffset(EnsureUtc(clock.UtcNow));
+        var advanced = advancedScheduling ?? await subscriptionEntitlements.AdvancedSchedulingAsync(doctorId, practiceId, cancellationToken);
         var protectedUnused = segments
             .Where(item => item.IsActive && !item.IsDefault)
             .Sum(item => item.ProtectedCapacity(
@@ -2005,7 +2036,7 @@ internal sealed partial class ReservationApplicationService(
                 businessDate,
                 slot.EffectivePeriods,
                 now,
-                slot.TimeZone));
+                slot.TimeZone, advanced));
         var generalRemaining = Math.Max(
             0, slot.DailyCapacity - snapshot.ConsumedDailyCapacity - protectedUnused);
         var selectedProtected = segment.ProtectedCapacity(
@@ -2013,7 +2044,7 @@ internal sealed partial class ReservationApplicationService(
             businessDate,
             slot.EffectivePeriods,
             now,
-            slot.TimeZone);
+            slot.TimeZone, advanced);
         if (selectedProtected <= 0 && generalRemaining <= 0)
         {
             return Result.Fail(ReservationErrors.SegmentCapacityExceeded);

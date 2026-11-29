@@ -189,6 +189,7 @@ public sealed class OperatingFinanceController(IOperatingFinanceService finance,
 
     [HttpPost("salary-obligations/{id:guid}/settle")]
     [Permission(Phase18PermissionNames.SalarySettle)]
+    [OperatingFinanceContinuity]
     [ProducesResponseType<OperatingFinanceWriteResponse>(StatusCodes.Status200OK)]
     public async Task<IActionResult> PostSalaryObligationsByIdSettle(Guid id, [FromBody] OperatingSettlementRequest request,
         [FromHeader(Name = "Idempotency-Key"), System.ComponentModel.DataAnnotations.Required, Microsoft.AspNetCore.Mvc.ModelBinding.BindRequired] string idempotencyKey, CancellationToken ct)
@@ -231,6 +232,7 @@ public sealed class OperatingFinanceController(IOperatingFinanceService finance,
 
     [HttpPost("expenses/obligations/{id:guid}/settle")]
     [Permission(Phase18PermissionNames.ExpensesSettle)]
+    [OperatingFinanceContinuity]
     [ProducesResponseType<OperatingFinanceWriteResponse>(StatusCodes.Status200OK)]
     public async Task<IActionResult> PostExpensesObligationsByIdSettle(Guid id, [FromBody] OperatingSettlementRequest request,
         [FromHeader(Name = "Idempotency-Key"), System.ComponentModel.DataAnnotations.Required, Microsoft.AspNetCore.Mvc.ModelBinding.BindRequired] string idempotencyKey, CancellationToken ct)
@@ -255,6 +257,7 @@ public sealed class OperatingFinanceController(IOperatingFinanceService finance,
 
     [HttpPost("expenses/obligations/{id:guid}/confirm-actual")]
     [Permission(Phase18PermissionNames.ExpensesManage)]
+    [OperatingFinanceContinuity]
     [ProducesResponseType<OperatingFinanceWriteResponse>(StatusCodes.Status200OK)]
     public async Task<IActionResult> PostExpensesObligationsByIdConfirmActual(Guid id, [FromBody] OperatingActualAmountRequest request,
         [FromHeader(Name = "Idempotency-Key"), System.ComponentModel.DataAnnotations.Required, Microsoft.AspNetCore.Mvc.ModelBinding.BindRequired] string idempotencyKey, CancellationToken ct)
@@ -281,6 +284,7 @@ public sealed class OperatingFinanceController(IOperatingFinanceService finance,
 
     [HttpPost("salary-settlements/{id:guid}/reverse")]
     [Permission(Phase18PermissionNames.SalaryReverse)]
+    [OperatingFinanceContinuity]
     [ProducesResponseType<OperatingFinanceWriteResponse>(StatusCodes.Status200OK)]
     public async Task<IActionResult> PostSalarySettlementsByIdReverse(Guid id, [FromBody] OperatingReversalRequest request,
         [FromHeader(Name = "Idempotency-Key"), System.ComponentModel.DataAnnotations.Required, Microsoft.AspNetCore.Mvc.ModelBinding.BindRequired] string idempotencyKey, CancellationToken ct)
@@ -307,6 +311,7 @@ public sealed class OperatingFinanceController(IOperatingFinanceService finance,
 
     [HttpPost("expense-settlements/{id:guid}/reverse")]
     [Permission(Phase18PermissionNames.ExpensesReverse)]
+    [OperatingFinanceContinuity]
     [ProducesResponseType<OperatingFinanceWriteResponse>(StatusCodes.Status200OK)]
     public async Task<IActionResult> PostExpenseSettlementsByIdReverse(Guid id, [FromBody] OperatingReversalRequest request,
         [FromHeader(Name = "Idempotency-Key"), System.ComponentModel.DataAnnotations.Required, Microsoft.AspNetCore.Mvc.ModelBinding.BindRequired] string idempotencyKey, CancellationToken ct)

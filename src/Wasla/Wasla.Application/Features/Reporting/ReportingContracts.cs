@@ -22,7 +22,8 @@ public sealed record ReportingWindow(DateOnly FromDate, DateOnly ToDate, DateTim
 public sealed record ReportScope(ReportActor Actor, Guid ActorId, Guid? DoctorId, Guid? PatientId,
     IReadOnlyList<Guid> PracticeIds, IReadOnlyList<string> Permissions,
     [property: System.Text.Json.Serialization.JsonIgnore] Wasla.Application.Features.Subscriptions.SubscriptionReadScope? CommercialReadScope = null,
-    [property: System.Text.Json.Serialization.JsonIgnore] IReadOnlyDictionary<string, Wasla.Application.Features.Subscriptions.SubscriptionReadScope>? CommercialReadScopes = null);
+    [property: System.Text.Json.Serialization.JsonIgnore] IReadOnlyDictionary<string, Wasla.Application.Features.Subscriptions.SubscriptionReadScope>? CommercialReadScopes = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] IReadOnlyList<string>? RolePermissions = null);
 public sealed record ReportMetric(string MetricCode, string NameAr, string NameEn, decimal? Value,
     string Unit, decimal? Numerator, decimal? Denominator, long EligibleSampleCount,
     long ExcludedSampleCount, ReportDataStatus DataStatus, string? WarningCode = null, IReadOnlyList<ReportAction>? AvailableActions = null);
@@ -38,12 +39,15 @@ public sealed record ReportRecord(Guid Id, string ResourceType, Guid? PracticeId
     IReadOnlyList<Guid>? EvidenceSourceIds = null, Guid? RecordedByApplicationUserId = null, bool IsArchived = false);
 public sealed record ReportPage<T>(IReadOnlyList<T> Items, long TotalCount, int PageNumber, int PageSize,
     ReportDataStatus DataStatus = ReportDataStatus.Complete, IReadOnlyList<string>? Warnings = null);
+public sealed record ReportFeatureScopes(IReadOnlyList<Guid>? FinancialPracticeIds, IReadOnlyList<Guid> HandoverPracticeIds,
+    IReadOnlyList<Guid> ClinicalPracticeIds);
 public sealed record ReportModel(string ReportCode, string TitleAr, string TitleEn, string Description,
     ReportFilter AppliedFilters, ReportScope Scope, ReportingWindow Window, DateTime DataFreshnessUtc,
     ReportDataStatus DataStatus, IReadOnlyList<ReportMetric> Metrics, IReadOnlyList<ReportSeriesPoint> Series,
     IReadOnlyList<ReportSeriesPoint> Breakdowns, IReadOnlyList<ReportAction> AvailableActions,
     IReadOnlyList<string> Warnings, long EligibleSampleCount, long ExcludedSampleCount,
-    IReadOnlyList<ReportRecord> Records, long DetailRowCount = 0, IReadOnlyList<ReportComparison>? PreviousPeriodComparisons = null);
+    IReadOnlyList<ReportRecord> Records, long DetailRowCount = 0, IReadOnlyList<ReportComparison>? PreviousPeriodComparisons = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] ReportFeatureScopes? ExportFeatureScopes = null);
 public sealed record ExportLimits(int MaximumCalendarDays = 366, int ExcelMaximumRows = 25_000,
     int PdfMaximumRows = 5_000, int ExcelMaximumBytes = 20 * 1024 * 1024, int PdfMaximumBytes = 15 * 1024 * 1024);
 public sealed record ReportCatalogEntry(string ReportCode, string TitleAr, string TitleEn, string Description,
@@ -54,7 +58,7 @@ public sealed record ReportCatalogEntry(string ReportCode, string TitleAr, strin
     string DataAvailability = "Authoritative reads at generation; each report metric declares its historical coverage and freshness.",
     string? PreviewRoute = null, string? DrilldownRoute = null, string? ExportRoute = null);
 public sealed record ReportOption(string Code, string NameAr, string? NameEn, Guid? Id = null);
-public sealed record ReportOptionsFilter(Guid? PracticeId = null, string? Search = null, int PageNumber = 1, int PageSize = 50);
+public sealed record ReportOptionsFilter(Guid? PracticeId = null, string? Search = null, int PageNumber = 1, int PageSize = 50, string? ReportCode = null);
 public sealed record ReportOptionsPagination(int PageNumber, int PageSize, long PracticeTotalCount, long SegmentTotalCount,
     long VisitTypeTotalCount, long ReceptionTotalCount = 0);
 public sealed record ReportFilterOptions(IReadOnlyList<ReportOption> Practices,
@@ -81,6 +85,7 @@ public interface IReportingQueryService
         string metricCode, ReportFilter filter, CancellationToken cancellationToken);
     Task<Result<ReportModel>> BuildExportAsync(ReportActor actor, string reportCode, ReportFilter filter,
         string format, CancellationToken cancellationToken);
+    Task<bool> CanReleaseExportAsync(ReportModel report, CancellationToken cancellationToken);
 }
 public interface IKpiDefinitionRegistry { IReadOnlyList<KpiDefinition> Definitions { get; } KpiDefinition FindDefinition(string code); }
 public interface IReportingTimeScope { Result<ReportingWindow> Resolve(ReportFilter filter); }

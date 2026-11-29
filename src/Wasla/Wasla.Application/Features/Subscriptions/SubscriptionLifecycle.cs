@@ -48,9 +48,11 @@ public sealed class SubscriptionLifecycle(ISubscriptionDataStore store, IWaslaDa
                 subscription.EndsAtUtc!.Value.AddDays(-days), subscription.TrialExtensionCount, clock.UtcNow));
     }
     public void History(DoctorSubscription subscription, string eventType, SubscriptionStatus? previous, Guid? actor,
-        string? reason, string key, string? previousTerms = null, object? metadata = null)
+        string? reason, string key, string? previousTerms = null, object? metadata = null, DateTime? eventAtUtc = null)
         => store.Add(new SubscriptionHistory(Guid.NewGuid(), subscription.Id, eventType, previous, subscription.Status, actor,
-            clock.UtcNow, reason, previousTerms, subscription.TermsSnapshotJson, metadata is null ? null : JsonSerializer.Serialize(metadata), key, clock.UtcNow));
+            eventAtUtc ?? clock.UtcNow, reason, previousTerms, subscription.TermsSnapshotJson, metadata is null ? null : JsonSerializer.Serialize(metadata), key, eventAtUtc ?? clock.UtcNow));
+    internal Task InvalidatePracticeAsync(Guid practiceId, Guid doctorId, string key, CancellationToken ct) =>
+        projections.QueueAsync(new(key, practiceId, doctorId, true, true), ct);
     public async Task NotifyAsync(DoctorSubscription subscription, string eventType, string key, CancellationToken ct)
     {
         if (eventType is "Activated" or "TrialStarted" or "Expired" or "TrialExpired" or "TrialExtended")

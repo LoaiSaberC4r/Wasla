@@ -17,7 +17,7 @@ public sealed record PracticeAllocationQuery(Guid PracticeId) : IQuery<PracticeA
 public sealed record PracticeAllocationCommand(Guid PracticeId, Guid? TargetSubscriptionContractId, IReadOnlyList<Guid> ContinuedReceptionIds,
     string RowVersion, string IdempotencyKey, string? Reason = null) : ICommand<PracticeAllocationDetails>, ITransactionalCommand<WaslaWritePersistence>;
 public sealed record PracticeAllocationDetails(Guid PracticeId, PracticeSubscriptionAllocation? Allocation, DoctorSubscription? EffectivePeriod,
-    SubscriptionUsage? ContractUsage, IReadOnlyList<Guid> ActiveReceptionIds);
+    SubscriptionUsage? ContractUsage, IReadOnlyList<Guid> ActiveReceptionIds, IReadOnlyList<SubscriptionReadWindow>? EffectiveFeatures = null);
 internal sealed class PracticeAllocationCommandValidator : AbstractValidator<PracticeAllocationCommand>
 {
     public PracticeAllocationCommandValidator()
@@ -35,8 +35,9 @@ internal sealed class PracticeAllocationQueryHandler(PracticeSubscriptionAllocat
 {
     public Task<Result<PracticeAllocationDetails>> Handle(PracticeAllocationQuery request, CancellationToken ct) => service.ReadAsync(request.PracticeId, ct);
 }
-public sealed class PracticeSubscriptionAllocationService(ISubscriptionDataStore store, IWaslaDataStore data, ICurrentUser current,
-    IDateTimeProvider clock, IReservationProjectionInvalidationOutbox projections, SubscriptionLifecycle lifecycle)
+public sealed partial class PracticeSubscriptionAllocationService(ISubscriptionDataStore store, IWaslaDataStore data, ICurrentUser current,
+    IDateTimeProvider clock, IReservationProjectionInvalidationOutbox projections, SubscriptionLifecycle lifecycle,
+    Microsoft.Extensions.Options.IOptionsMonitor<SubscriptionCatalogOptions> options, SubscriptionManager subscriptions)
 {
     public async Task<Result> ValidateReceptionAssignmentAsync(Guid doctorId, Guid practiceId, Guid receptionId, CancellationToken ct)
     {
@@ -68,10 +69,15 @@ public sealed class PracticeSubscriptionAllocationService(ISubscriptionDataStore
         var doctor = await data.FindDoctorByIdAsync(doctorId, ct);
         var account = doctor is null ? null : await data.FindUserByIdAsync(doctor.ApplicationUserId, ct);
         if (doctor?.ApprovalStatus != DoctorApprovalStatus.Approved || account is not { IsActive: true }) return Result<DoctorSubscription>.Fail(SubscriptionErrors.Denied("DoctorNotApproved"));
-        await store.ApplyDueSelectionsAsync(doctorId, clock.UtcNow, current.UserId ?? doctor.ApplicationUserId, ct);
+        var now = clock.UtcNow;
+        await store.ApplyDueSelectionsAsync(doctorId, now, current.UserId ?? doctor.ApplicationUserId, ct);
+        return await ValidateTargetCapacityAsync(doctorId, contractId, now, ct);
+    }
+    private async Task<Result<DoctorSubscription>> ValidateTargetCapacityAsync(Guid doctorId, Guid contractId, DateTime now, CancellationToken ct)
+    {
         var contract = await store.ContractAsync(contractId, ct);
         if (contract?.DoctorId != doctorId) return Result<DoctorSubscription>.Fail(SubscriptionErrors.NotFound);
-        var period = await store.EffectivePeriodAsync(contractId, clock.UtcNow, ct);
+        var period = await store.EffectivePeriodAsync(contractId, now, ct);
         if (period is null) return Result<DoctorSubscription>.Fail(SubscriptionErrors.Denied("TargetSubscriptionNotActive"));
         if (!period.Terms.Features.Any(f => f.Code == "PRACTICE_MANAGEMENT" && f.AccessLevel == FeatureAccessLevel.Full)) return Result<DoctorSubscription>.Fail(SubscriptionErrors.Denied());
         var usage = await store.ContractUsageAsync(contractId, ct);
@@ -88,9 +94,11 @@ public sealed class PracticeSubscriptionAllocationService(ISubscriptionDataStore
     private async Task<PracticeAllocationDetails> DetailsAsync(Guid practiceId, Guid doctorId, CancellationToken ct)
     {
         var allocation = await store.AllocationAsync(practiceId, ct);
-        return new(practiceId, allocation, await store.EffectivePracticePeriodAsync(doctorId, practiceId, clock.UtcNow, ct),
+        var now = clock.UtcNow;
+        return new(practiceId, allocation, await store.EffectivePracticePeriodAsync(doctorId, practiceId, now, ct),
             allocation is null ? null : await store.ContractUsageAsync(allocation.SubscriptionContractId, ct),
-            allocation is null ? [] : await store.ActiveReceptionIdsAsync(allocation.SubscriptionContractId, null, ct));
+            allocation is null ? [] : await store.ActiveReceptionIdsAsync(allocation.SubscriptionContractId, null, ct),
+            (await store.ReadWindowsAsync(doctorId, now, ct)).Where(w => w.Current && w.PracticeId == practiceId).ToArray());
     }
     public async Task<Result<PracticeAllocationDetails>> MoveAsync(PracticeAllocationCommand command, CancellationToken ct)
     {
@@ -105,16 +113,25 @@ public sealed class PracticeSubscriptionAllocationService(ISubscriptionDataStore
         var receipt = await store.ReceiptAsync(command.IdempotencyKey.Trim(), ct);
         if (receipt is not null) return receipt.ActorId == actor && receipt.Fingerprint == fingerprint
             ? Result<PracticeAllocationDetails>.Ok(await DetailsAsync(command.PracticeId, doctorId.Value, ct)) : Result<PracticeAllocationDetails>.Fail(SubscriptionErrors.Conflict("IdempotencyConflict"));
-        await store.ApplyDueSelectionsAsync(doctorId.Value, clock.UtcNow, actor, ct);
+        var now = clock.UtcNow;
+        await store.ApplyDueSelectionsAsync(doctorId.Value, now, actor, ct);
         var source = await store.AllocationAsync(command.PracticeId, ct);
         var row = RowVersionCodec.Decode(command.RowVersion);
         var actualRow = source?.RowVersion ?? practice.RowVersion;
         if (row is null || !actualRow.AsSpan().SequenceEqual(row)) return Result<PracticeAllocationDetails>.Fail(SubscriptionErrors.Conflict("StaleRowVersion"));
         if (source?.SubscriptionContractId == command.TargetSubscriptionContractId) return Result<PracticeAllocationDetails>.Fail(SubscriptionErrors.Conflict("AllocationConflict"));
+        var active = source is null ? [] : await ActiveAllocationAddOnsAsync(source, now, ct);
+        if (source is not null)
+        {
+            var future = await PaidFutureAllocationConflictAsync(doctorId.Value, source, now, ct);
+            if (future is not null) return Result<PracticeAllocationDetails>.Fail(future);
+            if (active.Length > 0 && command.TargetSubscriptionContractId.HasValue)
+                return Result<PracticeAllocationDetails>.Fail(SubscriptionErrors.Conflict("AddOnTransferQuoteRequired"));
+        }
         var assignments = await store.AssignmentsAsync(command.PracticeId, ct);
         if (command.TargetSubscriptionContractId is { } targetId)
         {
-            var target = await ValidateTargetAsync(doctorId.Value, targetId, ct);
+            var target = await ValidateTargetCapacityAsync(doctorId.Value, targetId, now, ct);
             if (target.IsFailure) return Result<PracticeAllocationDetails>.Fail(target.Errors);
             if (command.ContinuedReceptionIds.Any(id => !assignments.Any(a => a.ReceptionId == id && a.IsActive))) return Result<PracticeAllocationDetails>.Fail(SubscriptionErrors.Invalid("ReceptionSelectionInvalid"));
             var staff = (await store.ActiveReceptionIdsAsync(targetId, command.PracticeId, ct)).ToHashSet();
@@ -125,25 +142,31 @@ public sealed class PracticeSubscriptionAllocationService(ISubscriptionDataStore
                 staff.Add(id);
             }
             if (staff.Count > target.Value.ReceptionLimit) return Result<PracticeAllocationDetails>.Fail(SubscriptionErrors.Conflict("ReceptionCapacityReached"));
-            if (source is not null) { var release = source.Release(clock.UtcNow, actor, command.Reason); if (release.IsFailure) return Result<PracticeAllocationDetails>.Fail(release.Errors); }
+            if (source is not null) { var release = source.Release(now, actor, command.Reason); if (release.IsFailure) return Result<PracticeAllocationDetails>.Fail(release.Errors); }
             await store.SaveChangesAsync(ct); // Release filtered current index inside the transaction.
-            store.Add(new PracticeSubscriptionAllocation(command.PracticeId, targetId, clock.UtcNow, actor));
+            store.Add(new PracticeSubscriptionAllocation(command.PracticeId, targetId, now, actor));
         }
         else
         {
             if (source is null) return Result<PracticeAllocationDetails>.Fail(SubscriptionErrors.Conflict("PracticeUnallocated"));
-            var release = source.Release(clock.UtcNow, actor, command.Reason);
+            var release = source.Release(now, actor, command.Reason);
             if (release.IsFailure) return Result<PracticeAllocationDetails>.Fail(release.Errors);
+            foreach (var addOn in active)
+            {
+                addOn.Supersede(now);
+                store.Add(new PracticeAddOnCredit(addOn, source.Id, PracticeAddOnDisposition.Released,
+                    PracticeAddOnPricing.UnusedValue(addOn.EffectivePaidAmount, addOn.PurchasedDays, addOn.EndsAtUtc, now), 0, now));
+            }
         }
         foreach (var assignment in assignments.Where(a => a.IsActive && (!command.TargetSubscriptionContractId.HasValue || !command.ContinuedReceptionIds.Contains(a.ReceptionId)))) assignment.Deactivate(actor);
         var periods = await store.PeriodsAsync(doctorId.Value, ct);
         if (source is not null && periods.FirstOrDefault(p => p.SubscriptionContractId == source.SubscriptionContractId) is { } sourcePeriod)
             lifecycle.History(sourcePeriod, "PracticeAllocationReleased", sourcePeriod.Status, actor, command.Reason, "allocation-source:" + command.IdempotencyKey.Trim(),
-                metadata: new { command.PracticeId, AllocationId = source.Id, command.TargetSubscriptionContractId });
-        if (command.TargetSubscriptionContractId is { } targetContract && periods.SingleOrDefault(p => p.SubscriptionContractId == targetContract && p.IsValidAt(clock.UtcNow)) is { } targetPeriod)
+                metadata: new { command.PracticeId, AllocationId = source.Id, command.TargetSubscriptionContractId }, eventAtUtc: now);
+        if (command.TargetSubscriptionContractId is { } targetContract && periods.SingleOrDefault(p => p.SubscriptionContractId == targetContract && p.IsValidAt(now)) is { } targetPeriod)
             lifecycle.History(targetPeriod, "PracticeAllocated", targetPeriod.Status, actor, command.Reason, "allocation-target:" + command.IdempotencyKey.Trim(),
-                metadata: new { command.PracticeId, SourceContractId = source?.SubscriptionContractId, command.ContinuedReceptionIds });
-        store.Add(new SubscriptionMutationReceipt(command.IdempotencyKey.Trim(), actor, fingerprint, command.PracticeId, clock.UtcNow));
+                metadata: new { command.PracticeId, SourceContractId = source?.SubscriptionContractId, command.ContinuedReceptionIds }, eventAtUtc: now);
+        store.Add(new SubscriptionMutationReceipt(command.IdempotencyKey.Trim(), actor, fingerprint, command.PracticeId, now));
         await projections.QueueAsync(new("commercial-allocation:" + command.IdempotencyKey.Trim(), command.PracticeId, doctorId.Value, true, true), ct);
         await store.SaveChangesAsync(ct);
         return Result<PracticeAllocationDetails>.Ok(await DetailsAsync(command.PracticeId, doctorId.Value, ct));

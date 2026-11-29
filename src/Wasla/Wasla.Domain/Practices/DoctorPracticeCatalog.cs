@@ -143,14 +143,17 @@ public sealed class DoctorPracticeSegment : AggregateRoot<Guid>, IAuditableEntit
         return Result.Ok();
     }
 
+    public int EffectivePriority(bool advancedScheduling) => advancedScheduling ? Priority : 0;
+
     public int ProtectedCapacity(
         int alreadyUsedReservedCapacity,
         DateOnly workingDate,
         IReadOnlyCollection<PracticeWorkingPeriod> effectiveWorkingPeriods,
         DateTimeOffset now,
-        TimeZoneInfo practiceTimeZone)
+        TimeZoneInfo practiceTimeZone,
+        bool advancedScheduling = true)
     {
-        if (!IsActive || ReservedDailyQuota is null || ReservedDailyQuota <= alreadyUsedReservedCapacity)
+        if (!advancedScheduling || !IsActive || ReservedDailyQuota is null || ReservedDailyQuota <= alreadyUsedReservedCapacity)
         {
             return 0;
         }

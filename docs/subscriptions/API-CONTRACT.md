@@ -2,6 +2,9 @@
 
 # Commercial subscription API — Angular handoff
 
+The practice-level purchase and lifecycle extensions are documented in
+[Practice add-ons API and frontend handoff](PRACTICE-ADD-ONS-API.md).
+
 Version 1.0. All routes below use `/api/v1`. Authentication, permission errors, validation, localization, and ProblemDetails follow the existing Wasla API. JSON enums use their names. UTC timestamps use ISO 8601 with `Z`; period ends are exclusive. Row versions are opaque Base64 strings.
 
 ## Registration

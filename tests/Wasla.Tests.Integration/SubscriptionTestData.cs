@@ -39,6 +39,8 @@ internal static class SubscriptionTestData
         public Task<BuildingBlock.Domain.Results.Result<SubscriptionEntitlementResult>> EvaluateAsync(Guid doctorId, string featureCode, FeatureAccessLevel requiredAccess, CancellationToken cancellationToken) =>
             Task.FromResult(BuildingBlock.Domain.Results.Result<SubscriptionEntitlementResult>.Ok(new(Guid.NewGuid(), "FULL_PLATFORM", "PREMIUM", featureCode, FeatureAccessLevel.Full)));
         public Task<BuildingBlock.Domain.Results.Result<DoctorSubscription>> ActiveAsync(Guid doctorId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<IReadOnlyList<Guid>> CurrentPracticeIdsAsync(Guid doctorId, string featureCode, FeatureAccessLevel access, CancellationToken ct) =>
+            throw new NotSupportedException();
         public Task<BuildingBlock.Domain.Results.Result> ValidateCapacityAsync(Guid doctorId, bool reception, CancellationToken ct) => Task.FromResult(BuildingBlock.Domain.Results.Result.Ok());
         public Task<BuildingBlock.Domain.Results.Result> ValidateOnboardingPracticeCapacityAsync(Guid doctorId, CancellationToken ct) => Task.FromResult(BuildingBlock.Domain.Results.Result.Ok());
     }

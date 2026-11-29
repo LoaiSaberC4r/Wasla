@@ -25,4 +25,9 @@ public sealed partial class WaslaDbContext
     public DbSet<SubscriptionHistory> SubscriptionHistories => Set<SubscriptionHistory>();
     public DbSet<SubscriptionPayment> SubscriptionPayments => Set<SubscriptionPayment>();
     public DbSet<SubscriptionReminderSchedule> SubscriptionReminderSchedules => Set<SubscriptionReminderSchedule>();
+    public DbSet<PracticeAddOnRequest> PracticeAddOnRequests => Set<PracticeAddOnRequest>();
+    public DbSet<PracticeAddOnPeriod> PracticeAddOnPeriods => Set<PracticeAddOnPeriod>();
+    public DbSet<PracticeAddOnFeature> PracticeAddOnFeatures => Set<PracticeAddOnFeature>();
+    public DbSet<PracticeAddOnCredit> PracticeAddOnCredits => Set<PracticeAddOnCredit>();
+    public DbSet<PracticeAddOnTransfer> PracticeAddOnTransfers => Set<PracticeAddOnTransfer>();
 }

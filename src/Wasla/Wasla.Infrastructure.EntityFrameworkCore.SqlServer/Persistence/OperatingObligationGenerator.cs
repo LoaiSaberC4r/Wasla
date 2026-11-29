@@ -7,18 +7,20 @@ using Microsoft.Extensions.Options;
 using Wasla.Application.Features.OperatingFinance;
 using Wasla.Application.Features.Reporting;
 using Wasla.Application.Features.Tickets.Common;
+using Wasla.Application.Persistence;
+using Wasla.Domain.Common;
 using Wasla.Domain.OperatingFinance;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
 internal sealed class OperatingObligationGenerator(WaslaDbContext db, ITicketQueueLock coordination,
-    IDateTimeProvider clock, IOptions<Phase18Options> options) : IOperatingObligationGenerator
+    IDateTimeProvider clock, IOptions<Phase18Options> options, ISubscriptionDataStore subscriptions) : IOperatingObligationGenerator
 {
     public async Task<int> GenerateAsync(Guid? doctorId, CancellationToken ct)
     {
         var now = clock.UtcNow;
-        var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(now,
-            TimeZoneInfo.FindSystemTimeZoneById(options.Value.DefaultReportTimeZoneId)));
+        var timeZone = TimeZoneInfo.FindSystemTimeZoneById(options.Value.DefaultReportTimeZoneId);
+        var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(now, timeZone));
         var total = 0;
         Guid? after = null;
         while (true)
@@ -31,7 +33,12 @@ internal sealed class OperatingObligationGenerator(WaslaDbContext db, ITicketQue
             {
                 await using var transaction = await db.Database.BeginTransactionAsync(ct);
                 var doctor = await db.OperatingFinancialPlans.AsNoTracking().Where(p => p.Id == id).Select(p => p.DoctorId).SingleAsync(ct);
+                await subscriptions.AcquireSubscriptionCapacityLockAsync(doctor, ct);
                 await coordination.AcquireIdempotencyAsync(Guid.Empty, "OperatingFinanceDoctor", doctor.ToString("N"), ct);
+                if (!await db.Doctors.AnyAsync(d => d.Id == doctor && d.ApprovalStatus == DoctorApprovalStatus.Approved &&
+                    db.ApplicationUsers.Any(u => u.Id == d.ApplicationUserId && u.IsActive), ct)) continue;
+                var effectiveNow = clock.UtcNow;
+                var windows = await subscriptions.ReadWindowsAsync(doctor, effectiveNow, ct);
                 var plan = await db.OperatingFinancialPlans.AsNoTracking().Include(p => p.Revisions).ThenInclude(r => r.Allocations)
                     .AsSplitQuery().SingleAsync(p => p.Id == id, ct);
                 var generated = (await db.OperatingObligations.AsNoTracking().Where(o => o.PlanId == id)
@@ -71,15 +78,22 @@ internal sealed class OperatingObligationGenerator(WaslaDbContext db, ITicketQue
                         var monthDifference = (month.Year - anchor.Year) * 12 + month.Month - anchor.Month;
                         if (monthDifference < 0 || monthDifference % (int)terms.Cadence != 0) continue;
                     }
+                    var occurrence = plan.Kind == OperatingPlanKind.Salary || terms.EffectiveFrom < month ? month : terms.EffectiveFrom;
+                    var occurrenceUtc = ReportingTimeScope.DateBoundaryUtc(occurrence, timeZone);
+                    if (occurrenceUtc > effectiveNow) continue;
                     var created = OperatingObligation.Create(Guid.NewGuid(), doctor,
                         plan.Kind == OperatingPlanKind.Salary ? OperatingObligationKind.Salary : OperatingObligationKind.RecurringExpense,
                         id, plan.ReceptionId, key, month, due, terms.Amount, terms.AmountPolicy, terms.Category,
                         terms.DescriptionAr, terms.DescriptionEn, terms.Allocations.Select(a => new PracticeAllocationPercentage(a.PracticeId, a.Percentage)).ToArray(),
-                        plan.CreatedByApplicationUserId, now);
+                        plan.CreatedByApplicationUserId, effectiveNow);
                     if (created.IsFailure) throw new InvalidOperationException("OperatingFinance.InvalidStoredPlan");
+                    var proof = OperatingCommercialCoverage.Prove(created.Value.Revisions.Single().Id, terms.Allocations.Select(a => a.PracticeId),
+                        windows, plan.Kind == OperatingPlanKind.Salary, occurrenceUtc, currentOnly: false);
+                    if (proof is null) continue;
                     db.OperatingObligations.Add(created.Value);
+                    db.Set<OperatingCommitmentCoverage>().AddRange(proof);
                     db.OperatingFinanceHistories.Add(new(Guid.NewGuid(), doctor, "Obligation", created.Value.Id,
-                        "Generated", "ScheduledGeneration", null, now, created.Value.Revisions.Single().Id));
+                        "Generated", "ScheduledGeneration", null, effectiveNow, created.Value.Revisions.Single().Id));
                     ++added;
                 }
                 await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct); total += added;

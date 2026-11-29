@@ -92,6 +92,11 @@ public sealed class FamilyMigrationRehearsalTests
         {
             await db.Database.GetService<Microsoft.EntityFrameworkCore.Storage.IRelationalDatabaseCreator>().CreateAsync(TestContext.Current.CancellationToken);
             await ApplyScript(db); await ApplyScript(db);
+            const string familyScriptEnd = "20261108111713_HistoricalValidationReceipts";
+            Assert.Equal(db.Database.GetMigrations().Where(id => string.CompareOrdinal(id, familyScriptEnd) <= 0),
+                await db.Database.GetAppliedMigrationsAsync(TestContext.Current.CancellationToken));
+            await db.Database.MigrateAsync(TestContext.Current.CancellationToken);
+            await db.Database.MigrateAsync(TestContext.Current.CancellationToken);
             Assert.Equal(db.Database.GetMigrations(), await db.Database.GetAppliedMigrationsAsync(TestContext.Current.CancellationToken));
             Assert.False(db.Database.HasPendingModelChanges()); Assert.Empty(await db.Set<FamilyGovernanceCase>().ToArrayAsync(TestContext.Current.CancellationToken));
         }

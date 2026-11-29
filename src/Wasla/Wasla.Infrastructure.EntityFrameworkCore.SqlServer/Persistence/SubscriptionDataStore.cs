@@ -15,22 +15,72 @@ public sealed partial class SubscriptionDataStore(WaslaDbContext db) : ISubscrip
                where permissions.Contains(permission.Name)
                select new SubscriptionPermissionRule(permission.Name, feature.Code, mapping.RequiredAccessLevel)).ToArrayAsync(ct);
 
-    public async Task<IReadOnlyList<SubscriptionReadWindow>> ReadWindowsAsync(Guid doctorId, DateTime now, CancellationToken ct) =>
-        await (from period in db.DoctorSubscriptions.AsNoTracking()
+    public async Task<IReadOnlyList<SubscriptionReadWindow>> ReadWindowsAsync(Guid doctorId, DateTime now, CancellationToken ct)
+    {
+        var effective = db.CurrentPracticeCoverages(now);
+        var coverage = from period in db.DoctorSubscriptions.AsNoTracking()
                join allocation in db.PracticeSubscriptionAllocations.AsNoTracking() on period.SubscriptionContractId equals allocation.SubscriptionContractId
-               join feature in db.SubscriptionFeatureSnapshots.AsNoTracking() on period.Id equals feature.SubscriptionId
-               where period.DoctorId == doctorId && period.StartsAtUtc != null && period.StartsAtUtc <= now && period.EndsAtUtc != null &&
-                   period.Status != SubscriptionStatus.Pending && period.Status != SubscriptionStatus.Cancelled && feature.AccessLevel >= FeatureAccessLevel.ReadOnly &&
+               join practice in db.DoctorPractices.AsNoTracking() on allocation.DoctorPracticeId equals practice.Id
+               where period.DoctorId == doctorId &&
+                   period.StartsAtUtc != null && period.StartsAtUtc <= now && period.EndsAtUtc != null &&
+                   practice.DoctorId == period.DoctorId && period.Status != SubscriptionStatus.Pending && period.Status != SubscriptionStatus.Cancelled &&
                    allocation.AllocatedFromUtc < period.EndsAtUtc && (allocation.ReleasedAtUtc == null || allocation.ReleasedAtUtc > period.StartsAtUtc)
-               select new SubscriptionReadWindow(feature.FeatureCodeSnapshot,
-                   period.SubscriptionKind == SubscriptionKind.LegacyTransition ? null : allocation.AllocatedFromUtc > period.StartsAtUtc ? allocation.AllocatedFromUtc : period.StartsAtUtc,
-                   allocation.ReleasedAtUtc != null && allocation.ReleasedAtUtc < period.EndsAtUtc ? allocation.ReleasedAtUtc.Value :
-                   period.Status == SubscriptionStatus.Superseded && period.ModifiedOnUtc != null && period.ModifiedOnUtc < period.EndsAtUtc ? period.ModifiedOnUtc.Value : period.EndsAtUtc!.Value,
-                   allocation.DoctorPracticeId, period.Id,
-                   !db.SubscriptionAllocationSelections.Any(selection => selection.SubscriptionId == period.Id && selection.AppliedOnUtc == null &&
-                       db.SubscriptionRetainedPractices.Any(r => r.SubscriptionId == period.Id && !db.PracticeSubscriptionAllocations.Any(current => current.Id == r.AllocationId && current.ReleasedAtUtc == null && current.SubscriptionContractId == period.SubscriptionContractId))) &&
-                   allocation.ReleasedAtUtc == null && (period.Status == SubscriptionStatus.Active || period.Status == SubscriptionStatus.Scheduled) && now < period.EndsAtUtc &&
-                   (!db.SubscriptionAllocationSelections.Any(x => x.SubscriptionId == period.Id && x.AppliedOnUtc == null) || db.SubscriptionRetainedPractices.Any(x => x.SubscriptionId == period.Id && x.AllocationId == allocation.Id)), feature.AccessLevel)).ToArrayAsync(ct);
+               let selectionPending = db.SubscriptionAllocationSelections.Any(x => x.SubscriptionId == period.Id && x.AppliedOnUtc == null)
+               let retained = db.SubscriptionRetainedPractices.Any(x => x.SubscriptionId == period.Id && x.AllocationId == allocation.Id)
+               let selectionValid = !db.SubscriptionRetainedPractices.Any(r => r.SubscriptionId == period.Id &&
+                   !db.PracticeSubscriptionAllocations.Any(current => current.Id == r.AllocationId && current.ReleasedAtUtc == null && current.SubscriptionContractId == period.SubscriptionContractId))
+               where !selectionPending || retained && selectionValid
+               let effectiveEnd = period.Status == SubscriptionStatus.Superseded && period.ModifiedOnUtc != null && period.ModifiedOnUtc < period.EndsAtUtc
+                   ? period.ModifiedOnUtc!.Value : period.EndsAtUtc!.Value
+               let end = allocation.ReleasedAtUtc != null && allocation.ReleasedAtUtc < effectiveEnd ? allocation.ReleasedAtUtc!.Value : effectiveEnd
+               let start = allocation.AllocatedFromUtc > period.StartsAtUtc ? allocation.AllocatedFromUtc : period.StartsAtUtc!.Value
+               let current = effective.Any(c => c.AllocationId == allocation.Id && c.SubscriptionId == period.Id)
+               select new { Period = period, Allocation = allocation, Start = start, End = end, Current = current };
+
+        var baseWindows = await (from c in coverage
+            join feature in db.SubscriptionFeatureSnapshots.AsNoTracking() on c.Period.Id equals feature.SubscriptionId
+            where feature.AccessLevel >= FeatureAccessLevel.ReadOnly
+            let start = feature.EffectiveFromUtc > c.Start ? feature.EffectiveFromUtc :
+                c.Period.SubscriptionKind == SubscriptionKind.LegacyTransition &&
+                feature.FeatureCodeSnapshot != "OPERATING_EXPENSES" && feature.FeatureCodeSnapshot != "SALARY_MANAGEMENT" &&
+                feature.FeatureCodeSnapshot != "RECEPTION_HANDOVER" && feature.FeatureCodeSnapshot != "ADVANCED_RULE_BASED_INSIGHTS" ? null : c.Start
+            let end = feature.EffectiveUntilUtc < c.End ? feature.EffectiveUntilUtc!.Value : c.End
+            where (start == null || start <= now) && (start == null || start < end)
+            select new SubscriptionReadWindow(feature.FeatureCodeSnapshot, start, end, c.Allocation.DoctorPracticeId, c.Period.Id,
+                c.Current && now < end, feature.AccessLevel, c.Allocation.Id, null)).ToArrayAsync(ct);
+
+        var addOnWindows = await (from c in coverage
+            join addOn in db.PracticeAddOnPeriods.AsNoTracking() on new { SubscriptionId = c.Period.Id, AllocationId = c.Allocation.Id }
+                equals new { addOn.SubscriptionId, addOn.AllocationId }
+            join feature in db.PracticeAddOnFeatures.AsNoTracking() on addOn.Id equals feature.PracticeAddOnPeriodId
+            let start = addOn.StartsAtUtc > c.Start ? addOn.StartsAtUtc : c.Start
+            let expires = addOn.EndsAtUtc < c.End ? addOn.EndsAtUtc : c.End
+            let end = addOn.SupersededAtUtc < expires ? addOn.SupersededAtUtc!.Value : expires
+            where feature.AccessLevel >= FeatureAccessLevel.ReadOnly && start <= now && start < end
+            select new SubscriptionReadWindow(feature.Code, start, end, c.Allocation.DoctorPracticeId, c.Period.Id,
+                c.Current && now < end, feature.AccessLevel, c.Allocation.Id, addOn.Id)).ToArrayAsync(ct);
+
+        var windows = baseWindows.Concat(addOnWindows).ToArray();
+        var reporting = windows.Where(w => w.FeatureCode == PracticeAddOnCatalog.Reports && w.AccessLevel == FeatureAccessLevel.Full)
+            .ToLookup(w => w.PracticeId);
+        var result = new List<SubscriptionReadWindow>(windows.Length);
+        foreach (var window in windows)
+        {
+            if (window.FeatureCode != PracticeAddOnCatalog.Comparison)
+            {
+                result.Add(window);
+                continue;
+            }
+            foreach (var dependency in reporting[window.PracticeId])
+            {
+                var start = window.StartsAtUtc is null || dependency.StartsAtUtc > window.StartsAtUtc ? dependency.StartsAtUtc : window.StartsAtUtc;
+                var end = window.EndsAtUtc < dependency.EndsAtUtc ? window.EndsAtUtc : dependency.EndsAtUtc;
+                if (start is null || start < end)
+                    result.Add(window with { StartsAtUtc = start, EndsAtUtc = end, Current = window.Current && dependency.Current });
+            }
+        }
+        return result;
+    }
 
     public Task<SubscriptionCommitment?> ReadCommitmentAsync(SubscriptionResource resource, CancellationToken ct) => resource.Kind switch
     {
@@ -92,7 +142,7 @@ public sealed partial class SubscriptionDataStore(WaslaDbContext db) : ISubscrip
     public Task<DoctorSubscription?> LatestSelectionAsync(Guid doctorId, CancellationToken ct) => db.DoctorSubscriptions
         .Where(x => x.DoctorId == doctorId).OrderByDescending(x => x.CreatedOnUtc).ThenByDescending(x => x.Id).FirstOrDefaultAsync(ct);
     public async Task<IReadOnlyList<SubscriptionFeatureSnapshot>> FeaturesAsync(Guid id, CancellationToken ct) =>
-        await db.SubscriptionFeatureSnapshots.Where(x => x.SubscriptionId == id).ToArrayAsync(ct);
+        await db.SubscriptionFeatureSnapshots.Where(x => x.SubscriptionId == id && x.EffectiveUntilUtc == null).ToArrayAsync(ct);
     public Task<FeaturePermissionMapping?> PermissionMappingAsync(string permission, CancellationToken ct) =>
         (from m in db.FeaturePermissionMappings join p in db.Permissions on m.PermissionId equals p.Id where p.Name == permission select m).SingleOrDefaultAsync(ct);
     public async Task<SubscriptionUsage> UsageAsync(Guid doctorId, CancellationToken ct) => new(
@@ -131,7 +181,8 @@ public sealed partial class SubscriptionDataStore(WaslaDbContext db) : ISubscrip
     }
     public async Task<SubscriptionPayment?> PaymentByKeyAsync(string key, CancellationToken ct) =>
         db.SubscriptionPayments.Local.SingleOrDefault(x => x.IdempotencyKey == key) ?? await db.SubscriptionPayments.SingleOrDefaultAsync(x => x.IdempotencyKey == key, ct);
-    public async Task<IReadOnlyList<SubscriptionPayment>> PaymentsAsync(Guid id, CancellationToken ct) => await db.SubscriptionPayments.Where(x => x.SubscriptionId == id).OrderBy(x => x.PaidAtUtc).ToArrayAsync(ct);
+    public async Task<IReadOnlyList<SubscriptionPayment>> PaymentsAsync(Guid id, CancellationToken ct) =>
+        await db.SubscriptionPayments.Where(x => x.SubscriptionId == id).Include(x => x.Lines).OrderBy(x => x.PaidAtUtc).ToArrayAsync(ct);
     public async Task<IReadOnlyList<SubscriptionHistory>> HistoryAsync(Guid id, CancellationToken ct) => await db.SubscriptionHistories.Where(x => x.SubscriptionId == id).OrderBy(x => x.OccurredOnUtc).ToArrayAsync(ct);
     public async Task<IReadOnlyList<SubscriptionChangeRequest>> ChangesAsync(Guid id, CancellationToken ct) => await db.SubscriptionChangeRequests.Where(x => x.SubscriptionId == id).OrderByDescending(x => x.RequestedOnUtc).ToArrayAsync(ct);
     public async Task<IReadOnlyList<SubscriptionReminderSchedule>> RemindersAsync(Guid id, CancellationToken ct) => await db.SubscriptionReminderSchedules.Where(x => x.SubscriptionId == id).ToArrayAsync(ct);
@@ -158,6 +209,7 @@ public sealed partial class SubscriptionDataStore(WaslaDbContext db) : ISubscrip
             !db.DoctorSubscriptions.Any(s => s.DoctorId == d.Id && (s.SubscriptionKind != SubscriptionKind.Paid || s.Status != SubscriptionStatus.Pending)))
         .OrderBy(d => d.Id).Take(count).Select(d => d.Id).ToArrayAsync(ct);
     public void Add<T>(T entity) where T : class => db.Add(entity);
-    public void RemoveFeatures(Guid subscriptionId) => db.SubscriptionFeatureSnapshots.RemoveRange(db.SubscriptionFeatureSnapshots.Where(x => x.SubscriptionId == subscriptionId));
+    public void RemoveFeatures(Guid subscriptionId) => db.SubscriptionFeatureSnapshots.RemoveRange(
+        db.SubscriptionFeatureSnapshots.Where(x => x.SubscriptionId == subscriptionId));
     public Task<int> SaveChangesAsync(CancellationToken ct) => db.SaveChangesAsync(ct);
 }

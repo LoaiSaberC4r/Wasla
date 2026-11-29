@@ -6,7 +6,7 @@ using Wasla.Domain.Subscriptions;
 
 namespace Wasla.Application.Features.Subscriptions;
 
-public enum SubscriptionResourceKind { Reservation = 1, Ticket = 2, Encounter = 3, Prescription = 4, LabRequest = 5, RadiologyRequest = 6, LabResult = 7, RadiologyResult = 8, LabSubmission = 9, RadiologySubmission = 10, Payment = 11, Refund = 12, Practice = 13, AuthorizationPreflight = 14 }
+public enum SubscriptionResourceKind { Reservation = 1, Ticket = 2, Encounter = 3, Prescription = 4, LabRequest = 5, RadiologyRequest = 6, LabResult = 7, RadiologyResult = 8, LabSubmission = 9, RadiologySubmission = 10, Payment = 11, Refund = 12, Practice = 13, AuthorizationPreflight = 14, FinancialCommitmentPreflight = 15 }
 public sealed record SubscriptionResource(SubscriptionResourceKind Kind, Guid Id);
 public sealed record SubscriptionCommitment(Guid DoctorId, DateTime CreatedOnUtc, Guid? PracticeId = null, Guid? ReservationId = null, bool Confirmed = false, Guid? TicketId = null);
 public interface ISubscriptionOperationalContinuityGuard

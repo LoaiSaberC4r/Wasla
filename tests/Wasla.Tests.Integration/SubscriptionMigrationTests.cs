@@ -29,12 +29,20 @@ public sealed class SubscriptionMigrationTests
         Assert.False(db.Database.HasPendingModelChanges());
         var migrations = db.Database.GetMigrations().ToArray();
         Assert.Contains("20261105111042_CommercialContractsAndPracticeAllocations", migrations);
-        Assert.Equal("20261108111713_HistoricalValidationReceipts", migrations[^1]);
+        Assert.Contains("20261108111713_HistoricalValidationReceipts", migrations);
+        Assert.Contains("20261129165321_PracticeLevelSubscriptionAddOns", migrations);
+        Assert.Equal("20261129191439_CommercialReviewRemediation", migrations[^1]);
         var entity = db.Model.FindEntityType(typeof(DoctorSubscription))!;
         Assert.Equal(4, entity.GetIndexes().Count(i => i.IsUnique && i.GetFilter() is not null));
         Assert.True(entity.FindProperty("RowVersion")!.IsConcurrencyToken);
         var payment = db.Model.FindEntityType(typeof(SubscriptionPayment))!;
         Assert.Equal(18, payment.FindProperty("Amount")!.GetPrecision()); Assert.Equal(2, payment.FindProperty("Amount")!.GetScale());
         Assert.All(payment.GetForeignKeys(), fk => Assert.Equal(DeleteBehavior.Restrict, fk.DeleteBehavior));
+        var addOn = db.Model.FindEntityType(typeof(PracticeAddOnPeriod))!;
+        Assert.True(addOn.FindProperty(nameof(PracticeAddOnPeriod.RowVersion))!.IsConcurrencyToken);
+        Assert.All(addOn.GetForeignKeys(), fk => Assert.Equal(DeleteBehavior.Restrict, fk.DeleteBehavior));
+        var transfer = db.Model.FindEntityType(typeof(PracticeAddOnTransfer))!;
+        Assert.True(transfer.FindProperty(nameof(PracticeAddOnTransfer.RowVersion))!.IsConcurrencyToken);
+        Assert.Contains(transfer.GetIndexes(), i => i.IsUnique && i.GetFilter() == "[Status] = 1" && i.Properties.Single().Name == nameof(PracticeAddOnTransfer.PracticeId));
     }
 }

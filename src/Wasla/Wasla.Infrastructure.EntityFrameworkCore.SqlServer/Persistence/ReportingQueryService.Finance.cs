@@ -19,6 +19,7 @@ internal sealed partial class ReportingQueryService
     private async Task<FinancialSources> FinancialSourcesAsync(ReportScope scope, string code, ReportingWindow w, CancellationToken ct, ReportFilter? filter = null)
     {
         var allowed = db.OperatingObligations.AsNoTracking().Where(o => o.DoctorId == scope.DoctorId && o.RecordedAtUtc <= w.AsOfUtc &&
+            o.Revisions.Any(r => r.RecordedAtUtc <= w.AsOfUtc && r.Allocations.Any(a => scope.PracticeIds.Contains(a.PracticeId))) &&
             (filter == null || filter.ReceptionId == null || o.ReceptionId == filter.ReceptionId) &&
             (filter == null || filter.PlanId == null || o.PlanId == filter.PlanId) &&
             (code != "salary" || o.Kind == OperatingObligationKind.Salary) &&

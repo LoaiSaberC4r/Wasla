@@ -8,6 +8,8 @@ using Microsoft.Extensions.Options;
 using Wasla.Application.Features.OperatingFinance;
 using Wasla.Application.Features.Reporting;
 using Wasla.Application.Features.Tickets.Common;
+using Wasla.Application.Features.Subscriptions;
+using Wasla.Application.Persistence;
 using Wasla.Domain.OperatingFinance;
 using Wasla.Domain.Payments;
 using Wasla.Domain.Security;
@@ -15,12 +17,16 @@ using Wasla.Domain.Security;
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
 internal sealed partial class OperatingFinanceService(WaslaDbContext db, IReportingAccessGuard guard,
-    ITicketQueueLock coordination, IDateTimeProvider clock, IOptions<Phase18Options> options, Wasla.Application.Features.Subscriptions.ISubscriptionEntitlementService commercial) : IOperatingFinanceService
+    ITicketQueueLock coordination, IDateTimeProvider clock, IOptions<Phase18Options> options,
+    ISubscriptionDataStore subscriptions) : IOperatingFinanceService
 {
     public async Task<Result<OperatingFinanceWriteResponse>> ExecuteAsync(WriteOperatingFinanceCommand command, CancellationToken ct)
     {
         var permission = WritePermission(command);
-        var access = await guard.AuthorizeAsync(ReportActor.Doctor, permission, null, null, ct);
+        var continuity = command.Operation is OperatingFinanceOperation.SettleSalary or OperatingFinanceOperation.SettleExpense or
+            OperatingFinanceOperation.ReverseSalary or OperatingFinanceOperation.ReverseExpense or OperatingFinanceOperation.ConfirmActual;
+        var access = await guard.AuthorizeAsync(ReportActor.Doctor, permission, null, null, ct,
+            continuity && command.ResourceId is { } id ? new(SubscriptionResourceKind.FinancialCommitmentPreflight, id) : null);
         if (access.IsFailure) return Result<OperatingFinanceWriteResponse>.Fail(access.Errors);
         if (!Enum.IsDefined(command.Operation) || string.IsNullOrWhiteSpace(command.IdempotencyKey) || command.IdempotencyKey.Length > 200)
             return Result<OperatingFinanceWriteResponse>.Fail(OperatingFinanceErrors.Invalid("OperatingFinance.IdempotencyKeyRequired"));
@@ -124,7 +130,12 @@ internal sealed partial class OperatingFinanceService(WaslaDbContext db, IReport
             r.Category, r.DescriptionAr, r.DescriptionEn, r.Allocations, scope.ActorId, now);
         if (created.IsFailure) return Result<OperatingFinanceWriteResponse>.Fail(created.Errors);
         var obligation = created.Value;
+        var initial = obligation.Revisions.Single();
+        var windows = await subscriptions.ReadWindowsAsync(obligation.DoctorId, now, ct);
+        var proof = OperatingCommercialCoverage.Prove(initial.Id, initial.Allocations.Select(a => a.PracticeId), windows, false, now, currentOnly: true);
+        if (proof is null) return Result<OperatingFinanceWriteResponse>.Fail(ReportingErrors.Denied);
         db.OperatingObligations.Add(obligation); History(scope, "Obligation", obligation.Id, "Created", r.Reason, now);
+        db.Set<OperatingCommitmentCoverage>().AddRange(proof);
         // Insert the unpaid root before setting its settlement FK; both saves belong to the same transaction.
         await db.SaveChangesAsync(ct);
         Guid? settlementId = null;
@@ -145,7 +156,12 @@ internal sealed partial class OperatingFinanceService(WaslaDbContext db, IReport
             .SingleOrDefaultAsync(o => o.Id == command.ResourceId && o.DoctorId == scope.DoctorId &&
                 (o.Kind == OperatingObligationKind.Salary) == salary, ct);
         if (obligation is null) return Missing();
-        if (!await CommercialPracticesAsync(obligation.DoctorId, obligation.Revisions.Single(r => r.RevisionNumber == obligation.CurrentRevisionNumber).Allocations.Select(a => a.PracticeId), salary, ct))
+        var current = obligation.Revisions.Single(r => r.RevisionNumber == obligation.CurrentRevisionNumber);
+        var continuity = command.Operation is OperatingFinanceOperation.SettleSalary or OperatingFinanceOperation.SettleExpense or OperatingFinanceOperation.ConfirmActual;
+        var windows = await subscriptions.ReadWindowsAsync(obligation.DoctorId, now, ct);
+        var previousProof = continuity ? await CommitmentProofAsync(current, windows, salary, ct) :
+            OperatingCommercialCoverage.Prove(current.Id, current.Allocations.Select(a => a.PracticeId), windows, salary, now, currentOnly: true);
+        if (previousProof is null)
             return Result<OperatingFinanceWriteResponse>.Fail(ReportingErrors.Denied);
         var token = command.Settlement?.RowVersion ?? command.Correction?.RowVersion ?? command.Actual?.RowVersion ?? command.Transition?.RowVersion;
         if (!Version(obligation, token)) return Conflict();
@@ -171,7 +187,14 @@ internal sealed partial class OperatingFinanceService(WaslaDbContext db, IReport
             changed = obligation.Cancel(transition.Reason, scope.ActorId, now);
         else return Fail();
         if (changed.IsFailure) return Result<OperatingFinanceWriteResponse>.Fail(changed.Errors);
-        db.OperatingObligationRevisions.Add(obligation.Revisions.Single(r => r.RevisionNumber == obligation.CurrentRevisionNumber));
+        var revision = obligation.Revisions.Single(r => r.RevisionNumber == obligation.CurrentRevisionNumber);
+        var proof = command.Operation == OperatingFinanceOperation.CorrectObligation
+            ? OperatingCommercialCoverage.Prove(revision.Id, revision.Allocations.Select(a => a.PracticeId), windows, salary, now, currentOnly: true)
+            : previousProof.Select(p => new OperatingCommitmentCoverage(revision.Id, p.PracticeId, p.AllocationId,
+                p.SubscriptionId, p.AddOnPeriodId, p.FeatureCode, p.AccessLevel, p.EffectiveAtUtc)).ToArray();
+        if (proof is null) return Result<OperatingFinanceWriteResponse>.Fail(ReportingErrors.Denied);
+        db.OperatingObligationRevisions.Add(revision);
+        db.Set<OperatingCommitmentCoverage>().AddRange(proof);
         History(scope, "Obligation", obligation.Id, command.Operation.ToString(),
             command.Correction?.Reason ?? command.Actual?.Reason ?? command.Transition?.Reason, now);
         await db.SaveChangesAsync(ct);
@@ -199,7 +222,9 @@ internal sealed partial class OperatingFinanceService(WaslaDbContext db, IReport
         if (original is null) return Missing();
         var obligation = await db.OperatingObligations.Include(o => o.Revisions).ThenInclude(r => r.Allocations).SingleAsync(o => o.Id == original.ObligationId, ct);
         if ((obligation.Kind == OperatingObligationKind.Salary) != (command.Operation == OperatingFinanceOperation.ReverseSalary)) return Missing();
-        if (!await CommercialPracticesAsync(obligation.DoctorId, obligation.Revisions.Single(r => r.RevisionNumber == obligation.CurrentRevisionNumber).Allocations.Select(a => a.PracticeId), obligation.Kind == OperatingObligationKind.Salary, ct))
+        var windows = await subscriptions.ReadWindowsAsync(obligation.DoctorId, now, ct);
+        var revision = obligation.Revisions.Single(r => r.Id == original.ObligationRevisionId);
+        if (await CommitmentProofAsync(revision, windows, obligation.Kind == OperatingObligationKind.Salary, ct) is null)
             return Result<OperatingFinanceWriteResponse>.Fail(ReportingErrors.Denied);
         if (!Version(obligation, r.RowVersion)) return Conflict();
         if (await db.OperatingSettlementReversals.AnyAsync(x => x.OriginalSettlementId == original.Id, ct))
@@ -229,11 +254,20 @@ internal sealed partial class OperatingFinanceService(WaslaDbContext db, IReport
     }
     private async Task<bool> CommercialPracticesAsync(Guid doctor, IEnumerable<Guid> practices, bool salary, CancellationToken ct)
     {
-        var ids = practices.Distinct().ToArray();
-        if (ids.Length == 0) return false;
-        foreach (var practice in ids)
-            if ((await commercial.EvaluateForPracticeAsync(doctor, practice, salary ? "SALARY_MANAGEMENT" : "OPERATING_EXPENSES", Wasla.Domain.Subscriptions.FeatureAccessLevel.Full, ct)).IsFailure) return false;
-        return true;
+        var now = clock.UtcNow;
+        return OperatingCommercialCoverage.Prove(Guid.Empty, practices, await subscriptions.ReadWindowsAsync(doctor, now, ct),
+            salary, now, currentOnly: true) is not null;
+    }
+    private async Task<OperatingCommitmentCoverage[]?> CommitmentProofAsync(OperatingObligationRevision revision,
+        IReadOnlyList<SubscriptionReadWindow> windows, bool salary, CancellationToken ct)
+    {
+        var feature = OperatingCommercialCoverage.Feature(salary);
+        var stored = await db.Set<OperatingCommitmentCoverage>().AsNoTracking().Where(p => p.RevisionId == revision.Id && p.FeatureCode == feature &&
+            p.AccessLevel == Wasla.Domain.Subscriptions.FeatureAccessLevel.Full).ToArrayAsync(ct);
+        if (stored.Length > 0)
+            return revision.Allocations.Count == stored.Length && revision.Allocations.All(a => stored.Any(p => p.PracticeId == a.PracticeId)) ? stored : null;
+        return OperatingCommercialCoverage.Prove(revision.Id, revision.Allocations.Select(a => a.PracticeId),
+            windows, salary, revision.RecordedAtUtc, currentOnly: false);
     }
     private Task<bool> SalaryOverlapAsync(Guid doctor, Guid reception, DateOnly from, DateOnly? to, Guid? except, CancellationToken ct)
         => db.OperatingFinancialPlans.AnyAsync(p => p.DoctorId == doctor && p.ReceptionId == reception && p.Kind == OperatingPlanKind.Salary &&

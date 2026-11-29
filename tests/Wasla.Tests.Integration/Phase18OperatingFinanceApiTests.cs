@@ -79,6 +79,17 @@ public sealed class Phase18OperatingFinanceApiTests
         Guid reception = Guid.Empty;
         await app.WithDbAsync(async db => reception = await db.Receptions.Where(r => r.OwnerDoctorId == app.DoctorId).Select(r => r.Id).SingleAsync(TestContext.Current.CancellationToken));
         var start = new DateOnly(app.Today.Year, app.Today.Month, 1);
+        // This scenario exercises generation for a commercially covered first-of-month occurrence.
+        await app.WithDbAsync(async db =>
+        {
+            var ct = TestContext.Current.CancellationToken;
+            var period = await db.DoctorSubscriptions.SingleAsync(p => p.DoctorId == app.DoctorId, ct);
+            var allocation = await db.PracticeSubscriptionAllocations.SingleAsync(a => a.DoctorPracticeId == app.PracticeId, ct);
+            var coveredFrom = TimeZoneInfo.ConvertTimeToUtc(start.ToDateTime(TimeOnly.MinValue), TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo"));
+            db.Entry(period).Property(p => p.StartsAtUtc).CurrentValue = coveredFrom;
+            db.Entry(allocation).Property(a => a.AllocatedFromUtc).CurrentValue = coveredFrom;
+            await db.SaveChangesAsync(ct);
+        });
         using var salary = await PostAsync(doctor, Base + "/reception-salary-plans", new
         { amount = 3000, dueDay = 1, effectiveFrom = start, receptionId = reception, descriptionAr = "راتب", allocations = new[] { new { practiceId = app.PracticeId, percentage = 100 } } }, "salary");
         Assert.True(salary.StatusCode == HttpStatusCode.OK, await salary.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));

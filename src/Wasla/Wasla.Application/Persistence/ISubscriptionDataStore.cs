@@ -38,6 +38,16 @@ public interface ISubscriptionDataStore
     Task<DoctorSubscription?> LatestEndedAsync(Guid doctorId, CancellationToken ct);
     Task<DoctorSubscription?> LatestSelectionAsync(Guid doctorId, CancellationToken ct);
     Task<IReadOnlyList<SubscriptionFeatureSnapshot>> FeaturesAsync(Guid id, CancellationToken ct);
+    Task<IReadOnlyList<PracticeAddOnPeriod>> AddOnPeriodsAsync(Guid? practiceId, Guid? subscriptionId, CancellationToken ct);
+    Task<PracticeAddOnRequest?> AddOnRequestAsync(Guid id, CancellationToken ct);
+    Task<Guid?> AddOnRequestDoctorIdAsync(Guid id, CancellationToken ct);
+    Task<(IReadOnlyList<PracticeAddOnRequest> Items, int Total)> AddOnRequestsAsync(Guid? doctorId, Guid? practiceId,
+        PracticeAddOnRequestStatus? status, int page, int size, CancellationToken ct);
+    Task<IReadOnlyList<PracticeAddOnCredit>> AddOnCreditsAsync(IReadOnlyCollection<Guid> sourceIds, CancellationToken ct);
+    Task<Guid?> TransferDoctorIdAsync(Guid id, CancellationToken ct);
+    Task<PracticeAddOnTransfer?> AddOnTransferAsync(Guid id, CancellationToken ct);
+    Task<PracticeAddOnTransfer?> PendingAddOnTransferAsync(Guid practiceId, CancellationToken ct);
+    Task<(IReadOnlyList<PracticeAddOnTransfer> Items, int Total)> AddOnTransfersAsync(Guid? doctorId, DateTime? pendingAt, int page, int size, CancellationToken ct);
     Task<FeaturePermissionMapping?> PermissionMappingAsync(string permission, CancellationToken ct);
     Task<SubscriptionUsage> UsageAsync(Guid doctorId, CancellationToken ct);
     Task AcquireSubscriptionCapacityLockAsync(Guid doctorId, CancellationToken ct);

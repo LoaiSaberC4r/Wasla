@@ -1,16 +1,18 @@
 using Microsoft.EntityFrameworkCore;
+using BuildingBlock.Application.Time;
 using Wasla.Application.Features.Tickets.GetWalkInOptions;
 using Wasla.Domain.Practices;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
-internal sealed class WalkInOptionsReader(WaslaDbContext dbContext) : IWalkInOptionsReader
+internal sealed class WalkInOptionsReader(WaslaDbContext dbContext, IDateTimeProvider clock) : IWalkInOptionsReader
 {
     public async Task<IReadOnlyList<WalkInSegmentOptionResponse>> ListAsync(
         Guid practiceId,
         DoctorPracticeVisitTypeCode visitType = DoctorPracticeVisitTypeCode.NewConsultation,
         CancellationToken cancellationToken = default)
     {
+        var advanced = dbContext.PracticesWithAdvancedScheduling(clock.UtcNow);
         var options = await (from price in dbContext.DoctorPracticeSegmentVisitTypePrices.AsNoTracking()
             join segment in dbContext.DoctorPracticeSegments.AsNoTracking()
                 on price.SegmentId equals segment.Id
@@ -20,13 +22,14 @@ internal sealed class WalkInOptionsReader(WaslaDbContext dbContext) : IWalkInOpt
                   segment.DoctorPracticeId == practiceId && segment.IsActive &&
                   catalogVisitType.DoctorPracticeId == practiceId && catalogVisitType.IsActive &&
                   catalogVisitType.Type == visitType
-            orderby segment.Priority descending, segment.NameAr, segment.Id, catalogVisitType.Id
+            let priority = advanced.Contains(practiceId) ? segment.Priority : 0
+            orderby priority descending, segment.NameAr, segment.Id, catalogVisitType.Id
             select new
             {
                 SegmentId = segment.Id,
                 segment.NameAr,
                 segment.NameEn,
-                segment.Priority,
+                Priority = priority,
                 VisitTypeId = catalogVisitType.Id,
                 VisitTypeNameAr = catalogVisitType.NameAr,
                 VisitTypeNameEn = catalogVisitType.NameEn,

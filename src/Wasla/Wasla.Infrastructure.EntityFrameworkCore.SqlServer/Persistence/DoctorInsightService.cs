@@ -28,7 +28,11 @@ internal sealed class DoctorInsightService(WaslaDbContext db, IReportingAccessGu
         var computed = await ComputeAsync(practiceId, scope.Value, ct);
         if (computed.IsFailure) return Result<ReportPage<DoctorInsightResponse>>.Fail(computed.Errors);
         var query = db.Set<DoctorInsightFollowUp>().AsNoTracking().Where(i => i.DoctorId == scope.Value.DoctorId && scope.Value.PracticeIds.Contains(i.PracticeId));
+        if (scope.Value.CommercialReadScope is { } history)
+            query = query.Where(history.Predicate<DoctorInsightFollowUp>(i => i.CreatedOnUtc, i => i.PracticeId));
         var existingIds = await query.Select(i => i.Id).ToArrayAsync(ct);
+        if (existingIds.Length == 0 && scope.Value.CommercialReadScope is { CurrentEntitlement: false, CurrentPracticeIds.Count: 0 })
+            return Result<ReportPage<DoctorInsightResponse>>.Fail(ReportingErrors.Denied);
         var newSignals = computed.Value.Where(i => !existingIds.Contains(i.InsightId) && (state == null || state == DoctorInsightState.New)).ToArray();
         if (state != null) query = query.Where(i => i.State == state);
         var count = await query.LongCountAsync(ct) + newSignals.Length;
@@ -44,7 +48,7 @@ internal sealed class DoctorInsightService(WaslaDbContext db, IReportingAccessGu
         var scope = await guard.AuthorizeAsync(ReportActor.Doctor, Phase18PermissionNames.InsightsView, null, null, ct);
         if (scope.IsFailure) return Result<DoctorInsightResponse>.Fail(scope.Errors);
         var row = await db.Set<DoctorInsightFollowUp>().AsNoTracking().SingleOrDefaultAsync(i => i.Id == id && i.DoctorId == scope.Value.DoctorId, ct);
-        if (row != null) return scope.Value.PracticeIds.Contains(row.PracticeId)
+        if (row != null) return scope.Value.PracticeIds.Contains(row.PracticeId) && scope.Value.CommercialReadScope?.Covers(row.CreatedOnUtc, row.PracticeId) != false
             ? Result<DoctorInsightResponse>.Ok(Response(row, scope.Value)) : Result<DoctorInsightResponse>.Fail(ReportingErrors.NotFound);
         var computed = await ComputeAsync(null, scope.Value, ct);
         if (computed.IsFailure) return Result<DoctorInsightResponse>.Fail(computed.Errors);
@@ -128,17 +132,17 @@ internal sealed class DoctorInsightService(WaslaDbContext db, IReportingAccessGu
                 now, before, current.Numerator!.Value, current.Denominator!.Value, previous.Numerator!.Value, previous.Denominator!.Value,
                 current.EligibleSampleCount, practice.AsOfUtc, ar, en, ReportDataStatus.Complete,
                 "راجع مسار التشغيل وسجل المتابعة المناسبة.", "Review the operational workflow and record an appropriate follow-up.",
-                DoctorInsightState.New, false, null, Actions(DoctorInsightState.New, scope)));
+                DoctorInsightState.New, false, null, Actions(DoctorInsightState.New, scope, practice.PracticeId)));
         }
         return Result<IReadOnlyList<DoctorInsightResponse>>.Ok(signals);
     }
     private static DoctorInsightResponse Response(DoctorInsightFollowUp row, ReportScope scope)
         => (JsonSerializer.Deserialize<DoctorInsightResponse>(row.EvidenceJson, JsonOptions)
             ?? throw new InvalidOperationException("Insight evidence is unavailable.")) with
-        { State = row.State, IsPersisted = true, RowVersion = Convert.ToBase64String(row.RowVersion), AvailableActions = Actions(row.State, scope) };
-    private static ReportAction[] Actions(DoctorInsightState state, ReportScope scope)
+        { State = row.State, IsPersisted = true, RowVersion = Convert.ToBase64String(row.RowVersion), AvailableActions = Actions(row.State, scope, row.PracticeId) };
+    private static ReportAction[] Actions(DoctorInsightState state, ReportScope scope, Guid practiceId)
     {
-        var allowed = scope.Permissions.Contains(Phase18PermissionNames.InsightsTrack);
+        var allowed = scope.Permissions.Contains(Phase18PermissionNames.InsightsTrack) && scope.CommercialReadScope?.CurrentPracticeIds?.Contains(practiceId) != false;
         return [new("Acknowledge", allowed && state == DoctorInsightState.New), new("Dismiss", allowed && state == DoctorInsightState.New),
             new("Resolve", allowed && state == DoctorInsightState.Acknowledged)];
     }

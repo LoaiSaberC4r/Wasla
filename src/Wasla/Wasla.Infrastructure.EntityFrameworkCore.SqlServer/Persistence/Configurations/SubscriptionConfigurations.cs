@@ -154,6 +154,10 @@ internal sealed class SubscriptionChangeRequestConfiguration : IWriteEntityConfi
         b.Property(x => x.DifferenceAmount).HasPrecision(18, 2);
         b.Property(x => x.EffectiveAtUtc).HasColumnType("datetime2(7)");
         b.Property(x => x.TargetTermsSnapshotJson);
+        b.Property(x => x.AddOnSelectionQuoteVersion).HasMaxLength(64);
+        b.Property(x => x.AcceptedUpgradeQuoteVersion).HasMaxLength(64);
+        b.Ignore(x => x.AcceptedUpgradeQuote);
+        b.Ignore(x => x.AddOnSelections);
         b.Property(x => x.RowVersion).IsRowVersion();
         b.HasOne<DoctorSubscription>().WithMany().HasForeignKey(x => x.SubscriptionId).OnDelete(DeleteBehavior.Restrict);
         b.HasOne<Wasla.Domain.Security.ApplicationUser>().WithMany().HasForeignKey(x => x.RequestedByApplicationUserId).OnDelete(DeleteBehavior.Restrict);
@@ -175,7 +179,7 @@ internal sealed class SubscriptionFeatureSnapshotConfiguration : IWriteEntityCon
         b.Property(x => x.CreatedOnUtc).HasColumnType("datetime2(7)");
         b.HasOne<DoctorSubscription>().WithMany().HasForeignKey(x => x.SubscriptionId).OnDelete(DeleteBehavior.Restrict);
         b.HasOne<CommercialFeature>().WithMany().HasForeignKey(x => x.FeatureId).OnDelete(DeleteBehavior.Restrict);
-        b.HasIndex(x => new { x.SubscriptionId, x.FeatureId }).IsUnique();
+        b.HasIndex(x => new { x.SubscriptionId, x.FeatureId }).IsUnique().HasFilter("[EffectiveUntilUtc] IS NULL");
     }
 }
 
@@ -216,6 +220,7 @@ internal sealed class SubscriptionPaymentConfiguration : IWriteEntityConfigurati
         b.HasOne<DoctorSubscription>().WithMany().HasForeignKey(x => x.SubscriptionId).OnDelete(DeleteBehavior.Restrict);
         b.HasOne<Wasla.Domain.Security.ApplicationUser>().WithMany().HasForeignKey(x => x.RecordedByApplicationUserId).OnDelete(DeleteBehavior.Restrict);
         b.HasIndex(x => x.IdempotencyKey).IsUnique();
+        b.HasMany(x => x.Lines).WithOne().HasForeignKey(x => x.PaymentId).OnDelete(DeleteBehavior.Restrict);
         b.HasIndex(x => new { x.SubscriptionId, x.PaidAtUtc });
     }
 }
