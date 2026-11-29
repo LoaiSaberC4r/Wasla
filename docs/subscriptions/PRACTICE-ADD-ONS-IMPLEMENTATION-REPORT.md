@@ -293,4 +293,19 @@ Use the [API and frontend handoff](PRACTICE-ADD-ONS-API.md) for routes, request 
 
 ## 12. Closure recommendation
 
-The backend implementation and API handoff are available for review. The frontend can use the handoff for integration planning. Keep formal backend acceptance open for the final CI run and outstanding scenario verification before rollout.
+The backend implementation and API handoff are available for review. Keep formal backend acceptance open for independent review of the remediation and its verification evidence.
+
+## 13. PR #44 backend review remediation
+
+The local and remote `feature/practice-add-ons` heads matched the reviewed revision `0f0c47e8f8b10e0ea6b4232df1e524737628356d` before implementation. The remediation applies the approved D1–D8 policies.
+
+| Finding | Root cause | Correction |
+| --- | --- | --- |
+| Upgrade quote acceptance | Administrative review validated the latest computed quote against the admin's token. The request lacked a record of the doctor's accepted credit lines. | The doctor submits or reaccepts a version tied to the effective period and full credit breakdown. The accepted quote is saved on the change request and acceptance is recorded in subscription history. Confirmation recalculates under the commercial lock and checks the doctor's version, admin version, row versions and cash amount before payment. |
+| Previous-period export scope | The previous-period calculation entered the preview path and resolved its own scope. Patient cohort history could also reach practices outside the export. | Current and previous periods share the resolved practice and feature scopes. Patient cohorts use scoped visit history, and financial practice breakdowns use the same scoped shares as headline metrics. |
+| Export authorization recheck | The delivery check relied on aggregate permissions and generic view and export practice IDs. | Both renderers use the report's captured scope for a fresh authorization check before release. The check includes the specific comparison, financial, clinical and handover coverage used to generate the file. A denial preserves the existing audit outcome and failure code. |
+| Stale transfer requests | The admin queue treated every unconfirmed row as actionable. The owner had no closure flow. | The queue filters current eligibility and quote validity before pagination. Owners can cancel or replace under the commercial lock. The database enforces one open request per practice, and payment, allocation movement and credit consumption stay in the existing transaction. |
+
+SQL Server migration `20261129191439_CommercialReviewRemediation` adds nullable upgrade quote snapshots and transfer lifecycle fields. It leaves accepted legacy transfer quote snapshots intact, classifies confirmed rows, and keeps the latest pending request for each practice. Older pending rows are retained as `Superseded`. Legacy pending transfers are repriced against current terms. Existing base upgrades continue through the legacy approval flow when they have no accepted quote and no applicable credits.
+
+Regression coverage checks changed and removed upgrade credits, stale quote and row versions, owner authorization, reacceptance, and duplicate approval. Reporting tests compare mixed-entitlement totals in the API, XLSX comparison sheet, and PDF template rendered through Chromium when browser tests are enabled. Delivery tests revoke finance, comparison, clinical and a comparison dependency during rendering and advance the clock across an entitlement expiry. Transfer tests cover concurrent submission and replacement, exclusive expiry, repricing, cancellation, stale approvals, source allocation integrity and idempotent payment. SQL Server fixtures rehearse the migration on existing confirmed and duplicate pending rows.

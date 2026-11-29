@@ -39,6 +39,15 @@ public sealed class DoctorSubscriptionContractsController(ISender sender) : Cont
     [ProducesResponseType<UpgradeAddOnQuote>(200)]
     public async Task<IActionResult> UpgradePreview(Guid contractId, [FromQuery] string targetPlan, CancellationToken ct) =>
         (await sender.Send(new UpgradeAddOnQuoteQuery(contractId, targetPlan), ct)).ToIActionResult(ct);
+    [HttpGet("{contractId:guid}/change-requests/{requestId:guid}/upgrade-quote"), Permission(SubscriptionPermissionNames.ViewOwn)]
+    [ProducesResponseType<UpgradeAddOnQuote>(200)]
+    public async Task<IActionResult> UpgradeQuote(Guid contractId, Guid requestId, CancellationToken ct) =>
+        (await sender.Send(new UpgradeAddOnQuoteQuery(contractId, RequestId: requestId), ct)).ToIActionResult(ct);
+    [HttpPost("{contractId:guid}/change-requests/{requestId:guid}/accept-upgrade-quote"), Permission(SubscriptionPermissionNames.RequestChangeOwn)]
+    [ProducesResponseType<SubscriptionDetails>(200)]
+    public async Task<IActionResult> AcceptUpgradeQuote(Guid contractId, Guid requestId, AcceptUpgradeQuoteBody body,
+        [FromHeader(Name = "Idempotency-Key")] string key, CancellationToken ct) =>
+        (await sender.Send(new AcceptUpgradeAddOnQuote(contractId, requestId, body.RowVersion, body.QuoteVersion, key), ct)).ToIActionResult(ct);
     [HttpGet("{contractId:guid}/upgrade-recommendations"), Permission(SubscriptionPermissionNames.ViewOwn)]
     [ProducesResponseType<IReadOnlyList<SubscriptionUpgradeRecommendation>>(200)]
     public async Task<IActionResult> Recommendations(Guid contractId, CancellationToken ct) =>
@@ -54,5 +63,6 @@ public sealed class DoctorSubscriptionContractsController(ISender sender) : Cont
     public async Task<IActionResult> Cancel(Guid contractId, SubscriptionMutationRequest request, [FromHeader(Name = "Idempotency-Key")] string key, CancellationToken ct) =>
         (await sender.Send(new ContractSubscriptionCommand(contractId, SubscriptionOperation.Cancel, request, key), ct)).ToIActionResult(ct);
 }
+public sealed record AcceptUpgradeQuoteBody(string RowVersion, string QuoteVersion);
 public sealed record RenewalAddOnPreviewBody(SubscriptionSelection Selection, IReadOnlyList<RetainedPracticeAllocation>? RetainedAllocations,
     IReadOnlyList<RenewalAddOnSelection>? AddOnSelections);

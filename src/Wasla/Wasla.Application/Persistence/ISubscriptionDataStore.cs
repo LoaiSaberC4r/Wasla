@@ -46,7 +46,8 @@ public interface ISubscriptionDataStore
     Task<IReadOnlyList<PracticeAddOnCredit>> AddOnCreditsAsync(IReadOnlyCollection<Guid> sourceIds, CancellationToken ct);
     Task<Guid?> TransferDoctorIdAsync(Guid id, CancellationToken ct);
     Task<PracticeAddOnTransfer?> AddOnTransferAsync(Guid id, CancellationToken ct);
-    Task<(IReadOnlyList<PracticeAddOnTransfer> Items, int Total)> AddOnTransfersAsync(Guid? doctorId, bool pendingOnly, int page, int size, CancellationToken ct);
+    Task<PracticeAddOnTransfer?> PendingAddOnTransferAsync(Guid practiceId, CancellationToken ct);
+    Task<(IReadOnlyList<PracticeAddOnTransfer> Items, int Total)> AddOnTransfersAsync(Guid? doctorId, DateTime? pendingAt, int page, int size, CancellationToken ct);
     Task<FeaturePermissionMapping?> PermissionMappingAsync(string permission, CancellationToken ct);
     Task<SubscriptionUsage> UsageAsync(Guid doctorId, CancellationToken ct);
     Task AcquireSubscriptionCapacityLockAsync(Guid doctorId, CancellationToken ct);

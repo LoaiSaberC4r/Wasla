@@ -13,9 +13,13 @@ public sealed record PracticeTransferQuote(Guid DoctorId, Guid PracticeId, Guid 
     int TargetReceptionCapacity, IReadOnlyList<Guid> ExistingReceptionAssignments, IReadOnlyList<string> TargetIncludedModules,
     IReadOnlyList<string> EligibleReplacements)
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public DateTime? ValidUntilUtc { get; init; }
     public decimal AmountPayable => AddOns.Sum(l => l.CashPayable);
     public decimal AppliedCredit => AddOns.Sum(l => l.AppliedCredit);
 }
+
+public enum PracticeAddOnTransferStatus { PendingPayment = 1, Confirmed = 2, Cancelled = 3, Superseded = 4, Stale = 5 }
 
 public sealed class PracticeAddOnTransfer : AggregateRoot<Guid>
 {
@@ -29,8 +33,10 @@ public sealed class PracticeAddOnTransfer : AggregateRoot<Guid>
         SourceAllocationId = quote.SourceAllocationId;
         TargetPeriodId = quote.TargetPeriodId;
         AcceptedQuoteJson = JsonSerializer.Serialize(quote);
+        QuoteExpiresAtUtc = quote.ValidUntilUtc;
         RequestedBy = requestedBy;
         CreatedOnUtc = now;
+        Status = PracticeAddOnTransferStatus.PendingPayment;
     }
 
     public Guid DoctorId { get; private set; }
@@ -41,6 +47,10 @@ public sealed class PracticeAddOnTransfer : AggregateRoot<Guid>
     public PracticeTransferQuote AcceptedQuote => JsonSerializer.Deserialize<PracticeTransferQuote>(AcceptedQuoteJson)!;
     public Guid RequestedBy { get; private set; }
     public DateTime CreatedOnUtc { get; private set; }
+    public DateTime? QuoteExpiresAtUtc { get; private set; }
+    public PracticeAddOnTransferStatus Status { get; private set; }
+    public Guid? ClosedBy { get; private set; }
+    public DateTime? ClosedOnUtc { get; private set; }
     public Guid? ConfirmedBy { get; private set; }
     public DateTime? ConfirmedOnUtc { get; private set; }
     public Guid? ResultAllocationId { get; private set; }
@@ -48,10 +58,23 @@ public sealed class PracticeAddOnTransfer : AggregateRoot<Guid>
 
     public void Confirm(Guid actor, Guid allocationId, DateTime now)
     {
-        if (ConfirmedOnUtc is not null || now < CreatedOnUtc || actor == Guid.Empty || allocationId == Guid.Empty)
+        if (!CanConfirmAt(now) || now < CreatedOnUtc || actor == Guid.Empty || allocationId == Guid.Empty)
             throw new InvalidOperationException("Invalid transfer confirmation.");
+        Status = PracticeAddOnTransferStatus.Confirmed;
         ConfirmedBy = actor;
         ConfirmedOnUtc = now;
         ResultAllocationId = allocationId;
+    }
+
+    public bool CanConfirmAt(DateTime now) => Status == PracticeAddOnTransferStatus.PendingPayment &&
+        (QuoteExpiresAtUtc is null || now < QuoteExpiresAtUtc);
+
+    public void Close(Guid actor, DateTime now, bool replaced)
+    {
+        if (Status != PracticeAddOnTransferStatus.PendingPayment || now < CreatedOnUtc || actor == Guid.Empty)
+            throw new InvalidOperationException("Invalid transfer closure.");
+        Status = replaced ? PracticeAddOnTransferStatus.Superseded : PracticeAddOnTransferStatus.Cancelled;
+        ClosedBy = actor;
+        ClosedOnUtc = now;
     }
 }

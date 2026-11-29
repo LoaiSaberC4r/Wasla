@@ -11,7 +11,8 @@ namespace Wasla.Api.Controllers;
 
 public sealed record MovePracticeAllocationRequest(Guid TargetSubscriptionContractId, IReadOnlyList<Guid> ContinuedReceptionIds, string RowVersion);
 public sealed record ReleasePracticeAllocationRequest(string RowVersion, string? Reason = null);
-public sealed record SubmitPracticeTransferBody(PracticeTransferSelection Selection, string QuoteVersion);
+public sealed record SubmitPracticeTransferBody(PracticeTransferSelection Selection, string QuoteVersion, PracticeTransferReplacement? Replaces = null);
+public sealed record CancelPracticeTransferBody(string RowVersion);
 [ApiController, ApiVersion("1.0"), Authorize, Route("api/v{version:apiVersion}/doctors/me/practices/{practiceId:guid}/subscription-allocation")]
 public sealed class PracticeSubscriptionAllocationsController(ISender sender) : ControllerBase
 {
@@ -31,7 +32,7 @@ public sealed class PracticeSubscriptionAllocationsController(ISender sender) : 
     [ProducesResponseType<PracticeTransferView>(200)]
     public async Task<IActionResult> SubmitTransfer(Guid practiceId, SubmitPracticeTransferBody request,
         [FromHeader(Name = "Idempotency-Key")] string key, CancellationToken ct) =>
-        (await sender.Send(new SubmitPracticeTransfer(practiceId, request.Selection, request.QuoteVersion, key), ct)).ToIActionResult(ct);
+        (await sender.Send(new SubmitPracticeTransfer(practiceId, request.Selection, request.QuoteVersion, key, request.Replaces), ct)).ToIActionResult(ct);
 }
 
 public sealed record ConfirmPracticeTransferBody(string RowVersion, string QuoteVersion, decimal AmountReceived,

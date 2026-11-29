@@ -34,7 +34,7 @@ public sealed class AdminSubscriptionsController(ISender sender) : ControllerBas
     [HttpGet("{subscriptionId:guid}/change-requests/{requestId:guid}/upgrade-quote"), Permission(SubscriptionPermissionNames.ReviewChangeRequests)]
     [ProducesResponseType<UpgradeAddOnQuote>(200)]
     public async Task<IActionResult> UpgradeQuote(Guid subscriptionId, Guid requestId, CancellationToken ct) =>
-        (await sender.Send(new UpgradeAddOnQuoteQuery(subscriptionId, RequestId: requestId), ct)).ToIActionResult(ct);
+        (await sender.Send(new UpgradeAddOnQuoteQuery(subscriptionId, RequestId: requestId, Admin: true), ct)).ToIActionResult(ct);
     [HttpPost("{subscriptionId:guid}/change-requests/{requestId:guid}/reject"), Permission(SubscriptionPermissionNames.ReviewChangeRequests)]
     [ProducesResponseType<SubscriptionDetails>(200)]
     public Task<IActionResult> RejectChange(Guid subscriptionId, Guid requestId, SubscriptionMutationRequest request, CancellationToken ct) => Execute(SubscriptionOperation.RejectChange, subscriptionId, request, ct, requestId);

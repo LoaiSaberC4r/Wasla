@@ -20,6 +20,7 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         public OperationalSources Operational { get; set; } = new([], []);
         public FinancialSources? Financial { get; set; }
     }
+    private sealed record ReportDataScope(ReportScope Scope, ReportFeatureScopes Features);
     public Task<Result<ReportModel>> GetAsync(ReportActor actor, string code, ReportFilter filter, CancellationToken ct)
         => BuildAsync(actor, code, filter, false, null, null, ct);
     public Task<Result<ReportModel>> BuildExportAsync(ReportActor actor, string code, ReportFilter filter, string format, CancellationToken ct)
@@ -28,7 +29,8 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         => BuildAsync(ReportActor.Doctor, "queue", new(fromDate, toDate, PracticeId: practiceId), false, null, Phase18PermissionNames.InsightsView, cancellationToken);
 
     private async Task<Result<ReportModel>> BuildAsync(ReportActor actor, string code, ReportFilter filter,
-        bool export, string? format, string? accessPermission, CancellationToken ct, DrilldownSources? drilldownSources = null)
+        bool export, string? format, string? accessPermission, CancellationToken ct, DrilldownSources? drilldownSources = null,
+        ReportDataScope? dataScope = null)
     {
         var definition = ReportDefinitionCatalog.Definitions.SingleOrDefault(d => d.Code == code && d.Actors.Contains(actor));
         if (definition is null) return Result<ReportModel>.Fail(ReportingErrors.NotFound);
@@ -37,31 +39,13 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         if (definition.Financial && (filter.SegmentId != null || filter.VisitTypeId != null || filter.BookingSource != null || filter.ReservationStatus != null || filter.TicketStatus != null))
             return Result<ReportModel>.Fail(ReportingErrors.InvalidFilter);
         if (export && format is not ("pdf" or "xlsx")) return Result<ReportModel>.Fail(ReportingErrors.InvalidFilter);
-        var requiredView = accessPermission ?? (code == "overview" ? ReportDefinitionCatalog.DashboardPermission(actor) : ReportDefinitionCatalog.ViewPermission(actor));
-        var access = await guard.AuthorizeAsync(actor, export ? ReportDefinitionCatalog.ExportPermission(actor, definition.Financial)
-            : requiredView, filter.PracticeId, filter.DoctorId, ct);
-        if (access.IsFailure) return Result<ReportModel>.Fail(access.Errors);
-        var view = await guard.AuthorizeAsync(actor, requiredView, filter.PracticeId, filter.DoctorId, ct);
-        if (view.IsFailure) return Result<ReportModel>.Fail(view.Errors);
-        var scope = view.Value;
-        if (export)
-            scope = scope with { PracticeIds = scope.PracticeIds.Intersect(access.Value.PracticeIds).ToArray() };
-        if (actor == ReportActor.Doctor && code == "practice-comparison" && scope.DoctorId is { } ownerDoctor)
+        if (dataScope is null)
         {
-            var comparison = await subscriptionEntitlements.CurrentPracticeIdsAsync(ownerDoctor, PracticeAddOnCatalog.Comparison, Wasla.Domain.Subscriptions.FeatureAccessLevel.Full, ct);
-            var compared = scope.PracticeIds.Intersect(comparison).ToArray();
-            if (compared.Length < 2) return Result<ReportModel>.Fail(ReportingErrors.Denied);
-            scope = scope with { PracticeIds = compared };
+            var authorized = await ResolveDataScopeAsync(actor, code, definition.Financial, filter, export, accessPermission, ct);
+            if (authorized.IsFailure) return Result<ReportModel>.Fail(authorized.Errors);
+            dataScope = authorized.Value;
         }
-        if (export && actor is ReportActor.Doctor or ReportActor.Reception && scope.PracticeIds.Count == 0)
-            return Result<ReportModel>.Fail(ReportingErrors.Denied);
-        if (definition.Financial)
-        {
-            scope = FinancialScope(scope, code);
-            if (!FinancialPermissions(scope, code) || scope.PracticeIds.Count == 0) return Result<ReportModel>.Fail(ReportingErrors.Denied);
-        }
-        if (code == "security-metadata" && !scope.Permissions.Contains(Phase18PermissionNames.SecurityMetadataView))
-            return Result<ReportModel>.Fail(ReportingErrors.Denied);
+        var scope = dataScope.Scope;
         var resolved = time.Resolve(filter);
         if (resolved.IsFailure)
         {
@@ -88,11 +72,10 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         var warnings = new List<string>();
         if (source.ExcludedSourceCount > 0) warnings.Add("Report.SourceHistoryIncomplete");
         if (filter.ExpenseCategory != null || filter.ReceptionId != null || filter.PlanId != null) warnings.Add("Report.ExpenseFiltersApplyOutgoingCosts");
-        var clinicalAllowed = actor == ReportActor.SuperAdmin || actor == ReportActor.Doctor && scope.Permissions.Contains(PermissionNames.MedicalEncountersViewOwn);
-        if (actor == ReportActor.Doctor && code is "overview" or "patients" or "practice-comparison")
-            metrics.AddRange(await PatientMetricsAsync(scope, source.Tickets, window, clinicalAllowed, ct));
+        if (IncludesDoctorPatientMetrics(actor, code))
+            metrics.AddRange(await PatientMetricsAsync(scope, source.Tickets, window, dataScope.Features.ClinicalPracticeIds, export, ct));
         if (actor == ReportActor.SuperAdmin) metrics.AddRange(await PlatformMetricsAsync(scope, code, window, ct));
-        if (actor == ReportActor.Reception || actor == ReportActor.Doctor && code == "overview") metrics.AddRange(await HandoverMetricsAsync(scope, filter, window, ct));
+        if (IncludesHandovers(actor, code)) metrics.AddRange(await HandoverMetricsAsync(dataScope.Features.HandoverPracticeIds, window, ct));
         if (actor == ReportActor.Reception)
         {
             var receptionUsers = await db.Receptions.AsNoTracking().Where(r => db.DoctorPractices.Any(p => p.DoctorId == r.OwnerDoctorId && scope.PracticeIds.Contains(p.Id)))
@@ -103,14 +86,12 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
                 OperationalKpiCalculator.InWindow(OperationalKpiCalculator.LocalDate(e.RecordedAtUtc, t.TimeZoneId), window)));
             metrics.Add(calculator.Count("ReceptionActivity", count));
         }
-        var financeAllowed = actor == ReportActor.Doctor && FinancialPermissions(scope, "operating-finance") &&
-            (!export || scope.Permissions.Contains(Phase18PermissionNames.DoctorExportFinancial));
-        if (export && actor == ReportActor.Doctor && code is "overview" or "practice-comparison" && !scope.Permissions.Contains(Phase18PermissionNames.DoctorExportFinancial))
+        if (export && IncludesOptionalFinance(actor, code) && dataScope.Features.FinancialPracticeIds is null)
             warnings.Add("Report.FinancialColumnsExcludedForExport");
         FinancialSources? financial = null;
-        if (definition.Financial || (code is "overview" or "practice-comparison") && financeAllowed)
+        if (dataScope.Features.FinancialPracticeIds is { } financialPractices)
         {
-            var financialScope = definition.Financial ? scope : FinancialScope(scope, "operating-finance");
+            var financialScope = scope with { PracticeIds = financialPractices };
             financial = await FinancialSourcesAsync(financialScope, definition.Financial ? code : "operating-finance", window, ct, filter);
             metrics.AddRange(FinancialMetrics(financial, window, definition.Financial ? code : "operating-finance"));
         }
@@ -125,7 +106,8 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         if (export && records.Count > (format == "pdf" ? 5_000 : 25_000))
             return Result<ReportModel>.Fail(ExportTooLarge());
         var series = definition.Financial ? FinancialSeries(financial!, window, code, filter.Grouping) : BuildSeries(source, filter.Grouping, window);
-        var breakdowns = await BuildBreakdownsAsync(scope, source, window, filter.Grouping, financial, definition.Financial, code, policySnapshots, filter, ct);
+        var breakdowns = await BuildBreakdownsAsync(scope, source, window, filter.Grouping, financial, dataScope.Features.FinancialPracticeIds,
+            definition.Financial, code, policySnapshots, filter, export, ct);
         if (actor == ReportActor.SuperAdmin)
         {
             // Any small operational slice suppresses the whole slice family to prevent subtraction attacks.
@@ -173,7 +155,7 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
             var previousFilter = filter with { FromDate = window.FromDate.AddDays(-length), ToDate = window.FromDate.AddDays(-1),
                 AsOfUtc = window.AsOfUtc, ReportTimeZoneId = window.ReportTimeZoneId, ComparePreviousPeriod = false };
             // Comparisons consume metrics only; do not project/enrich an unused previous-period detail page.
-            var previous = await BuildAsync(actor, code, previousFilter, false, null, accessPermission, ct, new DrilldownSources());
+            var previous = await BuildAsync(actor, code, previousFilter, export, format, accessPermission, ct, new DrilldownSources(), dataScope);
             if (previous.IsFailure) return Result<ReportModel>.Fail(previous.Errors);
             foreach (var current in metrics)
             {
@@ -192,8 +174,98 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
             [new("Drilldown", definition.Drilldown), new("ExportPdf", scope.Permissions.Contains(ReportDefinitionCatalog.ExportPermission(actor, definition.Financial))),
              new("ExportExcel", scope.Permissions.Contains(ReportDefinitionCatalog.ExportPermission(actor, definition.Financial)))],
             warnings.Distinct().ToArray(), privacySuppressed ? 0 : source.Reservations.Count + source.Tickets.Count,
-            privacySuppressed ? 0 : source.ExcludedSourceCount, visible, records.Count, comparisons));
+            privacySuppressed ? 0 : source.ExcludedSourceCount, visible, records.Count, comparisons, export ? dataScope.Features : null));
     }
+
+    private async Task<Result<ReportDataScope>> ResolveDataScopeAsync(ReportActor actor, string code, bool financial,
+        ReportFilter filter, bool export, string? accessPermission, CancellationToken ct)
+    {
+        var requiredView = accessPermission ?? (code == "overview" ? ReportDefinitionCatalog.DashboardPermission(actor) : ReportDefinitionCatalog.ViewPermission(actor));
+        Result<ReportScope>? exportAccess = null;
+        if (export)
+        {
+            exportAccess = await guard.AuthorizeAsync(actor, ReportDefinitionCatalog.ExportPermission(actor, financial), filter.PracticeId, filter.DoctorId, ct);
+            if (exportAccess.IsFailure) return Result<ReportDataScope>.Fail(exportAccess.Errors);
+        }
+        var view = await guard.AuthorizeAsync(actor, requiredView, filter.PracticeId, filter.DoctorId, ct);
+        if (view.IsFailure) return Result<ReportDataScope>.Fail(view.Errors);
+        var scope = view.Value;
+        if (exportAccess is not null)
+            scope = scope with { PracticeIds = CurrentPracticeIds(scope).Intersect(CurrentPracticeIds(exportAccess.Value)).ToArray() };
+        if (actor == ReportActor.Doctor && code == "practice-comparison" && scope.DoctorId is { } doctor)
+        {
+            var comparison = await subscriptionEntitlements.CurrentPracticeIdsAsync(doctor, PracticeAddOnCatalog.Comparison, Wasla.Domain.Subscriptions.FeatureAccessLevel.Full, ct);
+            var compared = scope.PracticeIds.Intersect(comparison).ToArray();
+            if (compared.Length < 2) return Result<ReportDataScope>.Fail(ReportingErrors.Denied);
+            scope = scope with { PracticeIds = compared };
+        }
+        if (export && actor is ReportActor.Doctor or ReportActor.Reception && scope.PracticeIds.Count == 0)
+            return Result<ReportDataScope>.Fail(ReportingErrors.Denied);
+        if (code == "security-metadata" && !scope.Permissions.Contains(Phase18PermissionNames.SecurityMetadataView))
+            return Result<ReportDataScope>.Fail(ReportingErrors.Denied);
+
+        IReadOnlyList<Guid>? finance = null;
+        if (financial)
+        {
+            scope = FinancialScope(scope, code);
+            if (!FinancialPermissions(scope, code) || scope.PracticeIds.Count == 0) return Result<ReportDataScope>.Fail(ReportingErrors.Denied);
+            finance = scope.PracticeIds;
+        }
+        else if (IncludesOptionalFinance(actor, code) && FinancialPermissions(scope, "operating-finance"))
+        {
+            var practices = FinancialScope(scope, "operating-finance").PracticeIds;
+            if (!export) finance = practices;
+            else if (scope.Permissions.Contains(Phase18PermissionNames.DoctorExportFinancial))
+            {
+                var financialExport = await guard.AuthorizeAsync(actor, Phase18PermissionNames.DoctorExportFinancial, filter.PracticeId, filter.DoctorId, ct);
+                if (financialExport.IsSuccess)
+                {
+                    var authorized = practices.Intersect(CurrentPracticeIds(financialExport.Value)).ToArray();
+                    if (authorized.Length > 0) finance = authorized;
+                }
+            }
+        }
+
+        IReadOnlyList<Guid> handovers = [];
+        if (IncludesHandovers(actor, code))
+        {
+            var permission = actor == ReportActor.Doctor ? Phase18PermissionNames.DoctorHandoversView : Phase18PermissionNames.HandoverView;
+            var handover = await guard.AuthorizeAsync(actor, permission, filter.PracticeId, null, ct);
+            if (handover.IsSuccess) handovers = scope.PracticeIds.Intersect(CurrentPracticeIds(handover.Value)).ToArray();
+        }
+        IReadOnlyList<Guid> clinical = [];
+        if (IncludesDoctorPatientMetrics(actor, code) && scope.Permissions.Contains(PermissionNames.MedicalEncountersViewOwn))
+        {
+            var feature = CommercialFeatures.FeatureForPermission(PermissionNames.MedicalEncountersViewOwn)!;
+            clinical = export && scope.CommercialReadScopes is { } commercial
+                ? scope.PracticeIds.Intersect(commercial.GetValueOrDefault(feature)?.CurrentPracticeIds ?? []).ToArray()
+                : scope.PracticeIds;
+        }
+        return Result<ReportDataScope>.Ok(new(scope, new(finance, handovers, clinical)));
+    }
+
+    public async Task<bool> CanReleaseExportAsync(ReportModel report, CancellationToken ct)
+    {
+        if (report.ExportFeatureScopes is not { } used) return false;
+        var actor = report.Scope.Actor;
+        var code = report.ReportCode;
+        var definition = ReportDefinitionCatalog.Definitions.Single(d => d.Code == code);
+        var refreshed = await ResolveDataScopeAsync(actor, code, definition.Financial, report.AppliedFilters, true, null, ct);
+        if (refreshed.IsFailure) return false;
+        var current = refreshed.Value;
+        return report.Scope.ActorId == current.Scope.ActorId && report.Scope.DoctorId == current.Scope.DoctorId &&
+            report.Scope.PracticeIds.All(current.Scope.PracticeIds.Contains) &&
+            report.Scope.Permissions.Order().SequenceEqual(current.Scope.Permissions.Order()) &&
+            (used.FinancialPracticeIds ?? []).All((current.Features.FinancialPracticeIds ?? []).Contains) &&
+            used.HandoverPracticeIds.All(current.Features.HandoverPracticeIds.Contains) &&
+            used.ClinicalPracticeIds.All(current.Features.ClinicalPracticeIds.Contains);
+    }
+
+    private static bool IncludesDoctorPatientMetrics(ReportActor actor, string code) => actor == ReportActor.Doctor && code is "overview" or "patients" or "practice-comparison";
+    private static bool IncludesOptionalFinance(ReportActor actor, string code) => actor == ReportActor.Doctor && code is "overview" or "practice-comparison";
+    private static bool IncludesHandovers(ReportActor actor, string code) => actor == ReportActor.Reception || actor == ReportActor.Doctor && code == "overview";
+    private static IEnumerable<Guid> CurrentPracticeIds(ReportScope scope) => scope.CommercialReadScope?.CurrentPracticeIds is { } current
+        ? scope.PracticeIds.Intersect(current) : scope.PracticeIds;
     private static string DrilldownRoute(ReportActor actor, string code, string metricCode, ReportFilter filter)
     {
         var fields = typeof(ReportFilter).GetProperties().Where(p => p.Name is not ("PageNumber" or "ComparePreviousPeriod"))

@@ -20,7 +20,7 @@ using static Wasla.Tests.Integration.Phase13ApiFixture;
 
 namespace Wasla.Tests.Integration;
 
-public sealed class PracticeAddOnApiTests
+public sealed partial class PracticeAddOnApiTests
 {
     private const string Doctor = "/api/v1/doctors/me";
     private const string Admin = "/api/v1/admin";
@@ -107,8 +107,9 @@ public sealed class PracticeAddOnApiTests
         await PurchaseAsync(doctor, admin, app.PracticeId, [Finance]);
         app.Clock.UtcNow = app.Clock.UtcNow.AddDays(5);
         var source = await GetAsync(admin, $"{Admin}/subscriptions/{subscriptionId}");
+        var preview = await GetAsync(doctor, $"{Doctor}/subscriptions/{contract}/upgrade-preview?targetPlan=PROFESSIONAL");
         var change = await SendAsync(doctor, $"{Doctor}/subscriptions/{contract}/change-requests", new
-        { rowVersion = Row(source), changeType = "Upgrade", targetPlanCode = "PROFESSIONAL" });
+        { rowVersion = Row(source), changeType = "Upgrade", targetPlanCode = "PROFESSIONAL", addOnQuoteVersion = Version(preview) });
         var request = change.GetProperty("changeRequests")[0];
         var path = $"{Admin}/subscriptions/{subscriptionId}/change-requests/{request.GetProperty("id").GetGuid()}";
         var quote = await GetAsync(admin, path + "/upgrade-quote");
@@ -139,8 +140,9 @@ public sealed class PracticeAddOnApiTests
         var contract = period.GetProperty("subscriptionContractId").GetGuid();
         var basePath = $"{Admin}/subscriptions/{period.GetProperty("id").GetGuid()}";
         var current = await GetAsync(admin, basePath);
+        var preview = await GetAsync(doctor, $"{Doctor}/subscriptions/{contract}/upgrade-preview?targetPlan=PROFESSIONAL");
         var change = await SendAsync(doctor, $"{Doctor}/subscriptions/{contract}/change-requests",
-            new { rowVersion = Row(current), changeType = "Upgrade", targetPlanCode = "PROFESSIONAL" });
+            new { rowVersion = Row(current), changeType = "Upgrade", targetPlanCode = "PROFESSIONAL", addOnQuoteVersion = Version(preview) });
         var request = change.GetProperty("changeRequests")[0];
         var path = $"{basePath}/change-requests/{request.GetProperty("id").GetGuid()}";
         var quote = await GetAsync(admin, path + "/upgrade-quote");
@@ -156,6 +158,85 @@ public sealed class PracticeAddOnApiTests
             var credits = await db.PracticeAddOnCredits.ToArrayAsync();
             Assert.Equal(4, credits.Length);
             Assert.Equal(500m, credits.Sum(c => c.AppliedAmount));
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task Upgrade_requires_owner_acceptance_after_credit_breakdown_changes(bool sql, bool creditDisappears)
+    {
+        await using var app = await Phase13ApiFixture.CreateAsync(sql);
+        using var doctor = await app.ClientAsync("doctor");
+        using var otherDoctor = await app.ClientAsync("other-doctor");
+        using var admin = await app.ClientAsync("root");
+        var period = await StarterAsync(app, doctor, admin);
+        await PurchaseAsync(doctor, admin, app.PracticeId, [Finance]);
+        var periodId = period.GetProperty("id").GetGuid();
+        var contractId = period.GetProperty("subscriptionContractId").GetGuid();
+        var contractPath = $"{Doctor}/subscriptions/{contractId}";
+        var source = await GetAsync(admin, $"{Admin}/subscriptions/{periodId}");
+        var preview = await GetAsync(doctor, contractPath + "/upgrade-preview?targetPlan=PROFESSIONAL");
+        var intent = new { rowVersion = Row(source), changeType = "Upgrade", targetPlanCode = "PROFESSIONAL" };
+        using var noAcceptance = await PostAsync(doctor, contractPath + "/change-requests", intent);
+        Assert.Equal(HttpStatusCode.Conflict, noAcceptance.StatusCode);
+        var submitted = await SendAsync(doctor, contractPath + "/change-requests",
+            new { intent.rowVersion, intent.changeType, intent.targetPlanCode, addOnQuoteVersion = Version(preview) });
+        var request = Assert.Single(submitted.GetProperty("changeRequests").EnumerateArray());
+        Assert.Equal(Version(preview), Version(request.GetProperty("acceptedUpgradeQuote")));
+        var requestId = request.GetProperty("id").GetGuid();
+        var ownerPath = $"{contractPath}/change-requests/{requestId}";
+        var adminPath = $"{Admin}/subscriptions/{periodId}/change-requests/{requestId}";
+
+        app.Clock.UtcNow = app.Clock.UtcNow.AddDays(2);
+        if (creditDisappears)
+            await app.WithDbAsync(async db =>
+            {
+                (await db.PracticeAddOnPeriods.SingleAsync()).Supersede(app.Clock.UtcNow);
+                await db.SaveChangesAsync();
+            });
+        var revised = await GetAsync(doctor, ownerPath + "/upgrade-quote");
+        Assert.NotEqual(preview.GetProperty("calculatedCredit").GetDecimal(), revised.GetProperty("calculatedCredit").GetDecimal());
+        Assert.Equal(creditDisappears ? 0 : 1, revised.GetProperty("credits").GetArrayLength());
+        Assert.Equal(Version(revised), Version(await GetAsync(admin, adminPath + "/upgrade-quote")));
+        var approval = new { rowVersion = Row(source), changeRowVersion = Row(request), addOnQuoteVersion = Version(revised), amountReceived = revised.GetProperty("amountPayable").GetDecimal() };
+        using var unaccepted = await PostAsync(admin, adminPath + "/approve", approval);
+        Assert.Equal(HttpStatusCode.Conflict, unaccepted.StatusCode);
+        await app.WithDbAsync(async db =>
+        {
+            Assert.False(await db.SubscriptionPayments.AnyAsync(p => p.PaymentType == SubscriptionPaymentType.UpgradeDifference));
+            Assert.Empty(await db.PracticeAddOnCredits.ToArrayAsync());
+        });
+        var revisedAcceptance = new { rowVersion = Row(request), quoteVersion = Version(revised) };
+        using var wrongOwner = await PostAsync(otherDoctor, ownerPath + "/accept-upgrade-quote", revisedAcceptance);
+        Assert.Equal(HttpStatusCode.NotFound, wrongOwner.StatusCode);
+        using var wrongRole = await PostAsync(admin, ownerPath + "/accept-upgrade-quote", revisedAcceptance);
+        Assert.Equal(HttpStatusCode.Forbidden, wrongRole.StatusCode);
+        using var staleQuote = await PostAsync(doctor, ownerPath + "/accept-upgrade-quote", new { rowVersion = Row(request), quoteVersion = Version(preview) });
+        Assert.Equal(HttpStatusCode.Conflict, staleQuote.StatusCode);
+        const string acceptKey = "accept-revised-upgrade";
+        var accepted = await SendAsync(doctor, ownerPath + "/accept-upgrade-quote", revisedAcceptance, acceptKey);
+        var updated = Assert.Single(accepted.GetProperty("changeRequests").EnumerateArray());
+        Assert.Equal(Version(revised), updated.GetProperty("acceptedUpgradeQuoteVersion").GetString());
+        Assert.Equal(revised.GetProperty("credits").GetRawText(), updated.GetProperty("acceptedUpgradeQuote").GetProperty("credits").GetRawText());
+        Assert.NotEqual(Row(request), Row(updated));
+        var replayed = await SendAsync(doctor, ownerPath + "/accept-upgrade-quote", revisedAcceptance, acceptKey);
+        Assert.Equal(Row(updated), Row(Assert.Single(replayed.GetProperty("changeRequests").EnumerateArray())));
+        using var staleRow = await PostAsync(admin, adminPath + "/approve", approval);
+        Assert.Equal(HttpStatusCode.Conflict, staleRow.StatusCode);
+
+        var confirmedBody = new { approval.rowVersion, changeRowVersion = Row(updated), approval.addOnQuoteVersion, approval.amountReceived };
+        const string paymentKey = "confirm-revised-upgrade";
+        await SendAsync(admin, adminPath + "/approve", confirmedBody, paymentKey);
+        await SendAsync(admin, adminPath + "/approve", confirmedBody, paymentKey);
+        using var duplicate = await PostAsync(admin, adminPath + "/approve", confirmedBody);
+        Assert.Equal(HttpStatusCode.Conflict, duplicate.StatusCode);
+        await app.WithDbAsync(async db =>
+        {
+            var payment = await db.SubscriptionPayments.SingleAsync(p => p.PaymentType == SubscriptionPaymentType.UpgradeDifference);
+            Assert.Equal(approval.amountReceived, payment.Amount);
+            Assert.Equal(creditDisappears ? 0 : 1, await db.PracticeAddOnCredits.CountAsync());
+            Assert.Single(await db.SubscriptionHistories.Where(h => h.EventType == "UpgradeQuoteAccepted").ToArrayAsync());
         });
     }
 
@@ -379,8 +460,9 @@ public sealed class PracticeAddOnApiTests
         var targetPeriodId = target.GetProperty("id").GetGuid();
         var targetAdminPath = $"{Admin}/subscriptions/{targetPeriodId}";
         var targetDetails = await GetAsync(admin, targetAdminPath);
+        var preview = await GetAsync(doctor, $"{Doctor}/subscriptions/{selection.targetContractId}/upgrade-preview?targetPlan=PROFESSIONAL");
         var upgrade = await SendAsync(doctor, $"{Doctor}/subscriptions/{selection.targetContractId}/change-requests",
-            new { rowVersion = Row(targetDetails), changeType = "Upgrade", targetPlanCode = "PROFESSIONAL" });
+            new { rowVersion = Row(targetDetails), changeType = "Upgrade", targetPlanCode = "PROFESSIONAL", addOnQuoteVersion = Version(preview) });
         var upgradeRequest = upgrade.GetProperty("changeRequests")[0];
         var upgradePath = $"{targetAdminPath}/change-requests/{upgradeRequest.GetProperty("id").GetGuid()}";
         var upgradeQuote = await GetAsync(admin, upgradePath + "/upgrade-quote");
@@ -395,6 +477,105 @@ public sealed class PracticeAddOnApiTests
             var credit = await db.PracticeAddOnCredits.SingleAsync(c => c.Id == replacement.Id);
             Assert.Equal(149m, credit.AppliedAmount);
             Assert.Equal(2, await db.PracticeAddOnCredits.CountAsync());
+        });
+    }
+
+    [Fact]
+    [Trait("Category", "SQLServerConcurrency")]
+    public async Task Expired_transfer_is_replaced_once_and_cancelled_without_moving_or_charging()
+    {
+        await using var app = await Phase13ApiFixture.CreateAsync(true);
+        using var doctor = await app.ClientAsync("doctor");
+        using var otherDoctor = await app.ClientAsync("other-doctor");
+        using var admin = await app.ClientAsync("root");
+        await StarterAsync(app, doctor, admin);
+        await PurchaseAsync(doctor, admin, app.PracticeId, [Finance]);
+        app.Clock.UtcNow = app.Clock.UtcNow.AddDays(10);
+        var target = await CommercialV12ApiTests.SelectAndActivateAsync(doctor, admin, "STARTER", "replace-transfer-target");
+        var allocationPath = Allocation(app.PracticeId);
+        var allocation = (await GetAsync(doctor, allocationPath)).GetProperty("allocation");
+        var selection = new
+        {
+            targetContractId = target.GetProperty("subscriptionContractId").GetGuid(), continuedReceptionIds = Array.Empty<Guid>(),
+            retainedAddOnCodes = new[] { Finance }, allocationVersion = Row(allocation)
+        };
+        var quote = await SendAsync(doctor, allocationPath + "/transfer-quote", selection);
+        var submitPath = allocationPath + "/transfer-requests";
+        var submittedBody = new { selection, quoteVersion = Version(quote) };
+        var submissions = await Task.WhenAll(PostAsync(doctor, submitPath, submittedBody), PostAsync(doctor, submitPath, submittedBody));
+        using var winner = Assert.Single(submissions, r => r.StatusCode == HttpStatusCode.OK);
+        using var loser = Assert.Single(submissions, r => r.StatusCode == HttpStatusCode.Conflict);
+        var original = await JsonAsync(winner);
+        var originalId = original.GetProperty("id").GetGuid();
+        const string queue = Admin + "/practice-transfer-requests";
+        const string historyPath = Doctor + "/practice-transfer-requests";
+        Assert.Equal(originalId, Assert.Single((await GetAsync(admin, queue)).GetProperty("items").EnumerateArray()).GetProperty("id").GetGuid());
+
+        app.Clock.UtcNow = quote.GetProperty("expiresAtUtc").GetDateTime();
+        Assert.Equal(0, (await GetAsync(admin, queue)).GetProperty("total").GetInt32());
+        Assert.Equal("Stale", Assert.Single((await GetAsync(doctor, historyPath)).GetProperty("items").EnumerateArray()).GetProperty("status").GetString());
+        object Approve(JsonElement request) => new
+        {
+            rowVersion = Row(request), quoteVersion = Version(request.GetProperty("accepted")),
+            amountReceived = request.GetProperty("accepted").GetProperty("quote").GetProperty("amountPayable").GetDecimal()
+        };
+        using var expired = await PostAsync(admin, $"{queue}/{originalId}/approve", Approve(original));
+        Assert.Equal(HttpStatusCode.Conflict, expired.StatusCode);
+        Assert.Contains("Subscription.AddOnTransferQuoteExpired", await expired.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        using var wrongOwner = await PostAsync(otherDoctor, $"{historyPath}/{originalId}/cancel", new { rowVersion = Row(original) });
+        Assert.Equal(HttpStatusCode.NotFound, wrongOwner.StatusCode);
+
+        var revised = await SendAsync(doctor, allocationPath + "/transfer-quote", selection);
+        Assert.NotEqual(Version(quote), Version(revised));
+        var replaces = new { requestId = originalId, rowVersion = Row(original) };
+        var replacement = new { selection, quoteVersion = Version(revised), replaces };
+        var replacements = await Task.WhenAll(PostAsync(doctor, submitPath, replacement), PostAsync(doctor, submitPath, replacement));
+        using var replacementWinner = Assert.Single(replacements, r => r.StatusCode == HttpStatusCode.OK);
+        using var replacementLoser = Assert.Single(replacements, r => r.StatusCode == HttpStatusCode.Conflict);
+        var current = await JsonAsync(replacementWinner);
+        var currentId = current.GetProperty("id").GetGuid();
+        Assert.NotEqual(originalId, currentId);
+        Assert.Equal(currentId, Assert.Single((await GetAsync(admin, queue)).GetProperty("items").EnumerateArray()).GetProperty("id").GetGuid());
+        using var obsolete = await PostAsync(admin, $"{queue}/{originalId}/approve", Approve(original));
+        Assert.Equal(HttpStatusCode.Conflict, obsolete.StatusCode);
+
+        var config = Assert.IsAssignableFrom<IConfigurationRoot>(app.Services.GetRequiredService<IConfiguration>());
+        config["SubscriptionCatalog:AddOns:FINANCIAL_MANAGEMENT:MonthlyPrice"] = "159";
+        config["SubscriptionCatalog:AddOns:FINANCIAL_MANAGEMENT:AnnualPrice"] = "1590";
+        config.Reload();
+        Assert.Equal(0, (await GetAsync(admin, queue)).GetProperty("total").GetInt32());
+        using var repriced = await PostAsync(admin, $"{queue}/{currentId}/approve", Approve(current));
+        Assert.Equal(HttpStatusCode.Conflict, repriced.StatusCode);
+        Assert.Contains("Subscription.AddOnQuoteChanged", await repriced.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+
+        var cancelPath = $"{historyPath}/{currentId}/cancel";
+        var cancelled = await SendAsync(doctor, cancelPath, new { rowVersion = Row(current) }, "cancel-replacement");
+        Assert.Equal("Cancelled", cancelled.GetProperty("status").GetString());
+        Assert.Equal(Row(cancelled), Row(await SendAsync(doctor, cancelPath, new { rowVersion = Row(current) }, "cancel-replacement")));
+        using var cancelledApproval = await PostAsync(admin, $"{queue}/{currentId}/approve", Approve(current));
+        Assert.Equal(HttpStatusCode.Conflict, cancelledApproval.StatusCode);
+        Assert.Empty((await GetAsync(admin, queue + "?size=1")).GetProperty("items").EnumerateArray());
+        var history = (await GetAsync(doctor, historyPath)).GetProperty("items").EnumerateArray().ToArray();
+        Assert.Equal("Superseded", history.Single(r => r.GetProperty("id").GetGuid() == originalId).GetProperty("status").GetString());
+        Assert.Equal("Cancelled", history.Single(r => r.GetProperty("id").GetGuid() == currentId).GetProperty("status").GetString());
+        Assert.Equal(allocation.GetProperty("id").GetGuid(), (await GetAsync(doctor, allocationPath)).GetProperty("allocation").GetProperty("id").GetGuid());
+        await app.WithDbAsync(async db =>
+        {
+            Assert.False(await db.SubscriptionPayments.AnyAsync(p => p.PaymentType == SubscriptionPaymentType.AddOnTransfer));
+            Assert.Empty(await db.PracticeAddOnCredits.ToArrayAsync());
+            Assert.Null((await db.PracticeAddOnPeriods.SingleAsync()).SupersededAtUtc);
+        });
+
+        var finalQuote = await SendAsync(doctor, allocationPath + "/transfer-quote", selection);
+        var final = await SendAsync(doctor, submitPath, new { selection, quoteVersion = Version(finalQuote) });
+        var finalPath = $"{queue}/{final.GetProperty("id").GetGuid()}/approve";
+        await SendAsync(admin, finalPath, Approve(final), "approve-live-transfer");
+        await SendAsync(admin, finalPath, Approve(final), "approve-live-transfer");
+        await app.WithDbAsync(async db =>
+        {
+            Assert.Single(await db.SubscriptionPayments.Where(p => p.PaymentType == SubscriptionPaymentType.AddOnTransfer).ToArrayAsync());
+            Assert.Single(await db.PracticeAddOnCredits.ToArrayAsync());
+            Assert.Single(await db.PracticeSubscriptionAllocations.Where(a => a.DoctorPracticeId == app.PracticeId && a.ReleasedAtUtc == null).ToArrayAsync());
         });
     }
 
@@ -845,6 +1026,64 @@ public sealed class PracticeAddOnApiTests
     private static string AddOns(Guid practice) => $"{Doctor}/practices/{practice}/add-ons";
     private static string Version(JsonElement quote) => quote.GetProperty("quoteVersion").GetString()!;
     private static string Row(JsonElement resource) => resource.GetProperty("rowVersion").GetString()!;
+
+    [Fact]
+    [Trait("Category", "SQLServerConcurrency")]
+    public async Task Remediation_migration_preserves_legacy_transfers_and_closes_duplicate_pending_rows()
+    {
+        await using var app = await Phase13ApiFixture.CreateAsync(true);
+        using var doctor = await app.ClientAsync("doctor");
+        using var admin = await app.ClientAsync("root");
+        await StarterAsync(app, doctor, admin);
+        await PurchaseAsync(doctor, admin, app.PracticeId, [Finance]);
+        app.Clock.UtcNow = app.Clock.UtcNow.AddDays(10);
+        var target = await CommercialV12ApiTests.SelectAndActivateAsync(doctor, admin, "STARTER", "migration-transfer-target");
+        var path = Allocation(app.PracticeId);
+        var allocation = (await GetAsync(doctor, path)).GetProperty("allocation");
+        var selection = new
+        {
+            targetContractId = target.GetProperty("subscriptionContractId").GetGuid(), continuedReceptionIds = Array.Empty<Guid>(),
+            retainedAddOnCodes = new[] { Finance }, allocationVersion = Row(allocation)
+        };
+        var quote = await SendAsync(doctor, path + "/transfer-quote", selection);
+        var original = await SendAsync(doctor, path + "/transfer-requests", new { selection, quoteVersion = Version(quote) });
+        var originalId = original.GetProperty("id").GetGuid();
+        var duplicateId = Guid.NewGuid();
+        var confirmedId = Guid.NewGuid();
+        var ct = TestContext.Current.CancellationToken;
+        await app.WithDbAsync(async db =>
+        {
+            var migrator = db.GetService<IMigrator>();
+            await migrator.MigrateAsync("20261129165321_PracticeLevelSubscriptionAddOns", ct);
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO [PracticeAddOnTransfers] ([Id], [DoctorId], [PracticeId], [SourceAllocationId], [TargetPeriodId],
+                    [AcceptedQuoteJson], [RequestedBy], [CreatedOnUtc], [ConfirmedBy], [ConfirmedOnUtc], [ResultAllocationId])
+                SELECT {duplicateId}, [DoctorId], [PracticeId], [SourceAllocationId], [TargetPeriodId], [AcceptedQuoteJson], [RequestedBy],
+                    DATEADD(second, -1, [CreatedOnUtc]), NULL, NULL, NULL FROM [PracticeAddOnTransfers] WHERE [Id] = {originalId}
+                UNION ALL
+                SELECT {confirmedId}, [DoctorId], [PracticeId], [SourceAllocationId], [TargetPeriodId], [AcceptedQuoteJson], [RequestedBy],
+                    DATEADD(second, -2, [CreatedOnUtc]), [RequestedBy], [CreatedOnUtc], [SourceAllocationId]
+                    FROM [PracticeAddOnTransfers] WHERE [Id] = {originalId};
+                """, ct);
+            await migrator.MigrateAsync(cancellationToken: ct);
+            await migrator.MigrateAsync(cancellationToken: ct);
+            var rows = await db.PracticeAddOnTransfers.AsNoTracking().ToDictionaryAsync(r => r.Id, ct);
+            Assert.Equal(3, rows.Count);
+            Assert.Equal(PracticeAddOnTransferStatus.PendingPayment, rows[originalId].Status);
+            Assert.Equal(PracticeAddOnTransferStatus.Confirmed, rows[confirmedId].Status);
+            Assert.Equal(PracticeAddOnTransferStatus.Superseded, rows[duplicateId].Status);
+            Assert.NotNull(rows[duplicateId].ClosedOnUtc);
+            Assert.Null(rows[originalId].QuoteExpiresAtUtc);
+            Assert.All(rows.Values, r => Assert.Equal(rows[originalId].AcceptedQuoteJson, r.AcceptedQuoteJson));
+        });
+        var pending = Assert.Single((await GetAsync(admin, $"{Admin}/practice-transfer-requests")).GetProperty("items").EnumerateArray());
+        Assert.Equal(originalId, pending.GetProperty("id").GetGuid());
+        Assert.Equal(Version(quote), Version(pending.GetProperty("accepted")));
+        await SendAsync(admin, $"{Admin}/practice-transfer-requests/{originalId}/approve", new
+        {
+            rowVersion = Row(pending), quoteVersion = Version(quote), amountReceived = quote.GetProperty("quote").GetProperty("amountPayable").GetDecimal()
+        });
+    }
 
     [Fact]
     [Trait("Category", "SQLServerConcurrency")]

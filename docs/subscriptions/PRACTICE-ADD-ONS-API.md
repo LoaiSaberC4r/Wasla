@@ -45,25 +45,37 @@ If prices change before payment, preview the saved target and retained allocatio
 
 ## Upgrades and recommendations
 
-The doctor can retrieve `GET /doctors/me/subscriptions/{contractId}/upgrade-preview?targetPlan=PROFESSIONAL`. The response shows the existing full-period base difference, per-source unused credit, aggregate and applied credit, and final cash. The existing change-request endpoint still records the upgrade intent.
+The doctor can retrieve `GET /doctors/me/subscriptions/{contractId}/upgrade-preview?targetPlan=PROFESSIONAL`. The response shows the full-period base difference, per-source unused credit, aggregate and applied credit, and final cash. Send the displayed `quoteVersion` as `addOnQuoteVersion` on the existing change-request POST to accept those terms. The token is required when the quote contains add-on credits. A legacy request with no accepted quote and no applicable credits can follow the existing base-upgrade flow. The change request exposes `acceptedUpgradeQuote` and `acceptedUpgradeQuoteVersion`.
 
-Before confirming, use `GET /admin/subscriptions/{subscriptionId}/change-requests/{requestId}/upgrade-quote`. Pass its version as `addOnQuoteVersion` and its `amountPayable` as `amountReceived` to the existing approval route. The approval keeps the base period end and supersedes only modules fully included by the new plan. Zero cash still requires explicit approval.
+| Method and path | Body or result | Permission |
+| --- | --- | --- |
+| GET `/doctors/me/subscriptions/{contractId}/change-requests/{requestId}/upgrade-quote` | Current terms for the owner's pending upgrade | `Subscriptions.ViewOwn` |
+| POST `/doctors/me/subscriptions/{contractId}/change-requests/{requestId}/accept-upgrade-quote` | `{ rowVersion, quoteVersion }` returns updated subscription details | `Subscriptions.RequestChangeOwn` |
+| GET `/admin/subscriptions/{subscriptionId}/change-requests/{requestId}/upgrade-quote` | Current terms for a pending upgrade | `Subscriptions.ReviewChangeRequests` |
+
+For revisions, send the pending change request's row version in the owner acceptance body. Use the updated change row version for administrative approval. The admin passes the current quote version as `addOnQuoteVersion` and `amountPayable` as `amountReceived`. Confirmation recalculates under the commercial transaction lock and requires the doctor's accepted version to match when credits apply or the doctor previously accepted a quote. This includes revisions that remove all credits. Approval keeps the original base period end and supersedes only the modules fully included by the new plan. Zero cash still requires explicit approval.
 
 `GET /doctors/me/subscriptions/{contractId}/upgrade-recommendations` compares current configuration and higher plans with sufficient capacity. POST to the same path with an array of `{ practiceId, codes }` to include additional eligible modules. The response includes full-period differences, remaining modules, capacity, and the current credit estimate. Use the recommendation to explain choices before submitting any change.
 
 ## Transfers
 
 1. Submit `{ targetContractId, continuedReceptionIds, retainedAddOnCodes, allocationVersion }` to `POST /doctors/me/practices/{id}/subscription-allocation/transfer-quote`. The response shows source grants, target charge, calculated and applied credits, cash payable, and features that will be lost.
-2. Send `{ selection, quoteVersion }` to `POST /doctors/me/practices/{id}/subscription-allocation/transfer-requests`. The doctor explicitly confirms a zero-cash transfer through this call. An additional cash amount creates an owner-approved intent for administrative confirmation.
-3. Read doctor transfer history at `GET /doctors/me/practice-transfer-requests`. The admin queue is at `GET /admin/practice-transfer-requests`. The admin confirms a paid request with `POST /admin/practice-transfer-requests/{id}/approve` and `{ rowVersion, quoteVersion, amountReceived, paidAtUtc?, reference? }`.
+2. Send `{ selection, quoteVersion, replaces? }` to `POST /doctors/me/practices/{id}/subscription-allocation/transfer-requests`. The doctor explicitly confirms a zero-cash transfer through this call. An additional cash amount creates an owner-approved intent for administrative confirmation. A practice can have one open request. To replace it, obtain a fresh quote and include `replaces: { requestId, rowVersion }` for the existing request. A successful replacement retains the original as `Superseded`.
+3. Read doctor transfer history at `GET /doctors/me/practice-transfer-requests`. Cancel an open or stale request with `POST /doctors/me/practice-transfer-requests/{id}/cancel` and `{ rowVersion }`. Transfer history includes `status` and `closedOnUtc`. Values are `PendingPayment`, `Confirmed`, `Stale`, `Cancelled`, and `Superseded`. `Stale` reflects the request's current quote validity and eligibility. New quote responses and accepted snapshots include `expiresAtUtc`, an exclusive UTC boundary. Legacy requests without an expiry timestamp are checked against current terms.
+4. The admin queue at `GET /admin/practice-transfer-requests` contains actionable requests. The admin confirms a paid request with `POST /admin/practice-transfer-requests/{id}/approve` and `{ rowVersion, quoteVersion, amountReceived, paidAtUtc?, reference? }`.
 
 An allowed transfer writes the replacement allocation and any replacement add-on together. In a replacement, effective paid value equals cash plus applied credit. A target plan that already includes a module continues access through its base feature. A transfer to Booking Only or an explicit release ends the Full Platform add-on. A paid future selection that retains the current allocation causes a conflict with the affected subscription ID and UTC start.
+
+## Report export comparisons
+
+XLSX and PDF exports use the same authorized practices and feature scopes for both periods, including the visit history used for patient cohorts. Financial figures require applicable financial coverage within the export scope. The server rechecks view, export, comparison, financial, clinical, and handover coverage used by the report before delivering the rendered file. A lost grant results in a denied response and a `DeniedBeforeRelease` audit entry.
 
 ## Errors and payment history
 
 | Code suffix under `Subscription.` | UI response |
 | --- | --- |
-| `AddOnQuoteChanged` | The error details contain `quoteVersion` and `amountPayable`. Fetch the complete terms from the applicable quote or preview endpoint and present them for acceptance. Purchase and unpaid renewal revisions use the existing request. A revised transfer uses a fresh owner intent. |
+| `AddOnQuoteChanged` | The error details contain `quoteVersion` and `amountPayable`. Fetch the complete terms from the applicable quote or preview endpoint and present them for acceptance. Purchase, upgrade, and unpaid renewal revisions use the existing request. A transfer revision uses a replacement request. |
+| `AddOnTransferAlreadyPending`, `AddOnTransferQuoteExpired` | Load the owner's transfer history and use the cancellation or replacement route. |
 | `StaleRowVersion`, `AddOnScopeChanged` | Reload the practice or request and refresh its commercial state. |
 | `AddOnAlreadyIncluded`, `AddOnAlreadyActive`, `AddOnAlreadyPending` | Refresh module availability and request status. |
 | `AddOnIneligiblePeriod`, `AddOnDependencyMissing`, `AddOnCatalogUnavailable` | Present the eligibility requirement and refresh the catalog. |

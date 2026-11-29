@@ -314,14 +314,22 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
         var change = new SubscriptionChangeRequest(s.Id, actor, r.ChangeType.Value, t, Math.Max(0, t.PriceAmount - s.PriceAmount), now);
         var retained = r.RetainedAllocations ?? (r.ChangeType == SubscriptionChangeType.Upgrade ? null : await SnapshotAllocationsAsync(s.SubscriptionContractId, ct));
         change.SetRetainedAllocations(retained);
-        if (r.ChangeType != SubscriptionChangeType.Upgrade)
+        if (r.ChangeType == SubscriptionChangeType.Upgrade)
+        {
+            var (quote, _) = await UpgradeQuoteAsync(s, t, change.DifferenceAmount, now, ct);
+            if ((quote.Credits.Count > 0 || r.AddOnQuoteVersion is not null) && r.AddOnQuoteVersion != quote.QuoteVersion)
+                return Result.Fail(AddOnLifecycleQuoteChanged(quote.QuoteVersion, quote.AmountPayable));
+            if (r.AddOnQuoteVersion is not null) change.AcceptUpgradeQuote(quote);
+        }
+        else
         {
             var addOnSelection = await ValidateRenewalAddOnIntentAsync(s, t, retained!, r.AddOnSelections, r.AddOnQuoteVersion, now, ct);
             if (addOnSelection.IsFailure) return addOnSelection;
             change.SetAddOnSelections(r.AddOnSelections, r.AddOnQuoteVersion);
         }
         store.Add(change);
-        lifecycle.History(s, "ChangeRequested", s.Status, actor, r.Reason, "change-requested:" + change.Id, metadata: new { change.Id, change.ChangeType });
+        lifecycle.History(s, "ChangeRequested", s.Status, actor, r.Reason, "change-requested:" + change.Id,
+            metadata: new { change.Id, change.ChangeType, change.AcceptedUpgradeQuote }, eventAtUtc: now);
         return Result.Ok();
     }
     private async Task<Result> ReviewAsync(DoctorSubscription s, Guid actor, SubscriptionCommand command, DateTime now, CancellationToken ct)
@@ -336,8 +344,10 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
         var oldTerms = s.TermsSnapshotJson;
         if (approve && change.ChangeType == SubscriptionChangeType.Upgrade)
         {
-            var (quote, sources) = await UpgradeQuoteAsync(s, change.TargetTerms, change.Id, change.DifferenceAmount, now, ct);
-            if ((quote.Credits.Count > 0 || command.Request.AddOnQuoteVersion is not null) && command.Request.AddOnQuoteVersion != quote.QuoteVersion)
+            var (quote, sources) = await UpgradeQuoteAsync(s, change.TargetTerms, change.DifferenceAmount, now, ct);
+            var requiresAcceptance = quote.Credits.Count > 0 || change.AcceptedUpgradeQuoteVersion is not null;
+            if ((requiresAcceptance && change.AcceptedUpgradeQuoteVersion != quote.QuoteVersion) ||
+                ((requiresAcceptance || command.Request.AddOnQuoteVersion is not null) && command.Request.AddOnQuoteVersion != quote.QuoteVersion))
                 return Result.Fail(AddOnLifecycleQuoteChanged(quote.QuoteVersion, quote.AmountPayable));
             var payment = await ConfirmPaymentAsync(s, command.Request, command.IdempotencyKey, actor, SubscriptionPaymentType.UpgradeDifference, quote.AmountPayable, now, ct);
             if (payment.IsFailure) return payment;

@@ -10,7 +10,7 @@ using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Reports;
 
 internal sealed class ReportExportService(WaslaDbContext db, IReportingQueryService reports, IReportDocumentRenderer renderer,
-    IReportingAccessGuard guard, IPrivateMediaReader media, IDateTimeProvider clock) : IReportExportService
+    IPrivateMediaReader media, IDateTimeProvider clock) : IReportExportService
 {
     public async Task<Result<ReportExportFile>> ExportAsync(ReportActor actor, string code, ReportFilter filter, string format,
         string language, bool landscape, CancellationToken ct)
@@ -47,12 +47,7 @@ internal sealed class ReportExportService(WaslaDbContext db, IReportingQueryServ
             return Result<ReportExportFile>.Fail(ReportingQueryService.ExportTooLarge());
         }
         // Long-running renders recheck current authorization before releasing bytes.
-        var definition = ReportDefinitionCatalog.Definitions.Single(d => d.Code == code);
-        var current = await guard.AuthorizeAsync(actor, ReportDefinitionCatalog.ExportPermission(actor, definition.Financial), filter.PracticeId, filter.DoctorId, ct);
-        var view = await guard.AuthorizeAsync(actor, code == "overview" ? ReportDefinitionCatalog.DashboardPermission(actor) : ReportDefinitionCatalog.ViewPermission(actor),
-            filter.PracticeId, filter.DoctorId, ct);
-        if (current.IsFailure || view.IsFailure || scope.PracticeIds.Any(id => !current.Value.PracticeIds.Contains(id) || !view.Value.PracticeIds.Contains(id)) ||
-            !scope.Permissions.Order().SequenceEqual(view.Value.Permissions.Order()))
+        if (!await reports.CanReleaseExportAsync(report, ct))
         {
             await AuditAsync(report, format, language, "DeniedBeforeRelease", "Report.AuthorizationChanged", null, ct);
             return Result<ReportExportFile>.Fail(ReportingErrors.Denied);

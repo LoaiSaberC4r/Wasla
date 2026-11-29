@@ -46,6 +46,7 @@ internal sealed class ContractSubscriptionCommandValidator : AbstractValidator<C
         RuleFor(x => x.IdempotencyKey).NotEmpty().MaximumLength(150);
         RuleFor(x => x.Request.RowVersion).Must(x => x is not null && Wasla.Application.Features.Doctors.RowVersionCodec.IsValid(x));
         RuleFor(x => x.Request.RetainedAllocations).Must(x => x is null || x.Count <= 10000);
+        RuleFor(x => x.Request.AddOnQuoteVersion).Length(64).When(x => x.Request.AddOnQuoteVersion is not null);
     }
 }
 internal sealed class ContractSubscriptionCommandHandler(SubscriptionManager manager) : ICommandHandler<ContractSubscriptionCommand, SubscriptionDetails>

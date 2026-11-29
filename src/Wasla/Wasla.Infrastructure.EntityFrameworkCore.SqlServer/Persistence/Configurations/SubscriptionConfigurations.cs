@@ -155,6 +155,8 @@ internal sealed class SubscriptionChangeRequestConfiguration : IWriteEntityConfi
         b.Property(x => x.EffectiveAtUtc).HasColumnType("datetime2(7)");
         b.Property(x => x.TargetTermsSnapshotJson);
         b.Property(x => x.AddOnSelectionQuoteVersion).HasMaxLength(64);
+        b.Property(x => x.AcceptedUpgradeQuoteVersion).HasMaxLength(64);
+        b.Ignore(x => x.AcceptedUpgradeQuote);
         b.Ignore(x => x.AddOnSelections);
         b.Property(x => x.RowVersion).IsRowVersion();
         b.HasOne<DoctorSubscription>().WithMany().HasForeignKey(x => x.SubscriptionId).OnDelete(DeleteBehavior.Restrict);

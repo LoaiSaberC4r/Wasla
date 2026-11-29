@@ -10,13 +10,17 @@ using Wasla.Domain.Subscriptions;
 
 namespace Wasla.Application.Features.Subscriptions;
 
-public sealed record PracticeTransferQuoteView(PracticeTransferQuote Quote, string QuoteVersion);
+public sealed record PracticeTransferQuoteView(PracticeTransferQuote Quote, string QuoteVersion, DateTime? ExpiresAtUtc);
 public sealed record PracticeTransferView(Guid Id, PracticeTransferQuoteView Accepted, string RowVersion,
-    DateTime CreatedOnUtc, DateTime? ConfirmedOnUtc, Guid? ResultAllocationId);
+    DateTime CreatedOnUtc, DateTime? ConfirmedOnUtc, Guid? ResultAllocationId, PracticeAddOnTransferStatus Status, DateTime? ClosedOnUtc);
 public sealed record PracticeTransferPage(IReadOnlyList<PracticeTransferView> Items, int Total, int Page, int Size);
 public sealed record QuotePracticeTransfer(Guid PracticeId, PracticeTransferSelection Selection) : IQuery<PracticeTransferQuoteView>;
 public sealed record ListPracticeTransfers(bool Admin, int Page = 1, int Size = 20) : IQuery<PracticeTransferPage>;
-public sealed record SubmitPracticeTransfer(Guid PracticeId, PracticeTransferSelection Selection, string QuoteVersion, string Key)
+public sealed record PracticeTransferReplacement(Guid RequestId, string RowVersion);
+public sealed record SubmitPracticeTransfer(Guid PracticeId, PracticeTransferSelection Selection, string QuoteVersion, string Key,
+    PracticeTransferReplacement? Replaces = null)
+    : ICommand<PracticeTransferView>, ITransactionalCommand<WaslaWritePersistence>;
+public sealed record CancelPracticeTransfer(Guid RequestId, string RowVersion, string Key)
     : ICommand<PracticeTransferView>, ITransactionalCommand<WaslaWritePersistence>;
 public sealed record ConfirmPracticeTransfer(Guid RequestId, string RowVersion, string QuoteVersion, decimal AmountReceived,
     string Key, DateTime? PaidAtUtc = null, string? Reference = null)
@@ -51,6 +55,21 @@ internal sealed class SubmitPracticeTransferValidator : AbstractValidator<Submit
         RuleFor(x => x.Selection).NotNull().SetValidator(new PracticeTransferSelectionValidator());
         RuleFor(x => x.QuoteVersion).NotEmpty().Length(64);
         RuleFor(x => x.Key).NotEmpty().MaximumLength(150);
+        When(x => x.Replaces is not null, () =>
+        {
+            RuleFor(x => x.Replaces!.RequestId).NotEmpty();
+            RuleFor(x => x.Replaces!.RowVersion).Must(RowVersionCodec.IsValid);
+        });
+    }
+}
+
+internal sealed class CancelPracticeTransferValidator : AbstractValidator<CancelPracticeTransfer>
+{
+    public CancelPracticeTransferValidator()
+    {
+        RuleFor(x => x.RequestId).NotEmpty();
+        RuleFor(x => x.RowVersion).Must(RowVersionCodec.IsValid);
+        RuleFor(x => x.Key).NotEmpty().MaximumLength(150);
     }
 }
 
@@ -78,20 +97,23 @@ internal sealed class ListPracticeTransfersValidator : AbstractValidator<ListPra
 
 internal sealed class PracticeTransferHandlers(PracticeSubscriptionAllocationService service) :
     IQueryHandler<QuotePracticeTransfer, PracticeTransferQuoteView>, IQueryHandler<ListPracticeTransfers, PracticeTransferPage>,
-    ICommandHandler<SubmitPracticeTransfer, PracticeTransferView>, ICommandHandler<ConfirmPracticeTransfer, PracticeTransferView>
+    ICommandHandler<SubmitPracticeTransfer, PracticeTransferView>, ICommandHandler<ConfirmPracticeTransfer, PracticeTransferView>,
+    ICommandHandler<CancelPracticeTransfer, PracticeTransferView>
 {
     public Task<Result<PracticeTransferQuoteView>> Handle(QuotePracticeTransfer input, CancellationToken ct) => service.QuoteTransferAsync(input, ct);
     public Task<Result<PracticeTransferPage>> Handle(ListPracticeTransfers input, CancellationToken ct) => service.ListTransfersAsync(input, ct);
     public Task<Result<PracticeTransferView>> Handle(SubmitPracticeTransfer input, CancellationToken ct) => service.SubmitTransferAsync(input, ct);
     public Task<Result<PracticeTransferView>> Handle(ConfirmPracticeTransfer input, CancellationToken ct) => service.ConfirmTransferAsync(input, ct);
+    public Task<Result<PracticeTransferView>> Handle(CancelPracticeTransfer input, CancellationToken ct) => service.CancelTransferAsync(input, ct);
 }
 
 public sealed partial class PracticeSubscriptionAllocationService
 {
-    private static PracticeTransferQuoteView TransferQuoteView(PracticeTransferQuote quote) => new(quote, SubscriptionManager.MutationFingerprint(quote));
-    private static PracticeTransferView TransferView(PracticeAddOnTransfer transfer) =>
-        new(transfer.Id, TransferQuoteView(transfer.AcceptedQuote), Convert.ToBase64String(transfer.RowVersion),
-            transfer.CreatedOnUtc, transfer.ConfirmedOnUtc, transfer.ResultAllocationId);
+    private static PracticeTransferQuoteView TransferQuoteView(PracticeTransferQuote quote) =>
+        new(quote, SubscriptionManager.MutationFingerprint(quote), quote.ValidUntilUtc);
+    private static PracticeTransferView TransferView(PracticeAddOnTransfer transfer, PracticeAddOnTransferStatus? status = null) =>
+        new(transfer.Id, TransferQuoteView(transfer.AcceptedQuote) with { ExpiresAtUtc = transfer.QuoteExpiresAtUtc }, Convert.ToBase64String(transfer.RowVersion),
+            transfer.CreatedOnUtc, transfer.ConfirmedOnUtc, transfer.ResultAllocationId, status ?? transfer.Status, transfer.ClosedOnUtc);
     private static PracticeTransferSelection Normalize(PracticeTransferSelection selection) => selection with
     {
         ContinuedReceptionIds = selection.ContinuedReceptionIds.Order().ToArray(),
@@ -125,8 +147,42 @@ public sealed partial class PracticeSubscriptionAllocationService
     {
         var actor = input.Admin ? await subscriptions.AdminAsync(SubscriptionPermissionNames.Activate, ct) : await ActorDoctorAsync(SubscriptionPermissionNames.AllocationsManageOwn, ct);
         if (!actor.HasValue) return Result<PracticeTransferPage>.Fail(SubscriptionErrors.Denied());
-        var (items, total) = await store.AddOnTransfersAsync(input.Admin ? null : actor, input.Admin, input.Page, input.Size, ct);
-        return Result<PracticeTransferPage>.Ok(new(items.Select(TransferView).ToArray(), total, input.Page, input.Size));
+        var now = clock.UtcNow;
+        var views = new List<PracticeTransferView>();
+        if (!input.Admin)
+        {
+            var (history, historyTotal) = await store.AddOnTransfersAsync(actor, null, input.Page, input.Size, ct);
+            foreach (var request in history)
+            {
+                var stale = request.Status == PracticeAddOnTransferStatus.PendingPayment && !await TransferIsActionableAsync(request, now, ct);
+                views.Add(TransferView(request, stale ? PracticeAddOnTransferStatus.Stale : null));
+            }
+            return Result<PracticeTransferPage>.Ok(new(views, historyTotal, input.Page, input.Size));
+        }
+
+        // Apply live pricing and eligibility before paging, so stale requests never occupy an actionable slot.
+        const int batchSize = 100;
+        var skip = (input.Page - 1) * input.Size;
+        var total = 0;
+        for (var batch = 1; ; batch++)
+        {
+            var (candidates, candidateTotal) = await store.AddOnTransfersAsync(null, now, batch, batchSize, ct);
+            foreach (var request in candidates)
+            {
+                if (!await TransferIsActionableAsync(request, now, ct)) continue;
+                if (total++ >= skip && views.Count < input.Size) views.Add(TransferView(request));
+            }
+            if (batch * batchSize >= candidateTotal) break;
+        }
+        return Result<PracticeTransferPage>.Ok(new(views, total, input.Page, input.Size));
+    }
+
+    private async Task<bool> TransferIsActionableAsync(PracticeAddOnTransfer transfer, DateTime now, CancellationToken ct)
+    {
+        if (!transfer.CanConfirmAt(now)) return false;
+        var accepted = TransferQuoteView(transfer.AcceptedQuote);
+        var latest = await BuildTransferQuoteAsync(transfer.DoctorId, transfer.PracticeId, accepted.Quote.Selection, now, ct);
+        return latest.IsSuccess && TransferQuoteView(latest.Value).QuoteVersion == accepted.QuoteVersion;
     }
 
     private async Task<Result<PracticeTransferQuote>> BuildTransferQuoteAsync(Guid doctorId, Guid practiceId,
@@ -175,10 +231,14 @@ public sealed partial class PracticeSubscriptionAllocationService
         var settings = options.CurrentValue;
         var definitions = PracticeAddOnCatalog.Read(settings);
         var lines = new List<PracticeTransferAddOnLine>(active.Length);
+        var expires = period.EndsAtUtc!.Value;
+        if (sourcePeriod?.EndsAtUtc is { } sourceEnd && sourceEnd < expires) expires = sourceEnd;
         foreach (var addOn in active)
         {
             var definition = definitions.Single(m => m.Code == addOn.Code);
             var unusedDays = Math.Min(addOn.PurchasedDays, PracticeAddOnPricing.BillableDays(now, addOn.EndsAtUtc));
+            var creditBoundary = addOn.EndsAtUtc.AddDays(1 - unusedDays);
+            if (creditBoundary < expires) expires = creditBoundary;
             var unused = PracticeAddOnPricing.UnusedValue(addOn.EffectivePaidAmount, addOn.PurchasedDays, addOn.EndsAtUtc, now);
             var included = definition.Included(targetTerms.Features);
             PracticeAddOnTerms? replacement = null;
@@ -192,6 +252,8 @@ public sealed partial class PracticeSubscriptionAllocationService
                 if (replacement is null || replacement.Currency != period.Currency)
                     return Result<PracticeTransferQuote>.Fail(SubscriptionErrors.Conflict("AddOnCatalogUnavailable"));
                 applied = Math.Min(replacement.AcceptedAmount, PracticeAddOnPricing.Round(unused));
+                var priceBoundary = period.EndsAtUtc.Value.AddDays(1 - PracticeAddOnPricing.BillableDays(now, period.EndsAtUtc.Value));
+                if (priceBoundary < expires) expires = priceBoundary;
             }
             lines.Add(new(addOn.Id, addOn.Code, included ? "Included" : replacement is null ? "Ended" : "Replaced",
                 addOn.EffectivePaidAmount, unusedDays, unused, applied, (replacement?.AcceptedAmount ?? 0) - applied, replacement));
@@ -203,7 +265,7 @@ public sealed partial class PracticeSubscriptionAllocationService
         return Result<PracticeTransferQuote>.Ok(new(doctorId, practiceId, source.Id, sourcePeriod?.Id, period.Id,
             Convert.ToBase64String(period.RowVersion), period.EndsAtUtc!.Value, selection, lines, lost, targetTerms.PlanCode, targetTerms.BillingCycle,
             period.ReceptionLimit, assignments.Where(a => a.IsActive).Select(a => a.ReceptionId).Order().ToArray(),
-            definitions.Where(m => m.Included(targetTerms.Features)).Select(m => m.Code).ToArray(), eligibleReplacements));
+            definitions.Where(m => m.Included(targetTerms.Features)).Select(m => m.Code).ToArray(), eligibleReplacements) { ValidUntilUtc = expires });
     }
 
     public async Task<Result<PracticeTransferView>> SubmitTransferAsync(SubmitPracticeTransfer input, CancellationToken ct)
@@ -214,7 +276,9 @@ public sealed partial class PracticeSubscriptionAllocationService
         await store.AcquireSubscriptionCapacityLockAsync(doctorId.Value, ct);
         var key = input.Key.Trim();
         var selection = Normalize(input.Selection);
-        var fingerprint = SubscriptionManager.MutationFingerprint(new { Operation = "AddOnTransferSubmit", actor, input.PracticeId, selection, input.QuoteVersion });
+        var fingerprint = input.Replaces is null
+            ? SubscriptionManager.MutationFingerprint(new { Operation = "AddOnTransferSubmit", actor, input.PracticeId, selection, input.QuoteVersion })
+            : SubscriptionManager.MutationFingerprint(new { Operation = "AddOnTransferReplace", actor, input.PracticeId, selection, input.QuoteVersion, input.Replaces });
         var replay = await ReplayTransferAsync(actor, key, fingerprint, ct);
         if (replay is not null) return replay;
         var now = clock.UtcNow;
@@ -225,6 +289,18 @@ public sealed partial class PracticeSubscriptionAllocationService
         if (quote.QuoteVersion != input.QuoteVersion)
             return Result<PracticeTransferView>.Fail(SubscriptionManager.AddOnLifecycleQuoteChanged(quote.QuoteVersion, quote.Quote.AmountPayable));
         var transfer = new PracticeAddOnTransfer(currentQuote.Value, actor, now);
+        var pending = await store.PendingAddOnTransferAsync(input.PracticeId, ct);
+        if (input.Replaces is { } replacement)
+        {
+            if (pending is null || pending.Id != replacement.RequestId)
+                return Result<PracticeTransferView>.Fail(SubscriptionErrors.Conflict("AddOnRequestAlreadyProcessed"));
+            if (!TransferRowMatches(pending, replacement.RowVersion))
+                return Result<PracticeTransferView>.Fail(SubscriptionErrors.Conflict("StaleRowVersion"));
+            await CloseTransferAsync(pending, actor, now, transfer.Id, ct);
+            await store.SaveChangesAsync(ct); // Release the pending slot inside the same transaction as the replacement.
+        }
+        else if (pending is not null)
+            return Result<PracticeTransferView>.Fail(SubscriptionErrors.Conflict("AddOnTransferAlreadyPending"));
         store.Add(transfer);
         if (currentQuote.Value.AmountPayable == 0)
         {
@@ -240,6 +316,39 @@ public sealed partial class PracticeSubscriptionAllocationService
         return await SaveTransferAsync(transfer, actor, key, fingerprint, now, ct);
     }
 
+    public async Task<Result<PracticeTransferView>> CancelTransferAsync(CancelPracticeTransfer input, CancellationToken ct)
+    {
+        var doctor = await ActorDoctorAsync(SubscriptionPermissionNames.AllocationsManageOwn, ct);
+        if (!doctor.HasValue) return Result<PracticeTransferView>.Fail(SubscriptionErrors.Denied());
+        if (await store.TransferDoctorIdAsync(input.RequestId, ct) != doctor)
+            return Result<PracticeTransferView>.Fail(SubscriptionErrors.NotFound);
+        var actor = current.UserId!.Value;
+        await store.AcquireSubscriptionCapacityLockAsync(doctor.Value, ct);
+        var key = input.Key.Trim();
+        var fingerprint = SubscriptionManager.MutationFingerprint(new { Operation = "AddOnTransferCancel", actor, Input = input with { Key = key } });
+        var replay = await ReplayTransferAsync(actor, key, fingerprint, ct);
+        if (replay is not null) return replay;
+        var transfer = (await store.AddOnTransferAsync(input.RequestId, ct))!;
+        if (transfer.Status != PracticeAddOnTransferStatus.PendingPayment)
+            return Result<PracticeTransferView>.Fail(SubscriptionErrors.Conflict("AddOnRequestAlreadyProcessed"));
+        if (!TransferRowMatches(transfer, input.RowVersion))
+            return Result<PracticeTransferView>.Fail(SubscriptionErrors.Conflict("StaleRowVersion"));
+        var now = clock.UtcNow;
+        await CloseTransferAsync(transfer, actor, now, null, ct);
+        return await SaveTransferAsync(transfer, actor, key, fingerprint, now, ct);
+    }
+
+    private static bool TransferRowMatches(PracticeAddOnTransfer transfer, string value) =>
+        RowVersionCodec.Decode(value) is { } row && transfer.RowVersion.AsSpan().SequenceEqual(row);
+
+    private async Task CloseTransferAsync(PracticeAddOnTransfer transfer, Guid actor, DateTime now, Guid? replacementId, CancellationToken ct)
+    {
+        transfer.Close(actor, now, replacementId.HasValue);
+        var target = (await store.FindAsync(transfer.TargetPeriodId, ct))!;
+        lifecycle.History(target, replacementId.HasValue ? "AddOnTransferSuperseded" : "AddOnTransferCancelled", target.Status, actor, null,
+            $"transfer-closed:{transfer.Id}", metadata: new { transfer.Id, transfer.PracticeId, ReplacementRequestId = replacementId }, eventAtUtc: now);
+    }
+
     public async Task<Result<PracticeTransferView>> ConfirmTransferAsync(ConfirmPracticeTransfer input, CancellationToken ct)
     {
         var actor = await subscriptions.AdminAsync(SubscriptionPermissionNames.Activate, ct);
@@ -252,11 +361,12 @@ public sealed partial class PracticeSubscriptionAllocationService
         var replay = await ReplayTransferAsync(actor.Value, key, fingerprint, ct);
         if (replay is not null) return replay;
         var transfer = (await store.AddOnTransferAsync(input.RequestId, ct))!;
-        if (transfer.ConfirmedOnUtc is not null) return Result<PracticeTransferView>.Fail(SubscriptionErrors.Conflict("AddOnRequestAlreadyProcessed"));
-        var version = RowVersionCodec.Decode(input.RowVersion);
-        if (version is null || !transfer.RowVersion.AsSpan().SequenceEqual(version))
+        if (transfer.Status != PracticeAddOnTransferStatus.PendingPayment)
+            return Result<PracticeTransferView>.Fail(SubscriptionErrors.Conflict("AddOnRequestAlreadyProcessed"));
+        if (!TransferRowMatches(transfer, input.RowVersion))
             return Result<PracticeTransferView>.Fail(SubscriptionErrors.Conflict("StaleRowVersion"));
         var now = clock.UtcNow;
+        if (!transfer.CanConfirmAt(now)) return Result<PracticeTransferView>.Fail(SubscriptionErrors.Conflict("AddOnTransferQuoteExpired"));
         await store.ApplyDueSelectionsAsync(owner.Value, now, actor.Value, ct);
         var accepted = TransferQuoteView(transfer.AcceptedQuote);
         var latest = await BuildTransferQuoteAsync(owner.Value, transfer.PracticeId, accepted.Quote.Selection, now, ct);

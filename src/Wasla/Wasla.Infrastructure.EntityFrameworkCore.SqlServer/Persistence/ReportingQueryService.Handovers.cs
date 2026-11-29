@@ -1,20 +1,15 @@
 using Microsoft.EntityFrameworkCore;
 using Wasla.Application.Features.Reporting;
 using Wasla.Domain.Operations;
-using Wasla.Domain.Security;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
 internal sealed partial class ReportingQueryService
 {
-    private async Task<IReadOnlyList<ReportMetric>> HandoverMetricsAsync(ReportScope scope, ReportFilter filter, ReportingWindow w, CancellationToken ct)
+    private async Task<IReadOnlyList<ReportMetric>> HandoverMetricsAsync(IReadOnlyList<Guid> current, ReportingWindow w, CancellationToken ct)
     {
-        var permission = scope.Actor == ReportActor.Doctor ? Phase18PermissionNames.DoctorHandoversView : Phase18PermissionNames.HandoverView;
-        var access = await guard.AuthorizeAsync(scope.Actor, permission, filter.PracticeId, null, ct);
         string[] codes = ["OpenHandovers", "HandoversCreated", "HandoverAcknowledgements", "HandoversClosed"];
-        var current = access.IsSuccess
-            ? scope.PracticeIds.Intersect(access.Value.CommercialReadScope?.CurrentPracticeIds ?? access.Value.PracticeIds).ToArray() : [];
-        if (current.Length == 0)
+        if (current.Count == 0)
             return codes.Select(code => calculator.Missing(code, ReportDataStatus.NotAvailable, "Report.HandoverDelegationRequiredForWholeScope")).ToArray();
         var history = await (from h in db.Set<ReceptionHandoverHistory>().AsNoTracking()
             join handover in db.Set<ReceptionHandover>().AsNoTracking() on h.HandoverId equals handover.Id

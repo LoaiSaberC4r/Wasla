@@ -8,16 +8,14 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 internal sealed partial class ReportingQueryService
 {
     private async Task<IReadOnlyList<ReportMetric>> PatientMetricsAsync(ReportScope scope, IReadOnlyList<TicketReportingFact> tickets,
-        ReportingWindow w, bool clinicalAllowed, CancellationToken ct)
+        ReportingWindow w, IReadOnlyList<Guid> clinicalPractices, bool export, CancellationToken ct)
     {
         var current = tickets.Where(t => OperationalKpiCalculator.InWindow(t.BusinessDate, w)).Select(t => t.PatientId).Distinct().ToArray();
-        var history = await db.AllTickets.AsNoTracking().Where(t => t.DoctorId == scope.DoctorId && current.Contains(t.PatientId) && t.CheckInTimeUtc <= w.AsOfUtc)
-            .GroupBy(t => t.PatientId).Select(g => g.OrderBy(t => t.CheckInTimeUtc).ThenBy(t => t.Id)
-                .Select(t => new { t.PatientId, t.BusinessDate }).First()).ToArrayAsync(ct);
+        var history = await FirstDoctorVisitsAsync(scope, current, w.AsOfUtc, export, ct);
         var priorFrom = DateOnly.FromDayNumber(Math.Max(0, w.FromDate.DayNumber - 90));
         var prior = await db.AllTickets.AsNoTracking().Where(t => t.DoctorId == scope.DoctorId && scope.PracticeIds.Contains(t.DoctorPracticeId) && t.BusinessDate >= priorFrom &&
             t.BusinessDate < w.FromDate && t.CheckInTimeUtc <= w.AsOfUtc).Select(t => t.PatientId).Distinct().ToArrayAsync(ct);
-        var clinical = clinicalAllowed ? await ClinicalCompletionMetricAsync(scope, w, ct)
+        var clinical = clinicalPractices.Count > 0 ? await ClinicalCompletionMetricAsync(scope with { PracticeIds = clinicalPractices }, w, ct)
             : calculator.Missing("ClinicalWorkflowCompleted", ReportDataStatus.NotAvailable, "Report.ClinicalPermissionRequired");
         return [calculator.Count("UniqueDoctorPatients", current.Length),
             calculator.Count("NewToDoctorPatients", history.Count(t => OperationalKpiCalculator.InWindow(t.BusinessDate, w))),

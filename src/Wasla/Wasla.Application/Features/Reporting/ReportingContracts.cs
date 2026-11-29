@@ -39,12 +39,15 @@ public sealed record ReportRecord(Guid Id, string ResourceType, Guid? PracticeId
     IReadOnlyList<Guid>? EvidenceSourceIds = null, Guid? RecordedByApplicationUserId = null, bool IsArchived = false);
 public sealed record ReportPage<T>(IReadOnlyList<T> Items, long TotalCount, int PageNumber, int PageSize,
     ReportDataStatus DataStatus = ReportDataStatus.Complete, IReadOnlyList<string>? Warnings = null);
+public sealed record ReportFeatureScopes(IReadOnlyList<Guid>? FinancialPracticeIds, IReadOnlyList<Guid> HandoverPracticeIds,
+    IReadOnlyList<Guid> ClinicalPracticeIds);
 public sealed record ReportModel(string ReportCode, string TitleAr, string TitleEn, string Description,
     ReportFilter AppliedFilters, ReportScope Scope, ReportingWindow Window, DateTime DataFreshnessUtc,
     ReportDataStatus DataStatus, IReadOnlyList<ReportMetric> Metrics, IReadOnlyList<ReportSeriesPoint> Series,
     IReadOnlyList<ReportSeriesPoint> Breakdowns, IReadOnlyList<ReportAction> AvailableActions,
     IReadOnlyList<string> Warnings, long EligibleSampleCount, long ExcludedSampleCount,
-    IReadOnlyList<ReportRecord> Records, long DetailRowCount = 0, IReadOnlyList<ReportComparison>? PreviousPeriodComparisons = null);
+    IReadOnlyList<ReportRecord> Records, long DetailRowCount = 0, IReadOnlyList<ReportComparison>? PreviousPeriodComparisons = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] ReportFeatureScopes? ExportFeatureScopes = null);
 public sealed record ExportLimits(int MaximumCalendarDays = 366, int ExcelMaximumRows = 25_000,
     int PdfMaximumRows = 5_000, int ExcelMaximumBytes = 20 * 1024 * 1024, int PdfMaximumBytes = 15 * 1024 * 1024);
 public sealed record ReportCatalogEntry(string ReportCode, string TitleAr, string TitleEn, string Description,
@@ -82,6 +85,7 @@ public interface IReportingQueryService
         string metricCode, ReportFilter filter, CancellationToken cancellationToken);
     Task<Result<ReportModel>> BuildExportAsync(ReportActor actor, string reportCode, ReportFilter filter,
         string format, CancellationToken cancellationToken);
+    Task<bool> CanReleaseExportAsync(ReportModel report, CancellationToken cancellationToken);
 }
 public interface IKpiDefinitionRegistry { IReadOnlyList<KpiDefinition> Definitions { get; } KpiDefinition FindDefinition(string code); }
 public interface IReportingTimeScope { Result<ReportingWindow> Resolve(ReportFilter filter); }

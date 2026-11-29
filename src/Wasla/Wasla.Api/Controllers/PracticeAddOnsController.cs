@@ -20,6 +20,11 @@ public sealed class PracticeAddOnsController(ISender sender) : ControllerBase
     [ProducesResponseType<PracticeTransferPage>(200)]
     public async Task<IActionResult> Transfers(CancellationToken ct, [FromQuery] int page = 1, [FromQuery] int size = 20) =>
         (await sender.Send(new ListPracticeTransfers(false, page, size), ct)).ToIActionResult(ct);
+    [HttpPost("practice-transfer-requests/{requestId:guid}/cancel"), Permission(SubscriptionPermissionNames.AllocationsManageOwn)]
+    [ProducesResponseType<PracticeTransferView>(200)]
+    public async Task<IActionResult> CancelTransfer(Guid requestId, CancelPracticeTransferBody body,
+        [FromHeader(Name = "Idempotency-Key")] string key, CancellationToken ct) =>
+        (await sender.Send(new CancelPracticeTransfer(requestId, body.RowVersion, key), ct)).ToIActionResult(ct);
     [HttpGet("practices/{practiceId:guid}/add-ons"), Permission(SubscriptionPermissionNames.ViewOwn)]
     [ProducesResponseType<PracticeAddOnOverview>(200)]
     public async Task<IActionResult> Get(Guid practiceId, CancellationToken ct) =>

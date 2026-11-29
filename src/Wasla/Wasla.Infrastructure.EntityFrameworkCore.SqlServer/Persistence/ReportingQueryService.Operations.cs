@@ -96,12 +96,12 @@ internal sealed partial class ReportingQueryService
         }).ToArray();
     }
     private async Task<IReadOnlyList<ReportSeriesPoint>> BuildBreakdownsAsync(ReportScope scope, OperationalSources source, ReportingWindow w,
-        ReportGrouping grouping, FinancialSources? finance, bool financialOnly, string code,
-        Wasla.Domain.Reporting.PracticeReportingPolicySnapshot[] policies, ReportFilter filter, CancellationToken ct)
+        ReportGrouping grouping, FinancialSources? finance, IReadOnlyList<Guid>? financialPracticeIds, bool financialOnly, string code,
+        Wasla.Domain.Reporting.PracticeReportingPolicySnapshot[] policies, ReportFilter filter, bool export, CancellationToken ct)
     {
         var names = await db.DoctorPractices.AsNoTracking().Where(p => scope.PracticeIds.Contains(p.Id))
             .Select(p => new { p.Id, p.NameAr, p.NameEn }).ToArrayAsync(ct);
-        var patientMetrics = scope.Actor == ReportActor.Doctor && code == "practice-comparison" ? await PracticePatientMetricsAsync(scope, source, w, ct) : null;
+        var patientMetrics = scope.Actor == ReportActor.Doctor && code == "practice-comparison" ? await PracticePatientMetricsAsync(scope, source, w, export, ct) : null;
         var result = names.Select(p =>
         {
             var operations = calculator.Calculate(source.Reservations.Where(r => r.PracticeId == p.Id).ToArray(), source.Tickets.Where(t => t.PracticeId == p.Id).ToArray(), w);
@@ -109,7 +109,8 @@ internal sealed partial class ReportingQueryService
             return new ReportSeriesPoint(p.Id.ToString(), p.NameAr, p.NameEn,
                 (financialOnly ? [] : operations.Select(m => capacity.GetValueOrDefault(m.MetricCode) ?? m))
                     .Concat(patientMetrics?.GetValueOrDefault(p.Id) ?? [])
-                    .Concat(finance is null ? [] : FinancialMetrics(FinancialPractice(finance, p.Id), w, financialOnly ? code : "operating-finance")).ToArray());
+                    .Concat(finance is null || financialPracticeIds?.Contains(p.Id) != true ? []
+                        : FinancialMetrics(FinancialPractice(finance, p.Id), w, financialOnly ? code : "operating-finance")).ToArray());
         }).ToList();
         if (!financialOnly && grouping is ReportGrouping.Segment or ReportGrouping.VisitType)
         {

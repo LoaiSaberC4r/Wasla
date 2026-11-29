@@ -11639,14 +11639,14 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .IsUnique()
                         .HasFilter("[SupersededAtUtc] IS NULL");
 
-                    b.HasAnnotation("SqlServer:UseSqlOutputClause", false);
-
                     b.ToTable("PracticeAddOnPeriods", null, t =>
                         {
                             t.HasCheckConstraint("CK_PracticeAddOnPeriods_Paid", "CAST([FullPeriodPrice] AS decimal(18,2)) > 0 AND CAST([CashPaidAmount] AS decimal(18,2)) >= 0 AND CAST([AppliedCreditAmount] AS decimal(18,2)) >= 0 AND CAST([CashPaidAmount] AS decimal(18,2)) + CAST([AppliedCreditAmount] AS decimal(18,2)) <= CAST([FullPeriodPrice] AS decimal(18,2)) AND (CAST([CashPaidAmount] AS decimal(18,2)) = 0 OR [PaymentId] IS NOT NULL)");
 
                             t.HasCheckConstraint("CK_PracticeAddOnPeriods_Time", "[StartsAtUtc] < [EndsAtUtc] AND [PurchasedDays] > 0 AND ([SupersededAtUtc] IS NULL OR ([StartsAtUtc] <= [SupersededAtUtc] AND [SupersededAtUtc] < [EndsAtUtc]))");
                         });
+
+                    b.HasAnnotation("SqlServer:UseSqlOutputClause", false);
                 });
 
             modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnRequest", b =>
@@ -11734,6 +11734,12 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .IsRequired()
                         .HasColumnType("nvarchar(max)");
 
+                    b.Property<Guid?>("ClosedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("ClosedOnUtc")
+                        .HasColumnType("datetime2");
+
                     b.Property<Guid?>("ConfirmedBy")
                         .HasColumnType("uniqueidentifier");
 
@@ -11748,6 +11754,9 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
 
                     b.Property<Guid>("PracticeId")
                         .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("QuoteExpiresAtUtc")
+                        .HasColumnType("datetime2");
 
                     b.Property<Guid>("RequestedBy")
                         .HasColumnType("uniqueidentifier");
@@ -11764,14 +11773,22 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.Property<Guid>("SourceAllocationId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
                     b.Property<Guid>("TargetPeriodId")
                         .HasColumnType("uniqueidentifier");
 
                     b.HasKey("Id");
 
+                    b.HasIndex("ClosedBy");
+
                     b.HasIndex("ConfirmedBy");
 
-                    b.HasIndex("PracticeId");
+                    b.HasIndex("PracticeId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_OnePendingAddOnTransferPerPractice")
+                        .HasFilter("[Status] = 1");
 
                     b.HasIndex("RequestedBy");
 
@@ -11781,9 +11798,9 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
 
                     b.HasIndex("TargetPeriodId");
 
-                    b.HasIndex("ConfirmedOnUtc", "CreatedOnUtc");
-
                     b.HasIndex("DoctorId", "CreatedOnUtc");
+
+                    b.HasIndex("Status", "CreatedOnUtc");
 
                     b.ToTable("PracticeAddOnTransfers", (string)null);
                 });
@@ -11930,6 +11947,13 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("AcceptedUpgradeQuoteJson")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("AcceptedUpgradeQuoteVersion")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
 
                     b.Property<string>("AddOnSelectionQuoteVersion")
                         .HasMaxLength(64)
@@ -16232,6 +16256,11 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
 
             modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnTransfer", b =>
                 {
+                    b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("ClosedBy")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
                         .WithMany()
                         .HasForeignKey("ConfirmedBy")

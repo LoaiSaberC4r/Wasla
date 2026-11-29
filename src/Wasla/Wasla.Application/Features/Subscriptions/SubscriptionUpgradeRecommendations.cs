@@ -68,7 +68,7 @@ public sealed partial class SubscriptionManager
                 .Where(p => p.Codes.Count > 0).ToArray();
             if (remaining.SelectMany(p => p.Codes).Any(c => !definitions[c].Enabled)) continue;
             var targetCost = target.PriceAmount + remaining.SelectMany(p => p.Codes).Sum(c => definitions[c].Price(cycle));
-            var (upgrade, _) = await UpgradeQuoteAsync(period, target, null, target.PriceAmount - period.PriceAmount, now, ct);
+            var (upgrade, _) = await UpgradeQuoteAsync(period, target, target.PriceAmount - period.PriceAmount, now, ct);
             result.Add(new(baseTerms.PlanCode, target.PlanCode, cycle, currentCost, targetCost, currentCost - targetCost,
                 period.PracticeLimit, target.PracticeLimit, period.ReceptionLimit, target.ReceptionLimit, remaining, upgrade, targetCost < currentCost));
         }

@@ -99,7 +99,9 @@ internal sealed class PracticeAddOnTransferConfiguration : IWriteEntityConfigura
         b.HasOne<PracticeSubscriptionAllocation>().WithMany().HasForeignKey(x => x.ResultAllocationId).OnDelete(DeleteBehavior.Restrict);
         b.HasOne<ApplicationUser>().WithMany().HasForeignKey(x => x.RequestedBy).OnDelete(DeleteBehavior.Restrict);
         b.HasOne<ApplicationUser>().WithMany().HasForeignKey(x => x.ConfirmedBy).OnDelete(DeleteBehavior.Restrict);
-        b.HasIndex(x => new { x.ConfirmedOnUtc, x.CreatedOnUtc });
+        b.HasOne<ApplicationUser>().WithMany().HasForeignKey(x => x.ClosedBy).OnDelete(DeleteBehavior.Restrict);
+        b.HasIndex(x => new { x.Status, x.CreatedOnUtc });
+        b.HasIndex(x => x.PracticeId).IsUnique().HasFilter("[Status] = 1").HasDatabaseName("UX_OnePendingAddOnTransferPerPractice");
         b.HasIndex(x => new { x.DoctorId, x.CreatedOnUtc });
         b.Ignore(x => x.AcceptedQuote);
         b.Ignore(x => x.DomainEvents);
