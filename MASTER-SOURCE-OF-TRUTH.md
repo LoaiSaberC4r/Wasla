@@ -29,5 +29,8 @@ respective modules. Proposed documents do not supersede final approved decisions
 No unrelated business rule, retention rule, patient identity or permission ID is
 changed by this index.
 
+[Practice-level subscription add-ons](SOURCE-OF-TRUTH-PRACTICE-ADD-ONS.md) governs
+add-on purchases, credits, entitlement history, and related financial continuity.
+
 [Transactional email design and architecture](docs/email-system/README.md) documents
 the shared renderer and the existing caller-owned Email Outbox integration.

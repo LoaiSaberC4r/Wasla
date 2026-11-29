@@ -16,8 +16,10 @@ public sealed record ContractSubscriptionCommand(Guid ContractId, SubscriptionOp
     : ICommand<SubscriptionDetails>, ITransactionalCommand<WaslaWritePersistence>;
 public sealed record RenewalSelectionCommand(Guid ContractId, SubscriptionMutationRequest Request, string IdempotencyKey)
     : ICommand<SubscriptionDetails>, ITransactionalCommand<WaslaWritePersistence>;
-public sealed record RenewalPreviewQuery(Guid ContractId, SubscriptionSelection Selection) : IQuery<RenewalPreview>;
-public sealed record RenewalPreview(SubscriptionTerms Terms, IReadOnlyList<PracticeSubscriptionAllocation> Allocations, IReadOnlyList<Guid> ActiveReceptionIds, string PeriodRowVersion);
+public sealed record RenewalPreviewQuery(Guid ContractId, SubscriptionSelection Selection,
+    IReadOnlyList<RetainedPracticeAllocation>? RetainedAllocations = null, IReadOnlyList<RenewalAddOnSelection>? AddOnSelections = null) : IQuery<RenewalPreview>;
+public sealed record RenewalPreview(SubscriptionTerms Terms, IReadOnlyList<PracticeSubscriptionAllocation> Allocations, IReadOnlyList<Guid> ActiveReceptionIds,
+    string PeriodRowVersion, RenewalAddOnQuote? AddOnQuote = null);
 internal sealed class RenewalSelectionCommandValidator : AbstractValidator<RenewalSelectionCommand>
 {
     public RenewalSelectionCommandValidator()
@@ -77,11 +79,26 @@ public sealed partial class SubscriptionManager
     {
         var doctorId = await OwnDoctorAsync(SubscriptionPermissionNames.ViewOwn, ct);
         if (doctorId is null) return Result<RenewalPreview>.Fail(SubscriptionErrors.Denied());
-        var period = (await store.PeriodsAsync(doctorId.Value, ct)).FirstOrDefault(p => p.SubscriptionContractId == request.ContractId);
+        var periods = await store.PeriodsAsync(doctorId.Value, ct);
+        var period = RenewalSource(periods, request.ContractId) ?? periods.FirstOrDefault(p => p.SubscriptionContractId == request.ContractId);
         if (period is null) return Result<RenewalPreview>.Fail(SubscriptionErrors.NotFound);
-        var terms = await resolver.ResolveAsync(request.Selection, ct);
-        return terms.IsFailure ? Result<RenewalPreview>.Fail(terms.Errors) : Result<RenewalPreview>.Ok(new(terms.Value,
-            await store.AllocationsAsync(request.ContractId, ct), await store.ActiveReceptionIdsAsync(request.ContractId, null, ct), Convert.ToBase64String(period.RowVersion)));
+        var saved = (await store.ChangesAsync(period.Id, ct)).SingleOrDefault(AwaitingRenewal);
+        var terms = saved?.AddOnSelectionQuoteVersion is not null && MatchesRenewalTarget(request.Selection, saved.TargetTerms)
+            ? Result<SubscriptionTerms>.Ok(saved.TargetTerms) : await resolver.ResolveAsync(request.Selection, ct);
+        if (terms.IsFailure) return Result<RenewalPreview>.Fail(terms.Errors);
+        if (request.RetainedAllocations is not null)
+        {
+            var fit = await ValidateRetainedAsync(period, terms.Value, request.RetainedAllocations, ct);
+            if (fit.IsFailure) return Result<RenewalPreview>.Fail(fit.Errors);
+        }
+        var retained = request.RetainedAllocations ?? await SnapshotAllocationsAsync(request.ContractId, ct);
+        var now = clock.UtcNow;
+        var start = period.EndsAtUtc > now ? period.EndsAtUtc.Value : now;
+        var end = terms.Value.BillingCycle == BillingCycle.Annual ? start.AddYears(1) : start.AddMonths(1);
+        var quote = await BuildRenewalAddOnsAsync(period, terms.Value, retained, request.AddOnSelections, start, end, ct, proposeExisting: true);
+        if (quote.IsFailure) return Result<RenewalPreview>.Fail(quote.Errors);
+        return Result<RenewalPreview>.Ok(new(terms.Value, await store.AllocationsAsync(request.ContractId, ct),
+            await store.ActiveReceptionIdsAsync(request.ContractId, null, ct), Convert.ToBase64String(period.RowVersion), quote.Value));
     }
     public async Task<Result<SubscriptionDetails>> SaveRenewalSelectionAsync(RenewalSelectionCommand command, CancellationToken ct)
     {
@@ -90,8 +107,9 @@ public sealed partial class SubscriptionManager
         await store.AcquireSubscriptionCapacityLockAsync(doctorId.Value, ct);
         var doctor = await doctors.FindDoctorByIdAsync(doctorId.Value, ct);
         if (doctor?.ApprovalStatus != DoctorApprovalStatus.Approved) return Result<SubscriptionDetails>.Fail(SubscriptionErrors.Denied("DoctorNotApproved"));
-        var period = (await store.PeriodsAsync(doctorId.Value, ct)).FirstOrDefault(p => p.SubscriptionContractId == command.ContractId && p.Status is SubscriptionStatus.Active or SubscriptionStatus.Expired);
-        if (period is null || period.SubscriptionKind != SubscriptionKind.Paid) return Result<SubscriptionDetails>.Fail(SubscriptionErrors.NotFound);
+        var periods = await store.PeriodsAsync(doctorId.Value, ct);
+        var period = RenewalSource(periods, command.ContractId);
+        if (period is null) return Result<SubscriptionDetails>.Fail(SubscriptionErrors.NotFound);
         var actor = currentUser.UserId!.Value;
         var fingerprint = MutationFingerprint(new { Operation = "RenewalSelection", Actor = actor, command.ContractId, command.Request });
         var receipt = await store.ReceiptAsync(command.IdempotencyKey.Trim(), ct);
@@ -99,19 +117,56 @@ public sealed partial class SubscriptionManager
             ? Result<SubscriptionDetails>.Ok(await DetailsAsync(period, false, ct)) : Result<SubscriptionDetails>.Fail(SubscriptionErrors.Conflict("IdempotencyConflict"));
         var row = Wasla.Application.Features.Doctors.RowVersionCodec.Decode(command.Request.RowVersion ?? "");
         if (row is null || !period.RowVersion.AsSpan().SequenceEqual(row)) return Result<SubscriptionDetails>.Fail(SubscriptionErrors.Conflict("StaleRowVersion"));
-        if ((await store.ChangesAsync(period.Id, ct)).Any(c => c.Status is SubscriptionChangeStatus.Pending or SubscriptionChangeStatus.Scheduled)) return Result<SubscriptionDetails>.Fail(SubscriptionErrors.Conflict("ChangeRequestAlreadyPending"));
-        var terms = await resolver.ResolveAsync(command.Request.Selection ?? TargetSelection(period, command.Request), ct);
+        var selection = command.Request.Selection ?? TargetSelection(period, command.Request);
+        var retained = command.Request.RetainedAllocations!;
+        var pending = (await store.ChangesAsync(period.Id, ct)).FirstOrDefault(c => c.Status is SubscriptionChangeStatus.Pending or SubscriptionChangeStatus.Scheduled);
+        if (pending is not null)
+        {
+            if (!AwaitingRenewal(pending) || pending.AddOnSelectionQuoteVersion is null || command.Request.AddOnQuoteVersion is null ||
+                !MatchesRenewalTarget(selection, pending.TargetTerms) ||
+                pending.RetainedAllocations is not { } savedRetained || MutationFingerprint(retained) != MutationFingerprint(savedRetained) ||
+                periods.Any(p => p.SubscriptionContractId == command.ContractId && p.Status == SubscriptionStatus.Scheduled))
+                return Result<SubscriptionDetails>.Fail(SubscriptionErrors.Conflict("ChangeRequestAlreadyPending"));
+            var changeRow = Wasla.Application.Features.Doctors.RowVersionCodec.Decode(command.Request.ChangeRowVersion ?? "");
+            if (changeRow is null || !pending.RowVersion.AsSpan().SequenceEqual(changeRow))
+                return Result<SubscriptionDetails>.Fail(SubscriptionErrors.Conflict("StaleRowVersion"));
+        }
+        var terms = pending is null ? await resolver.ResolveAsync(selection, ct) : Result<SubscriptionTerms>.Ok(pending.TargetTerms);
         if (terms.IsFailure) return Result<SubscriptionDetails>.Fail(terms.Errors);
         if (terms.Value.Kind != SubscriptionKind.Paid || terms.Value.ProductId != period.ProductId) return Result<SubscriptionDetails>.Fail(SubscriptionErrors.Invalid());
-        var fit = await ValidateRetainedAsync(period, terms.Value, command.Request.RetainedAllocations, ct);
+        var fit = await ValidateRetainedAsync(period, terms.Value, retained, ct);
         if (fit.IsFailure) return Result<SubscriptionDetails>.Fail(fit.Errors);
-        var change = new SubscriptionChangeRequest(period.Id, actor, SubscriptionChangeType.Renewal, terms.Value, 0, clock.UtcNow);
-        change.SetRetainedAllocations(command.Request.RetainedAllocations); store.Add(change);
-        store.Add(new SubscriptionMutationReceipt(command.IdempotencyKey.Trim(), actor, fingerprint, change.Id, clock.UtcNow));
-        lifecycle.History(period, "RenewalSelectionRequested", period.Status, actor, null, "renewal-selection:" + change.Id);
+        var now = clock.UtcNow;
+        var addOnSelection = await ValidateRenewalAddOnIntentAsync(period, terms.Value, retained,
+            command.Request.AddOnSelections, command.Request.AddOnQuoteVersion, now, ct);
+        if (addOnSelection.IsFailure) return Result<SubscriptionDetails>.Fail(addOnSelection.Errors);
+        var change = pending ?? new SubscriptionChangeRequest(period.Id, actor, SubscriptionChangeType.Renewal, terms.Value, 0, now);
+        if (pending is null)
+        {
+            change.SetRetainedAllocations(retained);
+            store.Add(change);
+        }
+        change.SetAddOnSelections(command.Request.AddOnSelections, command.Request.AddOnQuoteVersion);
+        store.Add(new SubscriptionMutationReceipt(command.IdempotencyKey.Trim(), actor, fingerprint, change.Id, now));
+        lifecycle.History(period, pending is null ? "RenewalSelectionRequested" : "RenewalAddOnQuoteAccepted", period.Status, actor, null,
+            "renewal-selection:" + change.Id + ":" + command.IdempotencyKey.Trim(),
+            metadata: new { command.Request.AddOnSelections, command.Request.AddOnQuoteVersion });
         await store.SaveChangesAsync(ct);
         return Result<SubscriptionDetails>.Ok(await DetailsAsync(period, false, ct));
     }
+
+    private static DoctorSubscription? RenewalSource(IReadOnlyList<DoctorSubscription> periods, Guid contractId) => periods
+        .Where(p => p.SubscriptionContractId == contractId && p.SubscriptionKind == SubscriptionKind.Paid &&
+            p.Status is SubscriptionStatus.Active or SubscriptionStatus.Expired)
+        .OrderByDescending(p => p.StartsAtUtc).FirstOrDefault();
+
+    private static bool AwaitingRenewal(SubscriptionChangeRequest change) => change.Status == SubscriptionChangeStatus.Scheduled ||
+        change.Status == SubscriptionChangeStatus.Pending && change.ChangeType == SubscriptionChangeType.Renewal;
+
+    private static bool MatchesRenewalTarget(SubscriptionSelection selection, SubscriptionTerms terms) =>
+        selection.OfferCode is null && selection.ProductCode == terms.ProductCode && selection.PlanCode == terms.PlanCode &&
+        selection.BillingCycle == terms.BillingCycle && selection.SelectedPracticeCount == terms.SelectedPracticeCount;
+
     public async Task<Result<SubscriptionDetails>> ExecuteForContractAsync(ContractSubscriptionCommand command, CancellationToken ct)
     {
         var permission = command.Operation == SubscriptionOperation.Cancel ? SubscriptionPermissionNames.CancelAtPeriodEndOwn : SubscriptionPermissionNames.RequestChangeOwn;

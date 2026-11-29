@@ -13,7 +13,8 @@ internal sealed partial class ReportingQueryService
         if (scope.IsFailure) return Result<IReadOnlyList<PracticeInsightEvidence>>.Fail(scope.Errors);
         var resolved = time.Resolve(new());
         var now = resolved.Value.AsOfUtc;
-        var practices = await db.DoctorPracticeConfigurations.AsNoTracking().Where(c => scope.Value.PracticeIds.Contains(c.DoctorPracticeId))
+        var currentPractices = scope.Value.CommercialReadScope?.CurrentPracticeIds ?? scope.Value.PracticeIds;
+        var practices = await db.DoctorPracticeConfigurations.AsNoTracking().Where(c => currentPractices.Contains(c.DoctorPracticeId))
             .Select(c => new { c.DoctorPracticeId, c.TimeZoneId }).ToArrayAsync(cancellationToken);
         if (practices.Any(p => !TimeZoneInfo.TryFindSystemTimeZoneById(p.TimeZoneId, out _)))
             return Result<IReadOnlyList<PracticeInsightEvidence>>.Fail(ReportingErrors.InvalidFilter);

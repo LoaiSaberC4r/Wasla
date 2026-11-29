@@ -5,8 +5,6 @@ using BuildingBlock.Application.Time;
 using BuildingBlock.Domain.Results;
 using FluentValidation;
 using System.Text.Json;
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.Extensions.Options;
 using Wasla.Application.Features.Doctors;
 using Wasla.Application.Persistence;
@@ -23,7 +21,9 @@ public sealed record SubscriptionMutationRequest(
     [property: System.Text.Json.Serialization.JsonConverter(typeof(SubscriptionChangeTypeInputConverter))]
     SubscriptionChangeType? ChangeType = null, string? ChangeRowVersion = null,
     string? TargetPlanCode = null, int? TargetPracticeCount = null, BillingCycle? TargetBillingCycle = null,
-    IReadOnlyList<RetainedPracticeAllocation>? RetainedAllocations = null);
+    IReadOnlyList<RetainedPracticeAllocation>? RetainedAllocations = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? AddOnQuoteVersion = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<RenewalAddOnSelection>? AddOnSelections = null);
 public sealed record SubscriptionCommand(SubscriptionOperation Operation, Guid? SubscriptionId,
     SubscriptionMutationRequest Request, string? IdempotencyKey = null, Guid? RequestId = null)
     : ICommand<SubscriptionDetails>, ITransactionalCommand<WaslaWritePersistence>;
@@ -31,7 +31,8 @@ public sealed record SubscriptionQuery(Guid? SubscriptionId = null) : IQuery<Sub
 public sealed record SubscriptionListQuery(SubscriptionListFilter Filter) : IQuery<PagedResponse<DoctorSubscription>>;
 public sealed record CommercialCatalogQuery : IQuery<CommercialCatalogResponse>;
 public sealed record CommercialCatalogResponse(string CatalogVersion, string Currency, IReadOnlyList<CommercialProductResponse> Products,
-    TrialOfferOptions TrialOffer, BookingOnlyOptions BookingOnly, SubscriptionPaymentOptions PaymentMethods, SubscriptionPolicyOptions Policies);
+    TrialOfferOptions TrialOffer, BookingOnlyOptions BookingOnly, SubscriptionPaymentOptions PaymentMethods, SubscriptionPolicyOptions Policies,
+    IReadOnlyList<PracticeAddOnDefinition> AddOns);
 public sealed record CommercialProductResponse(string Code, string NameAr, string? NameEn, bool Enabled, IReadOnlyList<CommercialPlanResponse> Plans);
 public sealed record CommercialPlanResponse(string Code, string NameAr, string? NameEn, SubscriptionPlanOptions? Pricing,
     IReadOnlyList<BillingCycle> BillingCycles, IReadOnlyList<CommercialFeatureResponse> Features);
@@ -40,7 +41,8 @@ public sealed record CommercialFeatureResponse(string Code, string NameAr, strin
 public sealed record SubscriptionDetails(DoctorSubscription Subscription, SubscriptionUsage Usage,
     IReadOnlyList<SubscriptionFeatureSnapshot> Entitlements, IReadOnlyList<SubscriptionChangeRequest> ChangeRequests,
     IReadOnlyList<SubscriptionPayment>? Payments, IReadOnlyList<SubscriptionHistory>? History,
-    string RowVersion, DoctorSubscription? PendingSubscription, DoctorSubscription? NextPeriod, SubscriptionDoctorInfo Doctor);
+    string RowVersion, DoctorSubscription? PendingSubscription, DoctorSubscription? NextPeriod, SubscriptionDoctorInfo Doctor,
+    IReadOnlyList<PracticeAddOnPeriodView>? AddOns = null, IReadOnlyList<PracticeAddOnCredit>? AddOnCredits = null);
 public sealed record SubscriptionDoctorInfo(Guid DoctorId, string NameAr, string? NameEn, string Email, DoctorApprovalStatus ApprovalStatus);
 
 internal sealed class SubscriptionCommandValidator : AbstractValidator<SubscriptionCommand>
@@ -61,6 +63,7 @@ internal sealed class SubscriptionCommandValidator : AbstractValidator<Subscript
         RuleFor(x => x.Request.TargetPracticeCount).GreaterThan(0).When(x => x.Request.TargetPracticeCount.HasValue);
         RuleFor(x => x.Request.TargetBillingCycle).IsInEnum().When(x => x.Request.TargetBillingCycle.HasValue);
         RuleFor(x => x.Request.Reason).MaximumLength(2000);
+        RuleFor(x => x.Request.AddOnQuoteVersion).Length(64).When(x => x.Request.AddOnQuoteVersion is not null);
         RuleFor(x => x.Request.ChangeType).NotNull().When(x => x.Operation == SubscriptionOperation.RequestChange);
         RuleFor(x => x.Request.ChangeType).IsInEnum().When(x => x.Request.ChangeType.HasValue);
         RuleFor(x => x.Request.ChangeRowVersion).Must(value => value is not null && RowVersionCodec.IsValid(value)).When(x => x.Operation is SubscriptionOperation.ApproveChange or SubscriptionOperation.RejectChange);
@@ -101,7 +104,7 @@ internal sealed class CommercialCatalogQueryHandler(ISubscriptionDataStore store
                 (from e in data.Entitlements join f in data.Features on e.FeatureId equals f.Id
                  where e.PlanId == plan.Id && f.IsActive && f.IsPubliclyVisible
                  select new CommercialFeatureResponse(f.Code, f.NameAr, f.NameEn, f.GroupCode, f.ImplementationStatus, f.ReleaseReadiness, e.AccessLevel, f.ReleaseReadiness == FeatureReleaseReadiness.Ready)).ToArray())).ToArray())).ToArray();
-        return Result<CommercialCatalogResponse>.Ok(new(o.CatalogVersion, o.Currency, products, o.FullPlatform.Trial, o.BookingOnly, o.PaymentMethods, o.Policies));
+        return Result<CommercialCatalogResponse>.Ok(new(o.CatalogVersion, o.Currency, products, o.FullPlatform.Trial, o.BookingOnly, o.PaymentMethods, o.Policies, PracticeAddOnCatalog.Read(o)));
     }
 }
 
@@ -145,11 +148,15 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
     {
         var doctor = (await doctors.FindDoctorByIdAsync(s.DoctorId, ct))!;
         var user = (await doctors.FindUserByIdAsync(doctor.ApplicationUserId, ct))!;
+        var addOns = await store.AddOnPeriodsAsync(null, s.Id, ct);
+        var now = clock.UtcNow;
         return new(s,
         await store.ContractUsageAsync(s.SubscriptionContractId, ct), await store.FeaturesAsync(s.Id, ct), await store.ChangesAsync(s.Id, ct),
         admin ? await store.PaymentsAsync(s.Id, ct) : null, admin ? await store.HistoryAsync(s.Id, ct) : null,
         Convert.ToBase64String(s.RowVersion), (await store.PeriodsAsync(s.DoctorId, ct)).SingleOrDefault(p => p.SubscriptionContractId == s.SubscriptionContractId && p.Status == SubscriptionStatus.Pending),
-        (await store.PeriodsAsync(s.DoctorId, ct)).SingleOrDefault(p => p.SubscriptionContractId == s.SubscriptionContractId && p.Status == SubscriptionStatus.Scheduled), new(doctor.Id, doctor.NameAr, doctor.NameEn, user.Email, doctor.ApprovalStatus));
+        (await store.PeriodsAsync(s.DoctorId, ct)).SingleOrDefault(p => p.SubscriptionContractId == s.SubscriptionContractId && p.Status == SubscriptionStatus.Scheduled),
+        new(doctor.Id, doctor.NameAr, doctor.NameEn, user.Email, doctor.ApprovalStatus),
+        addOns.Select(p => AddOnPeriodView(p, now)).ToArray(), await store.AddOnCreditsAsync(addOns.Select(p => p.Id).ToArray(), ct));
     }
 
     public async Task<Result<SubscriptionDetails>> ExecuteAsync(SubscriptionCommand command, CancellationToken ct)
@@ -201,7 +208,7 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
         {
             case SubscriptionOperation.Activate:
                 if (s.SubscriptionKind != SubscriptionKind.Paid || s.Status != SubscriptionStatus.Pending) return Result<SubscriptionDetails>.Fail(SubscriptionErrors.Invalid());
-                result = await ConfirmPaymentAsync(s, r, command.IdempotencyKey, actor.Value, SubscriptionPaymentType.Initial, s.PriceAmount, ct);
+                result = await ConfirmPaymentAsync(s, r, command.IdempotencyKey, actor.Value, SubscriptionPaymentType.Initial, s.PriceAmount, now, ct);
                 if (result.IsFailure) break;
                 result = s.Activate(now, actor.Value);
                 if (result.IsSuccess)
@@ -226,9 +233,9 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
                 result = await RequestChangeAsync(s, actor.Value, r, ct); break;
             case SubscriptionOperation.ApproveChange:
             case SubscriptionOperation.RejectChange:
-                result = await ReviewAsync(s, actor.Value, command, ct); break;
+                result = await ReviewAsync(s, actor.Value, command, now, ct); break;
             case SubscriptionOperation.Renew:
-                return await RenewAsync(s, actor.Value, command, ct);
+                return await RenewAsync(s, actor.Value, command, now, ct);
             case SubscriptionOperation.Cancel:
                 result = s.CancelAtPeriodEnd(now);
                 if (result.IsSuccess) lifecycle.History(s, "CancellationAtPeriodEnd", s.Status, actor, r.Reason, "cancel-at-end:" + s.Id);
@@ -243,7 +250,7 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
     }
 
     private async Task<Result> ConfirmPaymentAsync(DoctorSubscription s, SubscriptionMutationRequest r, string? key,
-        Guid actor, SubscriptionPaymentType type, decimal expected, CancellationToken ct)
+        Guid actor, SubscriptionPaymentType type, decimal expected, DateTime now, CancellationToken ct)
     {
         var doctor = await doctors.FindDoctorByIdAsync(s.DoctorId, ct);
         if (doctor?.ApprovalStatus != DoctorApprovalStatus.Approved) return Result.Fail(SubscriptionErrors.Invalid("DoctorNotApproved"));
@@ -252,9 +259,9 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
             return Result.Fail(SubscriptionErrors.Invalid("PaymentMethodDisabled"));
         if (expected < 0 || expected == 0 && type != SubscriptionPaymentType.UpgradeDifference || r.AmountReceived != expected) return Result.Fail(SubscriptionErrors.Invalid("PaymentAmountMismatch"));
         if (string.IsNullOrWhiteSpace(key) || key.Trim().Length > 150) return Result.Fail(SubscriptionErrors.Invalid("PaymentRequired"));
-        if (r.PaidAtUtc is { } paidAt && (paidAt.Kind != DateTimeKind.Utc || paidAt > clock.UtcNow)) return Result.Fail(SubscriptionErrors.Invalid("InvalidSelection"));
+        if (r.PaidAtUtc is { } paidAt && (paidAt.Kind != DateTimeKind.Utc || paidAt > now)) return Result.Fail(SubscriptionErrors.Invalid("InvalidSelection"));
         store.Add(new SubscriptionPayment(Guid.NewGuid(), s.Id, type, r.PaymentMethod, expected, s.Currency,
-            r.PaidAtUtc ?? clock.UtcNow, actor, r.Reference, r.Notes, key.Trim(), clock.UtcNow));
+            r.PaidAtUtc ?? now, actor, r.Reference, r.Notes, key.Trim(), now));
         return Result.Ok();
     }
     private async Task<Result<SubscriptionDetails>> SelectPaidAsync(Guid doctorId, SubscriptionCommand command, CancellationToken ct)
@@ -303,13 +310,21 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
                 r.ChangeType == SubscriptionChangeType.BillingCycle && (t.PlanId != s.PlanId || t.BillingCycle == s.BillingCycle)) return Result.Fail(SubscriptionErrors.Invalid("ChangeRequestInvalid"));
             var fit = await ValidateRetainedAsync(s, t, r.RetainedAllocations, ct); if (fit.IsFailure) return fit;
         }
-        var change = new SubscriptionChangeRequest(s.Id, actor, r.ChangeType.Value, t, Math.Max(0, t.PriceAmount - s.PriceAmount), clock.UtcNow);
-        change.SetRetainedAllocations(r.RetainedAllocations ?? (r.ChangeType == SubscriptionChangeType.Upgrade ? null : await SnapshotAllocationsAsync(s.SubscriptionContractId, ct)));
+        var now = clock.UtcNow;
+        var change = new SubscriptionChangeRequest(s.Id, actor, r.ChangeType.Value, t, Math.Max(0, t.PriceAmount - s.PriceAmount), now);
+        var retained = r.RetainedAllocations ?? (r.ChangeType == SubscriptionChangeType.Upgrade ? null : await SnapshotAllocationsAsync(s.SubscriptionContractId, ct));
+        change.SetRetainedAllocations(retained);
+        if (r.ChangeType != SubscriptionChangeType.Upgrade)
+        {
+            var addOnSelection = await ValidateRenewalAddOnIntentAsync(s, t, retained!, r.AddOnSelections, r.AddOnQuoteVersion, now, ct);
+            if (addOnSelection.IsFailure) return addOnSelection;
+            change.SetAddOnSelections(r.AddOnSelections, r.AddOnQuoteVersion);
+        }
         store.Add(change);
         lifecycle.History(s, "ChangeRequested", s.Status, actor, r.Reason, "change-requested:" + change.Id, metadata: new { change.Id, change.ChangeType });
         return Result.Ok();
     }
-    private async Task<Result> ReviewAsync(DoctorSubscription s, Guid actor, SubscriptionCommand command, CancellationToken ct)
+    private async Task<Result> ReviewAsync(DoctorSubscription s, Guid actor, SubscriptionCommand command, DateTime now, CancellationToken ct)
     {
         var change = (await store.ChangesAsync(s.Id, ct)).SingleOrDefault(c => c.Id == command.RequestId);
         if (change is null) return Result.Fail(SubscriptionErrors.Invalid("ChangeRequestNotFound"));
@@ -317,36 +332,56 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
         if (row is null || !change.RowVersion.AsSpan().SequenceEqual(row)) return Result.Fail(SubscriptionErrors.Conflict());
         if (change.Status != SubscriptionChangeStatus.Pending) return Result.Fail(SubscriptionErrors.Invalid("ChangeRequestInvalid"));
         var approve = command.Operation == SubscriptionOperation.ApproveChange;
-        if (approve && !s.IsValidAt(clock.UtcNow)) return Result.Fail(SubscriptionErrors.Denied("NotActive"));
+        if (approve && !s.IsValidAt(now)) return Result.Fail(SubscriptionErrors.Denied("NotActive"));
         var oldTerms = s.TermsSnapshotJson;
         if (approve && change.ChangeType == SubscriptionChangeType.Upgrade)
         {
-            var payment = await ConfirmPaymentAsync(s, command.Request, command.IdempotencyKey, actor, SubscriptionPaymentType.UpgradeDifference, change.DifferenceAmount, ct);
+            var (quote, sources) = await UpgradeQuoteAsync(s, change.TargetTerms, change.Id, change.DifferenceAmount, now, ct);
+            if ((quote.Credits.Count > 0 || command.Request.AddOnQuoteVersion is not null) && command.Request.AddOnQuoteVersion != quote.QuoteVersion)
+                return Result.Fail(AddOnLifecycleQuoteChanged(quote.QuoteVersion, quote.AmountPayable));
+            var payment = await ConfirmPaymentAsync(s, command.Request, command.IdempotencyKey, actor, SubscriptionPaymentType.UpgradeDifference, quote.AmountPayable, now, ct);
             if (payment.IsFailure) return payment;
-            var upgraded = s.Upgrade(change.TargetTerms, clock.UtcNow); if (upgraded.IsFailure) return upgraded;
-            store.RemoveFeatures(s.Id);
+            var previous = await store.FeaturesAsync(s.Id, ct);
+            var upgraded = s.Upgrade(change.TargetTerms, now); if (upgraded.IsFailure) return upgraded;
+            var nextFeatures = change.TargetTerms.Features;
+            foreach (var feature in previous.Where(f => !nextFeatures.Any(n => n.FeatureId == f.FeatureId && n.AccessLevel == f.AccessLevel && n.Code == f.FeatureCodeSnapshot)))
+                feature.End(now);
             await store.SaveChangesAsync(ct);
-            lifecycle.AddFeatures(s);
+            foreach (var feature in nextFeatures.Where(n => !previous.Any(f => f.EffectiveUntilUtc is null && f.FeatureId == n.FeatureId && f.AccessLevel == n.AccessLevel && f.FeatureCodeSnapshot == n.Code)))
+                store.Add(new SubscriptionFeatureSnapshot(Guid.NewGuid(), s.Id, feature.FeatureId, feature.Code, feature.AccessLevel, now, now));
+            var recorded = (await store.PaymentByKeyAsync(command.IdempotencyKey!.Trim(), ct))!;
+            if (sources.Length > 0)
+            {
+                recorded.RecordBreakdown([new("BASE_UPGRADE", quote.AmountPayable, quote.AppliedCredit)]);
+                foreach (var line in recorded.Lines) store.Add(line);
+            }
+            foreach (var source in sources)
+            {
+                var credit = quote.Credits.Single(c => c.SourceAddOnId == source.Id);
+                source.Supersede(now);
+                store.Add(new PracticeAddOnCredit(source, change.Id, PracticeAddOnDisposition.Upgrade,
+                    credit.CalculatedAmount, credit.AppliedAmount, now, paymentId: recorded.Id));
+            }
         }
         else if (approve)
         {
             var fit = await ValidateRetainedAsync(s, change.TargetTerms, change.RetainedAllocations, ct); if (fit.IsFailure) return fit;
         }
-        var result = change.Review(approve, actor, clock.UtcNow, change.ChangeType == SubscriptionChangeType.Upgrade ? clock.UtcNow : s.EndsAtUtc!.Value, command.Request.Reason);
+        var result = change.Review(approve, actor, now, change.ChangeType == SubscriptionChangeType.Upgrade ? now : s.EndsAtUtc!.Value, command.Request.Reason);
         if (result.IsSuccess) lifecycle.History(s, approve ? "ChangeApproved" : "ChangeRejected", s.Status, actor, command.Request.Reason,
-            "change-reviewed:" + change.Id, oldTerms, new { change.Id, change.EffectiveAtUtc });
+            "change-reviewed:" + change.Id, oldTerms, new { change.Id, change.EffectiveAtUtc }, eventAtUtc: now);
         if (result.IsSuccess && approve && change.ChangeType == SubscriptionChangeType.Upgrade)
             await lifecycle.NotifyAsync(s, "Activated", $"subscription-upgrade:{s.Id}:{change.Id}", ct);
         return result;
     }
-    private async Task<Result<SubscriptionDetails>> RenewAsync(DoctorSubscription old, Guid actor, SubscriptionCommand command, CancellationToken ct)
+    private async Task<Result<SubscriptionDetails>> RenewAsync(DoctorSubscription old, Guid actor, SubscriptionCommand command, DateTime now, CancellationToken ct)
     {
         await store.AcquireReminderLockAsync(old.SubscriptionContractId, ct);
         var periods = (await store.PeriodsAsync(old.DoctorId, ct)).Where(p => p.SubscriptionContractId == old.SubscriptionContractId).ToArray();
         if (old.SubscriptionKind != SubscriptionKind.Paid || old.Status is not (SubscriptionStatus.Active or SubscriptionStatus.Expired) ||
             periods.Any(p => p.Status is SubscriptionStatus.Scheduled or SubscriptionStatus.Pending || p.StartsAtUtc > old.StartsAtUtc))
             return Result<SubscriptionDetails>.Fail(SubscriptionErrors.Invalid());
-        var scheduled = (await store.ChangesAsync(old.Id, ct)).SingleOrDefault(c => c.Status == SubscriptionChangeStatus.Scheduled || c.Status == SubscriptionChangeStatus.Pending && c.ChangeType == SubscriptionChangeType.Renewal);
+        var scheduled = (await store.ChangesAsync(old.Id, ct)).SingleOrDefault(AwaitingRenewal);
         var selection = scheduled is not null
             ? new SubscriptionSelection(old.Terms.ProductCode, scheduled.TargetPlanCode!, scheduled.TargetBillingCycle, null, scheduled.TargetPracticeCount)
             : command.Request.Selection ?? TargetSelection(old, command.Request);
@@ -363,23 +398,43 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
         if (fit.IsFailure) return Result<SubscriptionDetails>.Fail(fit.Errors);
         var next = lifecycle.Select(old.DoctorId, terms.Value, old.SubscriptionContractId);
         if (next.IsFailure) return Result<SubscriptionDetails>.Fail(next.Errors);
-        var payment = await ConfirmPaymentAsync(next.Value, command.Request, command.IdempotencyKey, actor, SubscriptionPaymentType.Renewal, terms.Value.PriceAmount, ct);
-        if (payment.IsFailure) return Result<SubscriptionDetails>.Fail(payment.Errors);
-        var start = old.EndsAtUtc > clock.UtcNow ? old.EndsAtUtc.Value : clock.UtcNow;
+        var selections = retained ?? await SnapshotAllocationsAsync(old.SubscriptionContractId, ct);
+        var start = old.EndsAtUtc > now ? old.EndsAtUtc.Value : now;
         var end = terms.Value.BillingCycle == BillingCycle.Annual ? start.AddYears(1) : start.AddMonths(1);
+        var addOnQuote = await BuildRenewalAddOnsAsync(old, terms.Value, selections, scheduled?.AddOnSelections, start, end, ct);
+        if (addOnQuote.IsFailure) return Result<SubscriptionDetails>.Fail(addOnQuote.Errors);
+        if (scheduled?.AddOnSelectionQuoteVersion is { } accepted && accepted != addOnQuote.Value.QuoteVersion ||
+            (addOnQuote.Value.AddOns.Count > 0 || command.Request.AddOnQuoteVersion is not null) && command.Request.AddOnQuoteVersion != addOnQuote.Value.QuoteVersion ||
+            command.Request.AddOnSelections is not null)
+            return Result<SubscriptionDetails>.Fail(AddOnLifecycleQuoteChanged(addOnQuote.Value.QuoteVersion, addOnQuote.Value.AmountPayable));
+        var payment = await ConfirmPaymentAsync(next.Value, command.Request, command.IdempotencyKey, actor, SubscriptionPaymentType.Renewal, addOnQuote.Value.AmountPayable, now, ct);
+        if (payment.IsFailure) return Result<SubscriptionDetails>.Fail(payment.Errors);
         if (!SubscriptionContract.PeriodFits(old.SubscriptionContractId, start, end, periods)) return Result<SubscriptionDetails>.Fail(SubscriptionErrors.Conflict("PeriodOverlap"));
-        if (start > clock.UtcNow) next.Value.SchedulePaidPeriod(start, actor, clock.UtcNow);
+        if (start > now) next.Value.SchedulePaidPeriod(start, actor, now);
         else
         {
-            old.Expire(clock.UtcNow);
+            old.Expire(now);
             await store.SaveChangesAsync(ct);
             next.Value.Activate(start, actor);
         }
-        var selections = retained ?? await SnapshotAllocationsAsync(old.SubscriptionContractId, ct);
-        store.Add(new SubscriptionAllocationSelection(next.Value.Id, selections, actor, clock.UtcNow));
+        store.Add(new SubscriptionAllocationSelection(next.Value.Id, selections, actor, now));
+        if (addOnQuote.Value.AddOns.Count > 0)
+        {
+            var recorded = (await store.PaymentByKeyAsync(command.IdempotencyKey!.Trim(), ct))!;
+            var byId = (await store.AllocationsAsync(old.SubscriptionContractId, ct)).ToDictionary(a => a.Id);
+            var lines = new List<SubscriptionPaymentBreakdown> { new("BASE_RENEWAL", terms.Value.PriceAmount, 0) };
+            foreach (var item in addOnQuote.Value.AddOns)
+            {
+                var grant = new PracticeAddOnPeriod(next.Value, byId[item.AllocationId], item.Terms, start, now, item.Terms.AcceptedAmount, 0, recorded.Id);
+                store.Add(grant);
+                lines.Add(new(grant.Code, grant.CashPaidAmount, 0, grant.Id));
+            }
+            recorded.RecordBreakdown(lines);
+            foreach (var line in recorded.Lines) store.Add(line);
+        }
         await lifecycle.ScheduleRemindersAsync(next.Value, ct);
         await lifecycle.SuppressPaidRemindersAsync(old, ct);
-        if (scheduled?.Status == SubscriptionChangeStatus.Pending) scheduled.Review(true, actor, clock.UtcNow, start, null);
+        if (scheduled?.Status == SubscriptionChangeStatus.Pending) scheduled.Review(true, actor, now, start, null);
         scheduled?.Apply();
         lifecycle.History(old, "RenewalRecorded", old.Status, actor, null, "renewal:" + command.IdempotencyKey!.Trim(), metadata: new { NextSubscriptionId = next.Value.Id });
         lifecycle.History(old, "PaymentRequest", old.Status, actor, null, "payment-request:" + command.IdempotencyKey.Trim(), metadata: new PaymentRequestMetadata(PaymentFingerprint(command, actor, old.Id)));
@@ -399,13 +454,17 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
         return result;
     }
     private static string PaymentFingerprint(SubscriptionCommand command, Guid actor, Guid subscriptionId)
-        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+    {
+        var basePayment = MutationFingerprint(new
         {
             ActorId = actor, SubscriptionId = subscriptionId, command.Operation, command.RequestId,
             command.Request.PaymentMethod, command.Request.AmountReceived, command.Request.PaidAtUtc,
             command.Request.Reference, command.Request.Notes, command.Request.Selection,
             command.Request.TargetPlanCode, command.Request.TargetPracticeCount, command.Request.TargetBillingCycle, command.Request.RetainedAllocations
-        }))));
+        });
+        return command.Request.AddOnQuoteVersion is null && command.Request.AddOnSelections is null ? basePayment :
+            MutationFingerprint(new { basePayment, command.Request.AddOnQuoteVersion, command.Request.AddOnSelections });
+    }
     private static SubscriptionSelection TargetSelection(DoctorSubscription current, SubscriptionMutationRequest request) =>
         new(current.Terms.ProductCode, request.TargetPlanCode ?? current.Terms.PlanCode,
             request.TargetBillingCycle ?? current.BillingCycle, null, request.TargetPracticeCount ?? current.SelectedPracticeCount);

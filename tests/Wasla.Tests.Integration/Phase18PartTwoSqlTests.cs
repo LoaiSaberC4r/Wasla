@@ -132,13 +132,22 @@ public sealed class Phase18PartTwoSqlTests
     public async Task Completed_encounter_stays_readable_while_inprogress_sibling_survives_and_reports_keep_asof()
     {
         await using var app=await Phase13ApiFixture.CreateAsync(true);using var doctor=await app.ClientAsync("doctor");using var reception=await app.ClientAsync("reception");
+        var allocation = await GetAsync(doctor, $"/api/v1/doctors/me/practices/{app.PracticeId}/subscription-allocation");
+        using var comparisonPractice = await PostAsync(doctor, "/api/v1/doctors/me/practices", new
+        {
+            nameAr = "عيادة مقارنة", nameEn = "Comparison practice", governorateId = 1, cityId = 1, areaId = 1,
+            detailedAddress = "Address", latitude = 30m, longitude = 31m,
+            subscriptionContractId = allocation.GetProperty("allocation").GetProperty("subscriptionContractId").GetGuid()
+        });
+        Assert.Equal(HttpStatusCode.Created, comparisonPractice.StatusCode);
         var completed=await app.CompleteAsync(doctor,await app.StartAsync(doctor,await app.WalkInAsync(reception)));var id=completed.Ticket.GetProperty("ticketId").GetGuid();var encounterId=completed.Ticket.GetProperty("medicalEncounterId").GetGuid();
         var active=await app.StartAsync(doctor,await app.WalkInAsync(reception,patientId:app.OtherPatientId));var activeId=active.GetProperty("ticketId").GetGuid();
         app.Clock.UtcNow=app.Clock.UtcNow.AddMinutes(2);
         var date=app.Today;var asOf=Uri.EscapeDataString(app.Clock.UtcNow.AddMinutes(-1).ToString("O"));var query=$"?practiceId={app.PracticeId}&fromDate={date:yyyy-MM-dd}&toDate={date:yyyy-MM-dd}&asOfUtc={asOf}";
+        var comparisonQuery = $"?fromDate={date:yyyy-MM-dd}&toDate={date:yyyy-MM-dd}&asOfUtc={asOf}";
         using var platformActor=await app.ClientAsync("root");
         var actors=new[]{(Kind:ReportActor.Doctor,Client:doctor,Prefix:"/api/v1/doctors/me/reports/"),(Kind:ReportActor.Reception,Client:reception,Prefix:"/api/v1/reception/reports/"),(Kind:ReportActor.SuperAdmin,Client:platformActor,Prefix:"/api/v1/admin/reports/")};
-        var cases=actors.SelectMany(actor=>ReportDefinitionCatalog.Definitions.Where(x=>x.Actors.Contains(actor.Kind)).Select(x=>(actor.Client,Url:(x.Code=="overview"?actor.Prefix.Replace("reports/","dashboard/",StringComparison.Ordinal):actor.Prefix)+x.Code+query))).ToArray();
+        var cases=actors.SelectMany(actor=>ReportDefinitionCatalog.Definitions.Where(x=>x.Actors.Contains(actor.Kind)).Select(x=>(actor.Client,Url:(x.Code=="overview"?actor.Prefix.Replace("reports/","dashboard/",StringComparison.Ordinal):actor.Prefix)+x.Code+(x.Code=="practice-comparison"?comparisonQuery:query)))).ToArray();
         var before=new Dictionary<string,JsonElement>();foreach(var item in cases)before[item.Url]=await GetAsync(item.Client,item.Url);
         async Task<string[]> Workbook(string language)
         {

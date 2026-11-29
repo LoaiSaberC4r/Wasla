@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Options;
 using BuildingBlock.Application.Time;
+using Wasla.Domain.Subscriptions;
 
 namespace Wasla.Application.Features.Subscriptions;
 
@@ -14,6 +15,13 @@ public sealed class SubscriptionCatalogOptions
     public SubscriptionPaymentOptions PaymentMethods { get; set; } = new();
     public SubscriptionPolicyOptions Policies { get; set; } = new();
     public SubscriptionBackgroundOptions BackgroundProcessing { get; set; } = new();
+    public Dictionary<string, SubscriptionAddOnOptions> AddOns { get; set; } = new(StringComparer.Ordinal);
+}
+public sealed class SubscriptionAddOnOptions
+{
+    public bool Enabled { get; set; } = true;
+    public decimal MonthlyPrice { get; set; }
+    public decimal AnnualPrice { get; set; }
 }
 public sealed class FullPlatformOptions
 {
@@ -96,6 +104,10 @@ public sealed class SubscriptionCatalogOptionsValidator(IDateTimeProvider? clock
         if (plans.Any(p => !ValidMoney(p.MonthlyPrice) || !ValidMoney(p.AnnualPrice) ||
                 p.AnnualPrice != p.MonthlyPrice * 10 || p.PracticeLimit <= 0 || p.ReceptionLimit <= 0))
             errors.Add("Plans require positive prices (annual = 10 monthly payments), money precision and positive capacities.");
+        if (options.AddOns.Any(x => !PracticeAddOnCatalog.All.Any(m => m.Code == x.Key) || !ValidMoney(x.Value.MonthlyPrice) ||
+            !ValidMoney(x.Value.AnnualPrice) || x.Value.MonthlyPrice != PracticeAddOnPricing.Round(x.Value.MonthlyPrice) ||
+            x.Value.AnnualPrice != x.Value.MonthlyPrice * 10))
+            errors.Add("Add-on overrides require an approved module code, whole EGP prices and annual price equal to ten monthly payments.");
         var trial = options.FullPlatform.Trial;
         var maximumDuration = (DateTime.MaxValue.Date - (clock?.UtcNow ?? DateTime.UnixEpoch).Date).Days;
         if (trial.Enabled && (string.IsNullOrWhiteSpace(trial.OfferCode) || trial.OfferCode.Length > 200 || trial.DurationDays != 20 || trial.DurationDays > maximumDuration || trial.StartsOnDoctorApproval ||

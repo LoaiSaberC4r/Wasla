@@ -28,8 +28,25 @@ public sealed class DoctorSubscriptionContractsController(ISender sender) : Cont
     public async Task<IActionResult> Change(Guid contractId, SubscriptionMutationRequest request, [FromHeader(Name = "Idempotency-Key")] string key, CancellationToken ct) =>
         (await sender.Send(new ContractSubscriptionCommand(contractId, SubscriptionOperation.RequestChange, request, key), ct)).ToIActionResult(ct);
     [HttpGet("{contractId:guid}/renewal-preview"), Permission(SubscriptionPermissionNames.ViewOwn)]
+    [ProducesResponseType<RenewalPreview>(200)]
     public async Task<IActionResult> Preview(Guid contractId, [FromQuery] string productCode, [FromQuery] string planCode, [FromQuery] BillingCycle billingCycle, [FromQuery] int? selectedPracticeCount, CancellationToken ct) =>
         (await sender.Send(new RenewalPreviewQuery(contractId, new(productCode, planCode, billingCycle, SelectedPracticeCount: selectedPracticeCount)), ct)).ToIActionResult(ct);
+    [HttpPost("{contractId:guid}/renewal-preview"), Permission(SubscriptionPermissionNames.ViewOwn)]
+    [ProducesResponseType<RenewalPreview>(200)]
+    public async Task<IActionResult> PreviewSelection(Guid contractId, RenewalAddOnPreviewBody body, CancellationToken ct) =>
+        (await sender.Send(new RenewalPreviewQuery(contractId, body.Selection, body.RetainedAllocations, body.AddOnSelections), ct)).ToIActionResult(ct);
+    [HttpGet("{contractId:guid}/upgrade-preview"), Permission(SubscriptionPermissionNames.ViewOwn)]
+    [ProducesResponseType<UpgradeAddOnQuote>(200)]
+    public async Task<IActionResult> UpgradePreview(Guid contractId, [FromQuery] string targetPlan, CancellationToken ct) =>
+        (await sender.Send(new UpgradeAddOnQuoteQuery(contractId, targetPlan), ct)).ToIActionResult(ct);
+    [HttpGet("{contractId:guid}/upgrade-recommendations"), Permission(SubscriptionPermissionNames.ViewOwn)]
+    [ProducesResponseType<IReadOnlyList<SubscriptionUpgradeRecommendation>>(200)]
+    public async Task<IActionResult> Recommendations(Guid contractId, CancellationToken ct) =>
+        (await sender.Send(new SubscriptionUpgradeRecommendationQuery(contractId), ct)).ToIActionResult(ct);
+    [HttpPost("{contractId:guid}/upgrade-recommendations"), Permission(SubscriptionPermissionNames.ViewOwn)]
+    [ProducesResponseType<IReadOnlyList<SubscriptionUpgradeRecommendation>>(200)]
+    public async Task<IActionResult> RecommendationsForSelection(Guid contractId, IReadOnlyList<RenewalAddOnSelection> additionalSelections, CancellationToken ct) =>
+        (await sender.Send(new SubscriptionUpgradeRecommendationQuery(contractId, additionalSelections), ct)).ToIActionResult(ct);
     [HttpPost("{contractId:guid}/renewal-selection"), Permission(SubscriptionPermissionNames.RequestChangeOwn)]
     public async Task<IActionResult> Renewal(Guid contractId, SubscriptionMutationRequest request, [FromHeader(Name = "Idempotency-Key")] string key, CancellationToken ct) =>
         (await sender.Send(new RenewalSelectionCommand(contractId, request, key), ct)).ToIActionResult(ct);
@@ -37,3 +54,5 @@ public sealed class DoctorSubscriptionContractsController(ISender sender) : Cont
     public async Task<IActionResult> Cancel(Guid contractId, SubscriptionMutationRequest request, [FromHeader(Name = "Idempotency-Key")] string key, CancellationToken ct) =>
         (await sender.Send(new ContractSubscriptionCommand(contractId, SubscriptionOperation.Cancel, request, key), ct)).ToIActionResult(ct);
 }
+public sealed record RenewalAddOnPreviewBody(SubscriptionSelection Selection, IReadOnlyList<RetainedPracticeAllocation>? RetainedAllocations,
+    IReadOnlyList<RenewalAddOnSelection>? AddOnSelections);

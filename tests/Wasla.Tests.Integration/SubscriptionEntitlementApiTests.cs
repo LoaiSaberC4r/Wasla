@@ -18,8 +18,20 @@ public sealed class SubscriptionEntitlementApiTests
     [InlineData("STARTER", true)][InlineData("PROFESSIONAL", true)][InlineData("PREMIUM", true)]
     public async Task Professional_and_premium_features_are_checked_independently_of_shared_role_permissions(string plan, bool sql)
     {
-        await using var app = await Phase13ApiFixture.CreateAsync(sql); await SubscriptionTestData.ReplaceAsync(app, plan);
+        await using var app = await Phase13ApiFixture.CreateAsync(sql); var periodId = await SubscriptionTestData.ReplaceAsync(app, plan);
         using var doctor = await app.ClientAsync("doctor");
+        if (plan == "PREMIUM")
+        {
+            using var singlePractice = await doctor.GetAsync("/api/v1/doctors/me/reports/practice-comparison", TestContext.Current.CancellationToken);
+            Assert.Equal(HttpStatusCode.Forbidden, singlePractice.StatusCode);
+            var period = await SubscriptionTestData.OwnPeriodAsync(doctor, app, periodId);
+            using var second = await PostAsync(doctor, "/api/v1/doctors/me/practices", new
+            {
+                nameAr = "عيادة ثانية", nameEn = "Second practice", governorateId = 1, cityId = 1, areaId = 1, detailedAddress = "Address",
+                latitude = 30m, longitude = 31m, subscriptionContractId = period.GetProperty("subscription").GetProperty("subscriptionContractId").GetGuid()
+            });
+            Assert.Equal(HttpStatusCode.Created, second.StatusCode);
+        }
         foreach (var route in new[] { "/expenses/categories", "/reports/reservations" })
         {
             using var response = await doctor.GetAsync("/api/v1/doctors/me" + route, TestContext.Current.CancellationToken);

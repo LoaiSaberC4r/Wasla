@@ -7,6 +7,9 @@ using Wasla.Domain.Security;
 
 namespace Wasla.Api.Security;
 
+[AttributeUsage(AttributeTargets.Method)]
+public sealed class OperatingFinanceContinuityAttribute : Attribute;
+
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Method, AllowMultiple = true, Inherited = true)]
 public sealed class PermissionAttribute : AuthorizeAttribute
 {
@@ -103,6 +106,9 @@ internal sealed class PermissionAuthorizationHandler(
     private static Wasla.Application.Features.Subscriptions.SubscriptionResource? ContinuityResource(AuthorizationHandlerContext context)
     {
         if (context.Resource is not HttpContext http) return null;
+        if (http.GetEndpoint()?.Metadata.GetMetadata<OperatingFinanceContinuityAttribute>() is not null &&
+            Guid.TryParse(http.Request.RouteValues["id"]?.ToString(), out var financialId))
+            return new(Wasla.Application.Features.Subscriptions.SubscriptionResourceKind.FinancialCommitmentPreflight, financialId);
         foreach (var (key, kind) in new[]
         {
             ("reservationId", Wasla.Application.Features.Subscriptions.SubscriptionResourceKind.Reservation),

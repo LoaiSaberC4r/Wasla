@@ -5973,6 +5973,47 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.ToTable("UserNotifications", (string)null);
                 });
 
+            modelBuilder.Entity("Wasla.Domain.OperatingFinance.OperatingCommitmentCoverage", b =>
+                {
+                    b.Property<Guid>("RevisionId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("PracticeId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("AccessLevel")
+                        .HasColumnType("int");
+
+                    b.Property<Guid?>("AddOnPeriodId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("AllocationId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime>("EffectiveAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("FeatureCode")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<Guid>("SubscriptionId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("RevisionId", "PracticeId");
+
+                    b.HasIndex("AddOnPeriodId");
+
+                    b.HasIndex("AllocationId");
+
+                    b.HasIndex("PracticeId");
+
+                    b.HasIndex("SubscriptionId");
+
+                    b.ToTable("OperatingCommitmentCoverages", (string)null);
+                });
+
             modelBuilder.Entity("Wasla.Domain.OperatingFinance.OperatingCostAllocationSnapshot", b =>
                 {
                     b.Property<Guid>("Id")
@@ -11450,6 +11491,303 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.ToTable("PlanFeatureEntitlements", (string)null);
                 });
 
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnCredit", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<decimal>("AppliedAmount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<decimal>("CalculatedAmount")
+                        .HasPrecision(28, 12)
+                        .HasColumnType("decimal(28,12)");
+
+                    b.Property<DateTime>("CreatedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("Disposition")
+                        .HasColumnType("int");
+
+                    b.Property<Guid>("OperationId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("PaymentId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("ReplacementId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("OperationId");
+
+                    b.HasIndex("PaymentId");
+
+                    b.HasIndex("ReplacementId")
+                        .IsUnique()
+                        .HasFilter("[ReplacementId] IS NOT NULL");
+
+                    b.ToTable("PracticeAddOnCredits", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_PracticeAddOnCredits_Amount", "[CalculatedAmount] >= 0 AND [AppliedAmount] >= 0");
+                        });
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnFeature", b =>
+                {
+                    b.Property<Guid>("PracticeAddOnPeriodId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("FeatureId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("AccessLevel")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Code")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.HasKey("PracticeAddOnPeriodId", "FeatureId");
+
+                    b.HasIndex("FeatureId");
+
+                    b.ToTable("PracticeAddOnFeatures", (string)null);
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnPeriod", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("AllocationId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<decimal>("AppliedCreditAmount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<int>("BillingCycle")
+                        .HasColumnType("int");
+
+                    b.Property<decimal>("CashPaidAmount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<string>("CatalogVersion")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<string>("Code")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<DateTime>("CreatedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("nvarchar(3)");
+
+                    b.Property<DateTime>("EndsAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<decimal>("FullPeriodPrice")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<Guid?>("PaymentId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("PurchaseRequestId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("PurchasedDays")
+                        .HasColumnType("int");
+
+                    b.Property<byte[]>("RowVersion")
+                        .IsConcurrencyToken()
+                        .IsRequired()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("rowversion");
+
+                    b.Property<DateTime>("StartsAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid>("SubscriptionId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("SupersededAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AllocationId");
+
+                    b.HasIndex("PaymentId");
+
+                    b.HasIndex("PurchaseRequestId");
+
+                    b.HasIndex("SubscriptionId", "AllocationId", "Code")
+                        .IsUnique()
+                        .HasFilter("[SupersededAtUtc] IS NULL");
+
+                    b.HasAnnotation("SqlServer:UseSqlOutputClause", false);
+
+                    b.ToTable("PracticeAddOnPeriods", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_PracticeAddOnPeriods_Paid", "CAST([FullPeriodPrice] AS decimal(18,2)) > 0 AND CAST([CashPaidAmount] AS decimal(18,2)) >= 0 AND CAST([AppliedCreditAmount] AS decimal(18,2)) >= 0 AND CAST([CashPaidAmount] AS decimal(18,2)) + CAST([AppliedCreditAmount] AS decimal(18,2)) <= CAST([FullPeriodPrice] AS decimal(18,2)) AND (CAST([CashPaidAmount] AS decimal(18,2)) = 0 OR [PaymentId] IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_PracticeAddOnPeriods_Time", "[StartsAtUtc] < [EndsAtUtc] AND [PurchasedDays] > 0 AND ([SupersededAtUtc] IS NULL OR ([StartsAtUtc] <= [SupersededAtUtc] AND [SupersededAtUtc] < [EndsAtUtc]))");
+                        });
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnRequest", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("AllocationId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("ConfirmedQuoteJson")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTime>("CreatedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid>("DoctorId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("PracticeId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(2000)
+                        .HasColumnType("nvarchar(2000)");
+
+                    b.Property<Guid>("RequestedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("ReviewedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("ReviewedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("RevisedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("RevisedQuoteJson")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<byte[]>("RowVersion")
+                        .IsConcurrencyToken()
+                        .IsRequired()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("rowversion");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
+                    b.Property<string>("SubmittedQuoteJson")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<Guid>("SubscriptionId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AllocationId");
+
+                    b.HasIndex("PracticeId");
+
+                    b.HasIndex("RequestedBy");
+
+                    b.HasIndex("ReviewedBy");
+
+                    b.HasIndex("SubscriptionId");
+
+                    b.HasIndex("Status", "CreatedOnUtc");
+
+                    b.HasIndex("DoctorId", "PracticeId", "Status");
+
+                    b.ToTable("PracticeAddOnRequests", (string)null);
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnTransfer", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("AcceptedQuoteJson")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<Guid?>("ConfirmedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("ConfirmedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime>("CreatedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid>("DoctorId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("PracticeId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("RequestedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("ResultAllocationId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<byte[]>("RowVersion")
+                        .IsConcurrencyToken()
+                        .IsRequired()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("rowversion");
+
+                    b.Property<Guid>("SourceAllocationId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("TargetPeriodId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ConfirmedBy");
+
+                    b.HasIndex("PracticeId");
+
+                    b.HasIndex("RequestedBy");
+
+                    b.HasIndex("ResultAllocationId");
+
+                    b.HasIndex("SourceAllocationId");
+
+                    b.HasIndex("TargetPeriodId");
+
+                    b.HasIndex("ConfirmedOnUtc", "CreatedOnUtc");
+
+                    b.HasIndex("DoctorId", "CreatedOnUtc");
+
+                    b.ToTable("PracticeAddOnTransfers", (string)null);
+                });
+
             modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeSubscriptionAllocation", b =>
                 {
                     b.Property<Guid>("Id")
@@ -11593,6 +11931,13 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<string>("AddOnSelectionQuoteVersion")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<string>("AddOnSelectionsJson")
+                        .HasColumnType("nvarchar(max)");
+
                     b.Property<int>("ChangeType")
                         .HasColumnType("int");
 
@@ -11708,6 +12053,12 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.Property<DateTime>("CreatedOnUtc")
                         .HasColumnType("datetime2(7)");
 
+                    b.Property<DateTime?>("EffectiveFromUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("EffectiveUntilUtc")
+                        .HasColumnType("datetime2");
+
                     b.Property<string>("FeatureCodeSnapshot")
                         .IsRequired()
                         .HasMaxLength(200)
@@ -11724,7 +12075,8 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.HasIndex("FeatureId");
 
                     b.HasIndex("SubscriptionId", "FeatureId")
-                        .IsUnique();
+                        .IsUnique()
+                        .HasFilter("[EffectiveUntilUtc] IS NULL");
 
                     b.ToTable("SubscriptionFeatureSnapshots", (string)null);
                 });
@@ -11904,6 +12256,45 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.HasIndex("SubscriptionId", "PaidAtUtc");
 
                     b.ToTable("SubscriptionPayments", (string)null);
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.SubscriptionPaymentLine", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("AddOnPeriodId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<decimal>("CashAmount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<string>("Code")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<decimal>("CreditAmount")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<Guid>("PaymentId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AddOnPeriodId")
+                        .IsUnique()
+                        .HasFilter("[AddOnPeriodId] IS NOT NULL");
+
+                    b.HasIndex("PaymentId");
+
+                    b.ToTable("SubscriptionPaymentLines", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_SubscriptionPaymentLines_Amounts", "[CashAmount] >= 0 AND [CreditAmount] >= 0");
+                        });
                 });
 
             modelBuilder.Entity("Wasla.Domain.Subscriptions.SubscriptionReminderSchedule", b =>
@@ -14258,6 +14649,38 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("Wasla.Domain.OperatingFinance.OperatingCommitmentCoverage", b =>
+                {
+                    b.HasOne("Wasla.Domain.Subscriptions.PracticeAddOnPeriod", null)
+                        .WithMany()
+                        .HasForeignKey("AddOnPeriodId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Wasla.Domain.Subscriptions.PracticeSubscriptionAllocation", null)
+                        .WithMany()
+                        .HasForeignKey("AllocationId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Practices.DoctorPractice", null)
+                        .WithMany()
+                        .HasForeignKey("PracticeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.OperatingFinance.OperatingObligationRevision", null)
+                        .WithMany()
+                        .HasForeignKey("RevisionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Subscriptions.DoctorSubscription", null)
+                        .WithMany()
+                        .HasForeignKey("SubscriptionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("Wasla.Domain.OperatingFinance.OperatingCostAllocationSnapshot", b =>
                 {
                     b.HasOne("Wasla.Domain.Practices.DoctorPractice", null)
@@ -15710,6 +16133,146 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnCredit", b =>
+                {
+                    b.HasOne("Wasla.Domain.Subscriptions.PracticeAddOnPeriod", null)
+                        .WithOne()
+                        .HasForeignKey("Wasla.Domain.Subscriptions.PracticeAddOnCredit", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Subscriptions.SubscriptionPayment", null)
+                        .WithMany()
+                        .HasForeignKey("PaymentId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Wasla.Domain.Subscriptions.PracticeAddOnPeriod", null)
+                        .WithOne()
+                        .HasForeignKey("Wasla.Domain.Subscriptions.PracticeAddOnCredit", "ReplacementId")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnFeature", b =>
+                {
+                    b.HasOne("Wasla.Domain.Subscriptions.CommercialFeature", null)
+                        .WithMany()
+                        .HasForeignKey("FeatureId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Subscriptions.PracticeAddOnPeriod", null)
+                        .WithMany("Features")
+                        .HasForeignKey("PracticeAddOnPeriodId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnPeriod", b =>
+                {
+                    b.HasOne("Wasla.Domain.Subscriptions.PracticeSubscriptionAllocation", null)
+                        .WithMany()
+                        .HasForeignKey("AllocationId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Subscriptions.SubscriptionPayment", null)
+                        .WithMany()
+                        .HasForeignKey("PaymentId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Wasla.Domain.Subscriptions.PracticeAddOnRequest", null)
+                        .WithMany()
+                        .HasForeignKey("PurchaseRequestId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Wasla.Domain.Subscriptions.DoctorSubscription", null)
+                        .WithMany()
+                        .HasForeignKey("SubscriptionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnRequest", b =>
+                {
+                    b.HasOne("Wasla.Domain.Subscriptions.PracticeSubscriptionAllocation", null)
+                        .WithMany()
+                        .HasForeignKey("AllocationId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Doctors.Doctor", null)
+                        .WithMany()
+                        .HasForeignKey("DoctorId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Practices.DoctorPractice", null)
+                        .WithMany()
+                        .HasForeignKey("PracticeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("RequestedBy")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("ReviewedBy")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Wasla.Domain.Subscriptions.DoctorSubscription", null)
+                        .WithMany()
+                        .HasForeignKey("SubscriptionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnTransfer", b =>
+                {
+                    b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("ConfirmedBy")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Wasla.Domain.Doctors.Doctor", null)
+                        .WithMany()
+                        .HasForeignKey("DoctorId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Practices.DoctorPractice", null)
+                        .WithMany()
+                        .HasForeignKey("PracticeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("RequestedBy")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Subscriptions.PracticeSubscriptionAllocation", null)
+                        .WithMany()
+                        .HasForeignKey("ResultAllocationId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Wasla.Domain.Subscriptions.PracticeSubscriptionAllocation", null)
+                        .WithMany()
+                        .HasForeignKey("SourceAllocationId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Wasla.Domain.Subscriptions.DoctorSubscription", null)
+                        .WithMany()
+                        .HasForeignKey("TargetPeriodId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeSubscriptionAllocation", b =>
                 {
                     b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
@@ -15862,6 +16425,20 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.HasOne("Wasla.Domain.Subscriptions.DoctorSubscription", null)
                         .WithMany()
                         .HasForeignKey("SubscriptionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.SubscriptionPaymentLine", b =>
+                {
+                    b.HasOne("Wasla.Domain.Subscriptions.PracticeAddOnPeriod", null)
+                        .WithOne()
+                        .HasForeignKey("Wasla.Domain.Subscriptions.SubscriptionPaymentLine", "AddOnPeriodId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Wasla.Domain.Subscriptions.SubscriptionPayment", null)
+                        .WithMany("Lines")
+                        .HasForeignKey("PaymentId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });
@@ -16228,11 +16805,21 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.Navigation("UserRoles");
                 });
 
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.PracticeAddOnPeriod", b =>
+                {
+                    b.Navigation("Features");
+                });
+
             modelBuilder.Entity("Wasla.Domain.Subscriptions.SubscriptionAllocationSelection", b =>
                 {
                     b.Navigation("RetainedPractices");
 
                     b.Navigation("RetainedReceptions");
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Subscriptions.SubscriptionPayment", b =>
+                {
+                    b.Navigation("Lines");
                 });
 
             modelBuilder.Entity("Wasla.Domain.Tickets.Ticket", b =>

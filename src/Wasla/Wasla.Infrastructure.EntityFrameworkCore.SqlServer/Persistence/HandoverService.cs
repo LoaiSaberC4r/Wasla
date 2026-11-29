@@ -26,6 +26,8 @@ internal sealed class HandoverService(WaslaDbContext db, IReportingAccessGuard g
         var bounds = ReportingTimeScope.Bounds(window.Value.FromDate, window.Value.ToDate, window.Value.ReportTimeZoneId);
         var query = db.Set<ReceptionHandover>().AsNoTracking().Where(h => access.Value.PracticeIds.Contains(h.DoctorPracticeId) &&
             (f.Status == null || h.Status == f.Status) && h.CreatedOnUtc >= bounds.FromUtc && h.CreatedOnUtc < bounds.BeforeUtc);
+        if (access.Value.CommercialReadScope is { } history)
+            query = query.Where(history.Predicate<ReceptionHandover>(h => h.CreatedOnUtc, h => h.DoctorPracticeId));
         var count = await query.LongCountAsync(ct);
         var rows = await (f.SortDirection == "asc" ? query.OrderBy(h => h.CreatedOnUtc) : query.OrderByDescending(h => h.CreatedOnUtc))
             .ThenBy(h => h.Id).Skip((f.PageNumber - 1) * f.PageSize).Take(f.PageSize).ToArrayAsync(ct);
@@ -37,7 +39,7 @@ internal sealed class HandoverService(WaslaDbContext db, IReportingAccessGuard g
         var access = await guard.AuthorizeAsync(actor, Permission(actor, HandoverOperation.Create, true), practiceId, null, ct);
         if (access.IsFailure) return Result<HandoverResponse>.Fail(access.Errors);
         var row = await db.Set<ReceptionHandover>().AsNoTracking().SingleOrDefaultAsync(h => h.Id == id && h.DoctorPracticeId == practiceId, ct);
-        return row is null ? Result<HandoverResponse>.Fail(ReportingErrors.NotFound)
+        return row is null || access.Value.CommercialReadScope?.Covers(row.CreatedOnUtc, practiceId) == false ? Result<HandoverResponse>.Fail(ReportingErrors.NotFound)
             : Result<HandoverResponse>.Ok(Response(row, access.Value, await DelegatedPermissionsAsync(access.Value, ct)));
     }
     public async Task<Result<ReportPage<HandoverHistoryResponse>>> HistoryAsync(ReportActor actor, Guid practiceId, Guid id,
@@ -127,7 +129,8 @@ internal sealed class HandoverService(WaslaDbContext db, IReportingAccessGuard g
     }
     private static HandoverResponse Response(ReceptionHandover h, ReportScope scope, HashSet<(Guid Practice, string Permission)> delegated)
     {
-        bool Can(HandoverOperation op) => scope.Permissions.Contains(Permission(scope.Actor, op)) &&
+        bool Can(HandoverOperation op) => scope.CommercialReadScope?.CurrentPracticeIds?.Contains(h.DoctorPracticeId) != false &&
+            scope.Permissions.Contains(Permission(scope.Actor, op)) &&
             (scope.Actor == ReportActor.Doctor || delegated.Contains((h.DoctorPracticeId, Permission(scope.Actor, op))));
         return new(h.Id, h.DoctorPracticeId, h.Summary, h.ReservationId, h.TicketId, h.PreviousHandoverId, h.Status,
             h.CreatedByApplicationUserId, DateTime.SpecifyKind(h.CreatedOnUtc, DateTimeKind.Utc), h.AcknowledgedByApplicationUserId,

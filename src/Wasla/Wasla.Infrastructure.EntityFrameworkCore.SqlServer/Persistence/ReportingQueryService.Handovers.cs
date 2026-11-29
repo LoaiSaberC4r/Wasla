@@ -12,11 +12,13 @@ internal sealed partial class ReportingQueryService
         var permission = scope.Actor == ReportActor.Doctor ? Phase18PermissionNames.DoctorHandoversView : Phase18PermissionNames.HandoverView;
         var access = await guard.AuthorizeAsync(scope.Actor, permission, filter.PracticeId, null, ct);
         string[] codes = ["OpenHandovers", "HandoversCreated", "HandoverAcknowledgements", "HandoversClosed"];
-        if (access.IsFailure || scope.PracticeIds.Any(p => !access.Value.PracticeIds.Contains(p)))
+        var current = access.IsSuccess
+            ? scope.PracticeIds.Intersect(access.Value.CommercialReadScope?.CurrentPracticeIds ?? access.Value.PracticeIds).ToArray() : [];
+        if (current.Length == 0)
             return codes.Select(code => calculator.Missing(code, ReportDataStatus.NotAvailable, "Report.HandoverDelegationRequiredForWholeScope")).ToArray();
         var history = await (from h in db.Set<ReceptionHandoverHistory>().AsNoTracking()
             join handover in db.Set<ReceptionHandover>().AsNoTracking() on h.HandoverId equals handover.Id
-            where scope.PracticeIds.Contains(handover.DoctorPracticeId) && h.RecordedAtUtc <= w.AsOfUtc
+            where current.Contains(handover.DoctorPracticeId) && h.RecordedAtUtc <= w.AsOfUtc
             select new { h.HandoverId, h.Operation, h.Status, h.RecordedAtUtc, h.SequenceNumber }).ToArrayAsync(ct);
         var boundaries = ReportingTimeScope.Bounds(w.FromDate, w.ToDate, w.ReportTimeZoneId);
         var events = history.Where(h => h.RecordedAtUtc >= boundaries.FromUtc && h.RecordedAtUtc < boundaries.BeforeUtc).ToArray();

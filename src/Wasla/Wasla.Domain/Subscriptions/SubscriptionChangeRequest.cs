@@ -34,6 +34,14 @@ public sealed class SubscriptionChangeRequest : Entity<Guid>
     public string? RetainedAllocationsJson { get; private set; }
     public IReadOnlyList<RetainedPracticeAllocation>? RetainedAllocations => RetainedAllocationsJson is null ? null : JsonSerializer.Deserialize<RetainedPracticeAllocation[]>(RetainedAllocationsJson);
     public void SetRetainedAllocations(IReadOnlyList<RetainedPracticeAllocation>? selections) => RetainedAllocationsJson = selections is null ? null : JsonSerializer.Serialize(selections);
+    public string? AddOnSelectionsJson { get; private set; }
+    public string? AddOnSelectionQuoteVersion { get; private set; }
+    public IReadOnlyList<RenewalAddOnSelection>? AddOnSelections => AddOnSelectionsJson is null ? null : JsonSerializer.Deserialize<RenewalAddOnSelection[]>(AddOnSelectionsJson);
+    public void SetAddOnSelections(IReadOnlyList<RenewalAddOnSelection>? selections, string? quoteVersion)
+    {
+        AddOnSelectionsJson = selections is null ? null : JsonSerializer.Serialize(selections);
+        AddOnSelectionQuoteVersion = quoteVersion;
+    }
     public SubscriptionTerms TargetTerms => JsonSerializer.Deserialize<SubscriptionTerms>(TargetTermsSnapshotJson)!;
 
     public Result Review(bool approve, Guid actor, DateTime now, DateTime effective, string? reason)

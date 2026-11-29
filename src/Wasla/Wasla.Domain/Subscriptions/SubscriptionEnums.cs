@@ -6,7 +6,7 @@ public enum FeatureAccessLevel { ReadOnly = 1, Full = 2 }
 public enum SubscriptionKind { Paid = 1, Trial = 2, LegacyTransition = 3 }
 public enum SubscriptionStatus { Pending = 1, Active = 2, Expired = 3, Cancelled = 4, Superseded = 5, Scheduled = 6 }
 public enum BillingCycle { Monthly = 1, Annual = 2 }
-public enum SubscriptionPaymentType { Initial = 1, UpgradeDifference = 2, Renewal = 3 }
+public enum SubscriptionPaymentType { Initial = 1, UpgradeDifference = 2, Renewal = 3, AddOnPurchase = 4, AddOnTransfer = 5 }
 public enum SubscriptionPaymentMethod { Cash = 1, Card = 2, EWallet = 3 }
 public enum SubscriptionChangeType { Upgrade = 1, Downgrade = 2, BillingCycle = 3, Renewal = 4 }
 public enum SubscriptionChangeStatus { Pending = 1, Approved = 2, Rejected = 3, Cancelled = 4, Scheduled = 5, Applied = 6 }

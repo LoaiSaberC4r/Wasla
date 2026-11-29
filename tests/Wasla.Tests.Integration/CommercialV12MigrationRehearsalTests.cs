@@ -56,6 +56,8 @@ public sealed class CommercialV12MigrationRehearsalTests
             // tables and their migration history stay intact on this disposable DB.
             Assert.Empty(await db.Set<Wasla.Domain.Patients.PatientHistoricalDocument>().ToArrayAsync());
             Assert.Empty(await db.Set<Wasla.Domain.Families.ChildOnboardingRequest>().ToArrayAsync());
+            // The later add-on migration has foreign keys to the commercial allocation tables.
+            await migrator.MigrateAsync("20261108111713_HistoricalValidationReceipts", TestContext.Current.CancellationToken);
             var commercialRollback = migrator.GenerateScript("20261105111042_CommercialContractsAndPracticeAllocations", "20261102190031_CommercialSubscriptionFoundation");
             foreach (var batch in System.Text.RegularExpressions.Regex.Split(commercialRollback, @"^\s*GO\s*$",
                 System.Text.RegularExpressions.RegexOptions.Multiline | System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)).Where(b => !string.IsNullOrWhiteSpace(b)))

@@ -1,4 +1,5 @@
 using BuildingBlock.Application.Abstraction.Security;
+using BuildingBlock.Application.Time;
 using BuildingBlock.Domain.Results;
 using Microsoft.EntityFrameworkCore;
 using Wasla.Application.Features.Reporting;
@@ -10,7 +11,7 @@ using Wasla.Application.Features.Subscriptions;
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
 internal sealed class ReportingAccessGuard(WaslaDbContext db, ICurrentUser currentUser,
-    IWaslaDataStore store, ISubscriptionPermissionGuard subscriptions) : IReportingAccessGuard
+    IWaslaDataStore store, ISubscriptionPermissionGuard subscriptions, IDateTimeProvider clock) : IReportingAccessGuard
 {
     public async Task<Result<ReportScope>> AuthorizeAsync(ReportActor actor, string permission,
         Guid? practiceId, Guid? doctorId, CancellationToken cancellationToken, SubscriptionResource? resource = null)
@@ -37,6 +38,7 @@ internal sealed class ReportingAccessGuard(WaslaDbContext db, ICurrentUser curre
                 if (access.User.UserType != UserType.Reception || access.ReceptionId is not { } reception || !access.Roles.Contains(SystemRoleNames.Reception) || doctorId != null)
                     return Result<ReportScope>.Fail(ReportingErrors.Denied);
                 var permissionId = SystemPermissionIds.For(permission);
+                var now = clock.UtcNow;
                 practices = await (from assignment in db.ReceptionPracticeAssignments.AsNoTracking()
                     join delegated in db.ReceptionPracticeAssignmentPermissions.AsNoTracking() on assignment.Id equals delegated.AssignmentId
                     join r in db.Receptions.AsNoTracking() on assignment.ReceptionId equals r.Id
@@ -44,9 +46,16 @@ internal sealed class ReportingAccessGuard(WaslaDbContext db, ICurrentUser curre
                     join owner in db.Doctors.AsNoTracking() on p.DoctorId equals owner.Id
                     join ownerAccount in db.ApplicationUsers.AsNoTracking() on owner.ApplicationUserId equals ownerAccount.Id
                     where assignment.ReceptionId == reception && assignment.IsActive &&
-                        delegated.PermissionId == permissionId && p.DoctorId == r.OwnerDoctorId &&
+                        delegated.PermissionId == permissionId && p.DoctorId == r.OwnerDoctorId && p.IsActive &&
                         owner.ApprovalStatus == DoctorApprovalStatus.Approved && ownerAccount.IsActive &&
-                        (practiceId == null || p.Id == practiceId)
+                        (practiceId == null || p.Id == practiceId) &&
+                        !(from allocation in db.PracticeSubscriptionAllocations
+                          join period in db.DoctorSubscriptions on allocation.SubscriptionContractId equals period.SubscriptionContractId
+                          join selection in db.SubscriptionAllocationSelections on period.Id equals selection.SubscriptionId
+                          where allocation.DoctorPracticeId == p.Id && allocation.ReleasedAtUtc == null && period.StartsAtUtc <= now &&
+                              selection.AppliedOnUtc == null && !db.SubscriptionRetainedReceptions.Any(retained =>
+                                  retained.SubscriptionId == period.Id && retained.DoctorPracticeId == p.Id && retained.ReceptionId == r.Id)
+                          select selection.Id).Any()
                     select p.Id).Distinct().ToArrayAsync(cancellationToken);
                 break;
             case ReportActor.SuperAdmin:
@@ -80,13 +89,19 @@ internal sealed class ReportingAccessGuard(WaslaDbContext db, ICurrentUser curre
                 requested = (await subscriptions.EvaluateManyAsync(access, [permission], cancellationToken, resource))[permission];
             if (!requested.Allowed) return Result<ReportScope>.Fail(ReportingErrors.Denied);
             readScope = requested.ReadScope;
-            if (readScope is not null) practices = practices.Where(p => readScope.CurrentPracticeIds?.Contains(p) == true || readScope.Windows.Any(w => w.PracticeId == p)).ToArray();
+            if (readScope is { CurrentEntitlement: false })
+            {
+                var historical = CommercialFeatures.RequiredAccess(permission) == Wasla.Domain.Subscriptions.FeatureAccessLevel.ReadOnly &&
+                    CommercialFeatures.FeatureForPermission(permission) is "RECEPTION_HANDOVER" or "ADVANCED_RULE_BASED_INSIGHTS" or "OPERATING_EXPENSES" or "SALARY_MANAGEMENT"
+                    || CommercialFeatures.IsArchivePermission(permission);
+                practices = practices.Where(p => readScope.CurrentPracticeIds?.Contains(p) == true || historical && readScope.Windows.Any(w => w.PracticeId == p)).ToArray();
+            }
             readScopes = evaluated.Where(p => p.Value.ReadScope?.HasAccess == true)
                 .GroupBy(p => CommercialFeatures.FeatureForPermission(p.Key)!, StringComparer.Ordinal)
                 .OrderBy(g => g.Key, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.First().Value.ReadScope!, StringComparer.Ordinal);
             effectivePermissions = evaluated.Where(p => p.Value.Allowed).Select(p => p.Key).Append(permission).Distinct(StringComparer.Ordinal).ToArray();
         }
-        return Result<ReportScope>.Ok(new(actor, userId, ownDoctor, patient, practices, effectivePermissions, readScope, readScopes));
+        return Result<ReportScope>.Ok(new(actor, userId, ownDoctor, patient, practices, effectivePermissions, readScope, readScopes, access.Permissions.ToArray()));
     }
 }

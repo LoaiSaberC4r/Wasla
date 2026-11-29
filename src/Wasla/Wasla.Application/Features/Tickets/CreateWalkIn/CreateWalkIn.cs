@@ -20,6 +20,7 @@ using Wasla.Domain.Security;
 using Wasla.Domain.Tickets;
 using Wasla.Domain.Clinical;
 using Wasla.Application.Features.Clinical;
+using Wasla.Application.Features.Subscriptions;
 
 namespace Wasla.Application.Features.Tickets.CreateWalkIn;
 
@@ -64,7 +65,8 @@ internal sealed class CreateWalkInCommandHandler(
     IFinancialNumberAllocator financialNumberAllocator,
     ITicketQueueReader queueReader,
     IReservationNoShowRuntimeReader reservationNoShowReader,
-    IDateTimeProvider clock, ArchiveTicketReplay archiveReplay, PatientIdentityReuseGuard identityReuse, ISubscriptionDataStore subscriptions)
+    IDateTimeProvider clock, ArchiveTicketReplay archiveReplay, PatientIdentityReuseGuard identityReuse, ISubscriptionDataStore subscriptions,
+    ISubscriptionEntitlementService entitlements)
     : ICommandHandler<CreateWalkInCommand, TicketDetailsResponse>
 {
     public async Task<Result<TicketDetailsResponse>> Handle(
@@ -212,7 +214,7 @@ internal sealed class CreateWalkInCommandHandler(
             segment.Id,
             segment.NameAr,
             segment.NameEn,
-            segment.Priority,
+            segment.EffectivePriority(await entitlements.AdvancedSchedulingAsync(doctor.Id, request.PracticeId, cancellationToken)),
             visitType.Id,
             visitType.Type.ToString(),
             visitType.NameAr,

@@ -6,13 +6,15 @@ using Wasla.Domain.Subscriptions;
 
 namespace Wasla.Application.Features.Subscriptions;
 
-public sealed record SubscriptionEntitlementResult(Guid SubscriptionId, string ProductCode, string PlanCode, string FeatureCode, FeatureAccessLevel AccessLevel);
+public sealed record SubscriptionEntitlementResult(Guid SubscriptionId, string ProductCode, string PlanCode, string FeatureCode, FeatureAccessLevel AccessLevel,
+    Guid? AllocationId = null, Guid? AddOnPeriodId = null);
 public interface ISubscriptionEntitlementService
 {
     Task<Result<SubscriptionEntitlementResult>> EvaluateAsync(Guid doctorId, string featureCode, FeatureAccessLevel requiredAccess, CancellationToken cancellationToken);
     Task<Result<SubscriptionEntitlementResult>> EvaluateForPracticeAsync(Guid doctorId, Guid practiceId, string featureCode, FeatureAccessLevel requiredAccess, CancellationToken ct)
         => EvaluateAsync(doctorId, featureCode, requiredAccess, ct);
     Task<Result<DoctorSubscription>> ActiveAsync(Guid doctorId, CancellationToken ct);
+    Task<IReadOnlyList<Guid>> CurrentPracticeIdsAsync(Guid doctorId, string featureCode, FeatureAccessLevel access, CancellationToken ct);
     Task<Result> ValidateCapacityAsync(Guid doctorId, bool reception, CancellationToken ct);
     Task<Result> ValidateOnboardingPracticeCapacityAsync(Guid doctorId, CancellationToken ct);
 }
@@ -41,8 +43,23 @@ public sealed class SubscriptionEntitlementService(ISubscriptionDataStore store,
         if (!await DoctorApprovedAsync(doctorId, ct)) return Result<SubscriptionEntitlementResult>.Fail(SubscriptionErrors.Denied("DoctorNotApproved"));
         var practice = await doctors.FindDoctorPracticeAsync(practiceId, ct);
         if (practice?.DoctorId != doctorId) return Result<SubscriptionEntitlementResult>.Fail(SubscriptionErrors.NotFound);
-        var period = await store.EffectivePracticePeriodAsync(doctorId, practiceId, clock.UtcNow, ct);
-        return period is null ? Result<SubscriptionEntitlementResult>.Fail(SubscriptionErrors.Denied("PracticeCommerciallyInactive")) : await FeatureAsync(period, featureCode, requiredAccess, ct);
+        var now = clock.UtcNow;
+        var period = await store.EffectivePracticePeriodAsync(doctorId, practiceId, now, ct);
+        if (period is null) return Result<SubscriptionEntitlementResult>.Fail(SubscriptionErrors.Denied("PracticeCommerciallyInactive"));
+        var feature = (await store.ReadWindowsAsync(doctorId, now, ct))
+            .Where(w => w.Current && w.PracticeId == practiceId && w.SubscriptionId == period.Id && w.FeatureCode == featureCode)
+            .OrderByDescending(w => w.AccessLevel).ThenBy(w => w.AddOnPeriodId.HasValue).FirstOrDefault();
+        return feature?.AccessLevel >= requiredAccess
+            ? Result<SubscriptionEntitlementResult>.Ok(new(period.Id, period.Terms.ProductCode, period.Terms.PlanCode, featureCode, feature.AccessLevel,
+                feature.AllocationId, feature.AddOnPeriodId))
+            : Result<SubscriptionEntitlementResult>.Fail(SubscriptionErrors.Denied(feature is null ? "FeatureNotEntitled" : "AccessLevelInsufficient"));
+    }
+    public async Task<IReadOnlyList<Guid>> CurrentPracticeIdsAsync(Guid doctorId, string featureCode, FeatureAccessLevel access, CancellationToken ct)
+    {
+        if (!await DoctorApprovedAsync(doctorId, ct)) return [];
+        return (await store.ReadWindowsAsync(doctorId, clock.UtcNow, ct))
+            .Where(w => w.Current && w.PracticeId.HasValue && w.FeatureCode == featureCode && w.AccessLevel >= access)
+            .Select(w => w.PracticeId!.Value).Distinct().ToArray();
     }
     private async Task<Result<SubscriptionEntitlementResult>> FeatureAsync(DoctorSubscription period, string featureCode, FeatureAccessLevel access, CancellationToken ct)
     {
@@ -118,7 +135,8 @@ public sealed class SubscriptionPermissionGuard(ISubscriptionDataStore store, IW
         var account = doctor is null ? null : await doctors.FindUserByIdAsync(doctor.ApplicationUserId, ct);
         if (doctor?.ApprovalStatus != DoctorApprovalStatus.Approved || account is not { IsActive: true })
         { foreach (var permission in commercial) decisions[permission] = new(false, "Subscription.DoctorNotApproved"); return decisions; }
-        var commitment = resource is null ? null : await store.CommitmentAsync(resource, ct);
+        var commitment = resource is null || resource.Kind is SubscriptionResourceKind.AuthorizationPreflight or SubscriptionResourceKind.FinancialCommitmentPreflight
+            ? null : await store.CommitmentAsync(resource, ct);
         var practiceId = commitment?.DoctorId == doctorId ? commitment.PracticeId : null;
         var delegated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (practiceId.HasValue && user.User.UserType == UserType.Reception)
@@ -135,18 +153,25 @@ public sealed class SubscriptionPermissionGuard(ISubscriptionDataStore store, IW
             }
         }
         var rules = (await store.PermissionRulesAsync(commercial, ct)).ToDictionary(r => r.Permission, StringComparer.Ordinal);
-        var windows = await store.ReadWindowsAsync(doctorId.Value, clock.UtcNow, ct);
-        var currentPracticePeriod = practiceId.HasValue ? await store.EffectivePracticePeriodAsync(doctorId.Value, practiceId.Value, clock.UtcNow, ct) : null;
-        var currentFeatures = currentPracticePeriod is null ? Array.Empty<SubscriptionFeatureSnapshot>() : (await store.FeaturesAsync(currentPracticePeriod.Id, ct)).ToArray();
+        var now = clock.UtcNow;
+        var windows = await store.ReadWindowsAsync(doctorId.Value, now, ct);
+        var currentPracticePeriod = practiceId.HasValue ? await store.EffectivePracticePeriodAsync(doctorId.Value, practiceId.Value, now, ct) : null;
         foreach (var permission in commercial)
         {
             var classification = CommercialPermissionCatalog.All[permission];
             if (!rules.TryGetValue(permission, out var rule) || rule.FeatureCode != classification.FeatureCode || rule.RequiredAccess != classification.RequiredAccess)
             { decisions[permission] = new(false, "Subscription.FeatureNotEntitled"); continue; }
             var featureWindows = windows.Where(w => w.FeatureCode == rule.FeatureCode && (!practiceId.HasValue || w.PracticeId == practiceId)).ToArray();
-            var scope = new SubscriptionReadScope(false, featureWindows, featureWindows.Where(w => w.Current && w.PracticeId.HasValue).Select(w => w.PracticeId!.Value).Distinct().ToArray());
+            var scope = new SubscriptionReadScope(false, featureWindows, featureWindows.Where(w => w.Current && w.PracticeId.HasValue && w.AccessLevel >= rule.RequiredAccess).Select(w => w.PracticeId!.Value).Distinct().ToArray());
             var allowed = false;
             var blockedReason = "Subscription.FeatureNotEntitled";
+            if (resource?.Kind == SubscriptionResourceKind.FinancialCommitmentPreflight)
+            {
+                allowed = user.User.UserType == UserType.Doctor && rule.FeatureCode is "OPERATING_EXPENSES" or "SALARY_MANAGEMENT" &&
+                    featureWindows.Any(w => w.AccessLevel == FeatureAccessLevel.Full);
+                decisions[permission] = new(allowed, allowed ? null : blockedReason, scope);
+                continue;
+            }
             if (resource?.Kind == SubscriptionResourceKind.AuthorizationPreflight)
             {
                 var createsUnassignedResource = permission is "DoctorPractices.ViewOwn" or "DoctorPractices.ManageOwn" or "ReceptionUsers.ManageOwn" or "ReceptionUsers.ViewOwn" or "ReceptionUsers.ManageAccountStateOwn";
@@ -160,7 +185,8 @@ public sealed class SubscriptionPermissionGuard(ISubscriptionDataStore store, IW
             { decisions[permission] = new(true); continue; }
             if (practiceId.HasValue)
             {
-                var feature = currentFeatures.SingleOrDefault(f => f.FeatureCodeSnapshot == rule.FeatureCode);
+                var feature = featureWindows.Where(w => w.Current && w.SubscriptionId == currentPracticePeriod?.Id)
+                    .OrderByDescending(w => w.AccessLevel).FirstOrDefault();
                 allowed = feature?.AccessLevel >= rule.RequiredAccess;
                 blockedReason = currentPracticePeriod is null ? "Subscription.PracticeCommerciallyInactive" : feature is null ? "Subscription.FeatureNotEntitled" : "Subscription.AccessLevelInsufficient";
                 if (user.User.UserType == UserType.Reception) allowed &= delegated.Contains(permission);
@@ -175,8 +201,10 @@ public sealed class SubscriptionPermissionGuard(ISubscriptionDataStore store, IW
                 }
                 if (!allowed && rule.RequiredAccess == FeatureAccessLevel.ReadOnly && commitment is not null)
                     allowed = resource?.Kind == SubscriptionResourceKind.Practice
-                        ? (currentPracticePeriod is null || CommercialFeatures.IsArchivePermission(permission)) && HistoricalCollectionReadAllowed(rule.FeatureCode, permission) && scope.HasAccess
+                        ? (currentPracticePeriod is null || CommercialFeatures.IsArchivePermission(permission) || IsModuleHistoricalRead(rule.FeatureCode)) &&
+                            HistoricalCollectionReadAllowed(rule.FeatureCode, permission) && scope.HasAccess
                         : scope.Covers(commitment.CreatedOnUtc, practiceId);
+                if (user.User.UserType == UserType.Reception) allowed &= delegated.Contains(permission);
             }
             else if (resource is null && rule.RequiredAccess == FeatureAccessLevel.ReadOnly)
                 allowed = featureWindows.Any(w => w.Current) || HistoricalCollectionReadAllowed(rule.FeatureCode, permission) && scope.HasAccess;
@@ -191,7 +219,9 @@ public sealed class SubscriptionPermissionGuard(ISubscriptionDataStore store, IW
         }
         return decisions;
     }
-    private static bool HistoricalCollectionReadAllowed(string feature, string permission) => CommercialFeatures.IsArchivePermission(permission) ||
+    private static bool IsModuleHistoricalRead(string feature) =>
+        feature is "RECEPTION_HANDOVER" or "ADVANCED_RULE_BASED_INSIGHTS" or "OPERATING_EXPENSES" or "SALARY_MANAGEMENT";
+    private static bool HistoricalCollectionReadAllowed(string feature, string permission) => CommercialFeatures.IsArchivePermission(permission) || IsModuleHistoricalRead(feature) ||
         feature is "RESERVATION_MANAGEMENT" or "TICKET_QUEUE" or "PAYMENT_COLLECTION" or "MEDICAL_ENCOUNTER" or "DIAGNOSIS" or "PRESCRIPTION" or "LAB_RADIOLOGY" or "MEDICAL_RECORD_ACCESS";
 
 }
