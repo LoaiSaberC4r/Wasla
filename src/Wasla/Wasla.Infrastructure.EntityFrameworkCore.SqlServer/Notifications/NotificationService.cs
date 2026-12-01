@@ -192,8 +192,14 @@ internal sealed class NotificationService(WaslaDbContext db, IWaslaDataStore sto
     }
     private IQueryable<DeliveryRow> DeliveryRows => from d in db.NotificationDeliveries.AsNoTracking()
                                                     join e in db.NotificationEvents.AsNoTracking() on d.NotificationEventId equals e.Id
-                                                    from m in db.EmailOutboxMessages.AsNoTracking().Where(m => d.Channel == NotificationChannel.Email && m.NotificationDeliveryId == d.Id).DefaultIfEmpty()
-                                                    from w in db.WhatsAppOutboxMessages.AsNoTracking().Where(w => d.Channel == NotificationChannel.WhatsApp && w.NotificationDeliveryId == d.Id).DefaultIfEmpty()
+                                                    join email in db.EmailOutboxMessages.AsNoTracking()
+                                                        on new { Id = (Guid?)d.Id, d.Channel } equals
+                                                        new { Id = email.NotificationDeliveryId, Channel = NotificationChannel.Email } into emails
+                                                    from m in emails.DefaultIfEmpty()
+                                                    join whatsApp in db.WhatsAppOutboxMessages.AsNoTracking()
+                                                        on new { d.Id, d.Channel } equals
+                                                        new { Id = whatsApp.NotificationDeliveryId, Channel = NotificationChannel.WhatsApp } into whatsAppMessages
+                                                    from w in whatsAppMessages.DefaultIfEmpty()
                                                     select new DeliveryRow
                                                     {
                                                         Delivery = d, Event = e, Outbox = m, WhatsAppId = (Guid?)w.Id,
