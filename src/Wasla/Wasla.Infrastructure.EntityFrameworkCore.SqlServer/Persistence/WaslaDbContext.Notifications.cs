@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Wasla.Domain.Notifications;
 using Wasla.Domain.Security;
+using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.WhatsApp;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
@@ -14,6 +15,7 @@ public sealed partial class WaslaDbContext
     public DbSet<PlatformNotificationSettings> PlatformNotificationSettings => Set<PlatformNotificationSettings>();
     public DbSet<PlatformNotificationSettingsAudit> PlatformNotificationSettingsAudits => Set<PlatformNotificationSettingsAudit>();
     public DbSet<NotificationAudit> NotificationAudits => Set<NotificationAudit>();
+    public DbSet<WhatsAppOutboxMessage> WhatsAppOutboxMessages => Set<WhatsAppOutboxMessage>();
 
     private static void ConfigureNotifications(ModelBuilder model)
     {
@@ -79,5 +81,21 @@ public sealed partial class WaslaDbContext
         model.Entity<Email.EmailOutboxMessage>().HasOne<NotificationDelivery>().WithMany()
             .HasForeignKey(x => x.NotificationDeliveryId).OnDelete(DeleteBehavior.Restrict);
         model.Entity<Email.EmailOutboxMessage>().HasIndex(x => x.NotificationDeliveryId).IsUnique().HasFilter("[NotificationDeliveryId] IS NOT NULL");
+
+        var whatsApp = model.Entity<WhatsAppOutboxMessage>();
+        whatsApp.ToTable("WhatsAppOutboxMessages");
+        whatsApp.HasKey(x => x.Id);
+        whatsApp.HasOne<NotificationDelivery>().WithMany().HasForeignKey(x => x.NotificationDeliveryId).OnDelete(DeleteBehavior.Restrict);
+        whatsApp.HasIndex(x => x.NotificationDeliveryId).IsUnique();
+        whatsApp.HasIndex(x => x.LogicalDeliveryKey).IsUnique();
+        whatsApp.HasIndex(x => new { x.Status, x.NextAttemptAtUtc });
+        whatsApp.HasIndex(x => new { x.Status, x.LeaseUntilUtc });
+        whatsApp.Property(x => x.LogicalDeliveryKey).HasMaxLength(450);
+        whatsApp.Property(x => x.PhoneNumber).HasMaxLength(16).IsUnicode(false);
+        whatsApp.Property(x => x.MessageText).HasMaxLength(500);
+        whatsApp.Property(x => x.TemplateCode).HasMaxLength(80);
+        whatsApp.Property(x => x.ProviderMessageId).HasMaxLength(128).IsUnicode(false);
+        whatsApp.Property(x => x.FailureCode).HasMaxLength(80);
+        whatsApp.Property(x => x.RowVersion).IsRowVersion();
     }
 }

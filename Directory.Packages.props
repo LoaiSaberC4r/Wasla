@@ -10,6 +10,8 @@
 		<PackageVersion Include="SSH.NET" Version="2026.0.0" />
 		<PackageVersion Include="System.Security.Cryptography.Pkcs" Version="10.0.13" />
 		<PackageVersion Include="ClosedXML" Version="0.105.1" />
+		<PackageVersion Include="libphonenumber-csharp" Version="9.0.44" />
+		<PackageVersion Include="Microsoft.Extensions.Http" Version="10.0.10" />
 		<PackageVersion Include="PuppeteerSharp" Version="25.10.0" />
 		<PackageVersion Include="RazorLight" Version="2.3.1" />
 

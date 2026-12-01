@@ -40,6 +40,7 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
     public string UserName { get; private set; } = string.Empty;
     public string Email { get; private set; } = string.Empty;
     public string? PhoneNumber { get; private set; }
+    public Guid? PhoneRevision { get; private set; }
     public string PasswordHash { get; private set; } = string.Empty;
     public UserType UserType { get; private set; }
     public bool IsActive { get; private set; }
@@ -113,6 +114,7 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
         }
 
         Email = normalizedEmail;
+        if (PhoneNumber != normalizedPhone) PhoneRevision = Guid.NewGuid();
         PhoneNumber = normalizedPhone;
     }
 

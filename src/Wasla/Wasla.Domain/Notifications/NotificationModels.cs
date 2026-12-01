@@ -1,17 +1,20 @@
 namespace Wasla.Domain.Notifications;
 
 public enum NotificationCategory { SecurityCritical = 1, AccountGovernance, BookingTransactional, AppointmentReminder, ClinicalAvailability, DoctorOperational }
-public enum NotificationChannel { Email = 1, InApp }
+public enum NotificationChannel { Email = 1, InApp = 2, WhatsApp = 3 }
 public enum NotificationIntentStatus { Scheduled = 1, Processing, Dispatched, Cancelled, Skipped, Failed }
-public enum NotificationDeliveryStatus { Pending = 1, Queued, Sent, Failed, Suppressed }
+public enum NotificationDeliveryStatus { Pending = 1, Queued, Sent, Failed, Suppressed, ProviderAccepted, Unknown, Processing }
 public enum NotificationDataClassification { Operational = 1, Clinical }
 
 public static class NotificationPolicy
 {
     public const int TemplateVersion = 1;
     public static bool Editable(NotificationCategory category) => category is NotificationCategory.AppointmentReminder or NotificationCategory.ClinicalAvailability;
+    public static bool Editable(NotificationCategory category, NotificationChannel channel)
+        => Editable(category) && channel is NotificationChannel.Email or NotificationChannel.InApp;
     public static bool DefaultEnabled(NotificationCategory category, NotificationChannel channel)
-        => category != NotificationCategory.ClinicalAvailability || channel != NotificationChannel.Email;
+        => channel is NotificationChannel.Email or NotificationChannel.InApp &&
+           (category != NotificationCategory.ClinicalAvailability || channel != NotificationChannel.Email);
     public static string Language(string? language) => string.Equals(language, "en", StringComparison.OrdinalIgnoreCase) ? "en" : "ar";
     public static DateTime ReminderDue(DateTime appointmentUtc, int leadMinutes)
     {
@@ -22,6 +25,8 @@ public static class NotificationPolicy
         => active && revision == currentRevision && nowUtc >= dueUtc && nowUtc <= dueUtc.AddMinutes(15) && nowUtc < appointmentUtc;
     public static bool EmailAllowed(string eventType) => eventType is "Reservation.Created" or "Reservation.Rescheduled" or
         "Reservation.Cancelled" or "Reservation.RestoredFromNoShow" or "Appointment.ReminderDue" || Clinical(eventType);
+    public static bool WhatsAppAllowed(string eventType) => eventType is "Reservation.Created" or "Reservation.Rescheduled" or
+        "Reservation.Cancelled" or "Reservation.RestoredFromNoShow" or "Appointment.ReminderDue";
     public static bool Clinical(string eventType) => eventType is "Prescription.Available" or "Lab.RequestAvailable" or
         "Radiology.RequestAvailable" or "Lab.OfficialResultAvailable" or "Radiology.OfficialResultAvailable" or
         "DiagnosticResult.Corrected" or "DiagnosticResult.Voided";
@@ -189,7 +194,7 @@ public sealed class NotificationPreference
     public byte[] RowVersion { get; private set; } = [];
     public void Update(bool enabled, string? language, DateTime now)
     {
-        if (ApplicationUserId == Guid.Empty || !NotificationPolicy.Editable(Category) || !Enum.IsDefined(Channel)) throw new ArgumentException("Preference is not editable.");
+        if (ApplicationUserId == Guid.Empty || !NotificationPolicy.Editable(Category, Channel)) throw new ArgumentException("Preference is not editable.");
         Enabled = enabled; PreferredLanguage = NotificationPolicy.Language(language); UpdatedAtUtc = now;
     }
 }

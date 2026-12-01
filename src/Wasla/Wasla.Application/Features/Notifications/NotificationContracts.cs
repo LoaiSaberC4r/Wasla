@@ -102,7 +102,7 @@ internal sealed class PreferencesValidator : AbstractValidator<UpdateMyNotificat
     {
         RuleFor(x => x.Request.PreferredLanguage).Must(x => x is "ar" or "en");
         RuleFor(x => x.Request.RowVersion).Must(v => NotificationValidation.Version(v, 32));
-        RuleFor(x => x.Request.Preferences).NotNull().Must(x => x is { Count: >= 1 and <= 4 } && x.All(i => NotificationPolicy.Editable(i.Category) && Enum.IsDefined(i.Channel)) && x.DistinctBy(i => (i.Category, i.Channel)).Count() == x.Count);
+        RuleFor(x => x.Request.Preferences).NotNull().Must(x => x is { Count: >= 1 and <= 4 } && x.All(i => NotificationPolicy.Editable(i.Category, i.Channel)) && x.DistinctBy(i => (i.Category, i.Channel)).Count() == x.Count);
     }
 }
 internal sealed class SettingsValidator : AbstractValidator<UpdatePlatformNotificationSettingsCommand>

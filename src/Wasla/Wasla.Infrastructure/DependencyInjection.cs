@@ -1,11 +1,14 @@
 using BuildingBlock.Infrastructure.Bootstrap;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Wasla.Application.Features.Notifications;
 using Wasla.Application.Media;
 using Wasla.Application.Security;
 using Wasla.Infrastructure.Email;
 using Wasla.Infrastructure.Media;
 using Wasla.Infrastructure.Security;
+using Wasla.Infrastructure.WhatsApp;
 
 namespace Wasla.Infrastructure;
 
@@ -46,6 +49,15 @@ public static class DependencyInjection
                 "Password reset options are invalid.")
             .ValidateOnStart();
         services.AddWaslaEmailRendering(configuration);
+        var whatsApp = configuration.GetSection(WhatsAppOptions.SectionName);
+        services.AddOptions<WhatsAppOptions>().Configure(options => WhatsAppConfiguration.Bind(whatsApp, options));
+        services.AddSingleton<IOptionsChangeTokenSource<WhatsAppOptions>>(
+            new ConfigurationChangeTokenSource<WhatsAppOptions>(Options.DefaultName, whatsApp));
+        services.AddSingleton<WhatsAppConfiguration>();
+        services.AddSingleton<IWhatsAppTemplateRenderer, WhatsAppTemplateRenderer>();
+        services.AddHttpClient<IWhatsAppSender, WahaWhatsAppSender>()
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false })
+            .RemoveAllLoggers();
 
         services.AddSingleton<IAccessTokenService, JwtAccessTokenService>();
         services.AddSingleton<IPasswordResetProtector, PasswordResetProtector>();

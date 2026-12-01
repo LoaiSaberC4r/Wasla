@@ -165,6 +165,7 @@ public sealed class NotificationEligibility(WaslaDbContext db, IWaslaDataStore s
 
     public async Task<(string? Denial, string Language)> ChannelAsync(NotificationEvent source, NotificationRecipient recipient, NotificationChannel channel, CancellationToken ct)
     {
+        if (channel is not (NotificationChannel.Email or NotificationChannel.InApp)) return ("Channel.Unsupported", "ar");
         var preference = recipient.UserId is { } user ? await db.NotificationPreferences.AsNoTracking()
             .SingleOrDefaultAsync(p => p.ApplicationUserId == user && p.Category == source.Category && p.Channel == channel, ct) : null;
         var language = NotificationPolicy.Language(preference?.PreferredLanguage);

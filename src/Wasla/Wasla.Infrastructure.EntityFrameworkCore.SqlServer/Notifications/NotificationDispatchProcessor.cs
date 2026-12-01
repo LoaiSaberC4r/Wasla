@@ -11,12 +11,16 @@ using Wasla.Application.Features.Notifications;
 using Wasla.Domain.Notifications;
 using Wasla.Domain.Reservations;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
+using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.WhatsApp;
+using Wasla.Infrastructure.WhatsApp;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Notifications;
 
 public sealed partial class NotificationDispatchProcessor(WaslaDbContext db, NotificationEligibility eligibility, IEmailOutbox email,
-    IEmailNotificationFactory emailFactory, IDateTimeProvider clock, IOptions<NotificationOptions> options, ILogger<NotificationDispatchProcessor> logger)
+    IEmailNotificationFactory emailFactory, IDateTimeProvider clock, IOptions<NotificationOptions> options, ILogger<NotificationDispatchProcessor> logger,
+    WhatsAppConfiguration whatsAppConfiguration, WhatsAppDeliveryGuard whatsAppGuard, WhatsAppOutbox whatsAppOutbox)
 {
+    private static readonly NotificationChannel[] ExistingChannels = [NotificationChannel.Email, NotificationChannel.InApp];
     private static readonly Meter Meter = new("Wasla.Notifications", "1.0");
     private static readonly Counter<long> Outcomes = Meter.CreateCounter<long>("notification_dispatch_total");
 
@@ -81,8 +85,11 @@ public sealed partial class NotificationDispatchProcessor(WaslaDbContext db, Not
         else
         {
             var recipients = await eligibility.ResolveAsync(source, ct);
+            var pilot = recipients.Count > 0 && NotificationPolicy.WhatsAppAllowed(source.EventType)
+                ? whatsAppConfiguration.Active(clock.UtcNow) : null;
             foreach (var recipient in recipients)
-                foreach (var channel in Enum.GetValues<NotificationChannel>())
+            {
+                foreach (var channel in ExistingChannels)
                 {
                     if (channel == NotificationChannel.Email && (!NotificationPolicy.EmailAllowed(source.EventType) || source.LegacyEmailOwned)) continue;
                     var delivery = new NotificationDelivery(source, intent, channel, recipient.LogicalKey, recipient.UserId,
@@ -96,38 +103,69 @@ public sealed partial class NotificationDispatchProcessor(WaslaDbContext db, Not
                         NotificationTelemetry.Record(logger, reason == "Preference.Disabled" ? "notification.preference.suppressed" : "notification.recipient.denied", source.EventType, channel, "Suppressed", reason);
                         continue;
                     }
-                    if (channel == NotificationChannel.InApp) db.UserNotifications.Add(new UserNotification(source, delivery, clock.UtcNow));
-                    else
+                    switch (channel)
                     {
-                        var reservation = source.SourceType == "Reservation" ? await db.Reservations.AsNoTracking().SingleOrDefaultAsync(r => r.Id == source.SourceId, ct) : null;
-                        var model = SelectEmailModel(delivery.TemplateCode, delivery.TemplateVersion, reservation) with
-                        {
-                            Language = NotificationPolicy.Language(policy.Language) == "en"
-                                ? EmailLanguageMode.English : EmailLanguageMode.Arabic
-                        };
-                        var rendered = await emailFactory.CreateAsync(model, ct);
-                        var key = delivery.LogicalDeliveryKey;
-                        if (source.EventType is "Reservation.Created" or "Reservation.Rescheduled" or "Reservation.Cancelled")
-                        {
-                            var name = source.EventType[12..].ToLowerInvariant();
-                            if (source.EventType == "Reservation.Cancelled" && reservation?.CancellationReasonCode == "DoctorSuspended") name = "doctor-suspended";
-                            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipient.TrustedEmail!)))[..12];
-                            key = $"reservation-{name}:{source.SourceId:N}:{source.SourceEventKey}:{hash}";
-                        }
-                        await email.QueueAsync(new QueueEmailMessage(key, recipient.TrustedEmail!, rendered.Subject, rendered.HtmlBody, rendered.TextBody, delivery.Id), ct);
+                        case NotificationChannel.InApp:
+                            db.UserNotifications.Add(new UserNotification(source, delivery, clock.UtcNow));
+                            break;
+                        case NotificationChannel.Email:
+                            var reservation = source.SourceType == "Reservation" ? await db.Reservations.AsNoTracking().SingleOrDefaultAsync(r => r.Id == source.SourceId, ct) : null;
+                            var model = SelectEmailModel(delivery.TemplateCode, delivery.TemplateVersion, reservation) with
+                            {
+                                Language = NotificationPolicy.Language(policy.Language) == "en"
+                                    ? EmailLanguageMode.English : EmailLanguageMode.Arabic
+                            };
+                            var rendered = await emailFactory.CreateAsync(model, ct);
+                            var key = delivery.LogicalDeliveryKey;
+                            if (source.EventType is "Reservation.Created" or "Reservation.Rescheduled" or "Reservation.Cancelled")
+                            {
+                                var name = source.EventType[12..].ToLowerInvariant();
+                                if (source.EventType == "Reservation.Cancelled" && reservation?.CancellationReasonCode == "DoctorSuspended") name = "doctor-suspended";
+                                var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipient.TrustedEmail!)))[..12];
+                                key = $"reservation-{name}:{source.SourceId:N}:{source.SourceEventKey}:{hash}";
+                            }
+                            await email.QueueAsync(new QueueEmailMessage(key, recipient.TrustedEmail!, rendered.Subject, rendered.HtmlBody, rendered.TextBody, delivery.Id), ct);
+                            break;
                     }
                     delivery.Queue(clock.UtcNow);
                 }
+                if (pilot is not null && WhatsAppDeliveryGuard.SourceAllowed(source, pilot))
+                    await QueueWhatsAppAsync(source, intent, recipient, pilot, ct);
+            }
             intent.Finish(NotificationIntentStatus.Dispatched, clock.UtcNow, recipients.Count == 0 ? "Recipient.NoneEligible" : null);
         }
         await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
         var status = intent.Status.ToString();
         NotificationTelemetry.Record(logger, intent.Status == NotificationIntentStatus.Skipped ? "notification.intent.skipped" : "notification.dispatch.completed", source.EventType, null, status, intent.SkipReasonCode ?? "None");
         foreach (var delivery in db.NotificationDeliveries.Local.Where(d => d.NotificationEventId == source.Id && d.Status == NotificationDeliveryStatus.Queued))
-            NotificationTelemetry.Record(logger, delivery.Channel == NotificationChannel.Email ? "notification.delivery.email.queued" : "notification.delivery.inapp.created", source.EventType, delivery.Channel, "Queued");
+            NotificationTelemetry.Record(logger, delivery.Channel switch
+            {
+                NotificationChannel.Email => "notification.delivery.email.queued",
+                NotificationChannel.InApp => "notification.delivery.inapp.created",
+                _ => "notification.delivery.whatsapp.queued"
+            }, source.EventType, delivery.Channel, "Queued");
         Outcome(logger, status, intent.SkipReasonCode ?? "Dispatch.Recorded");
         Outcomes.Add(1, new KeyValuePair<string, object?>("status", status));
     }
+
+    private async Task QueueWhatsAppAsync(NotificationEvent source, NotificationIntent intent, NotificationRecipient recipient,
+        WhatsAppOptions pilot, CancellationToken ct)
+    {
+        if (await whatsAppGuard.DestinationAsync(pilot, recipient, ct) is not { } destination) return;
+        var now = clock.UtcNow;
+        var delivery = new NotificationDelivery(source, intent, NotificationChannel.WhatsApp, recipient.LogicalKey, recipient.UserId, recipient.PatientId, now);
+        if (await db.NotificationDeliveries.AnyAsync(d => d.LogicalDeliveryKey == delivery.LogicalDeliveryKey, ct)) return;
+
+        var reservation = await db.Reservations.AsNoTracking().SingleAsync(r => r.Id == source.SourceId, ct);
+        var language = await db.NotificationPreferences.AsNoTracking().Where(p => p.ApplicationUserId == recipient.UserId)
+            .OrderByDescending(p => p.UpdatedAtUtc).ThenBy(p => p.Category).ThenBy(p => p.Channel)
+            .Select(p => p.PreferredLanguage).FirstOrDefaultAsync(ct);
+        db.NotificationDeliveries.Add(delivery);
+        whatsAppOutbox.Queue(delivery, destination.Phone, destination.Revision, NotificationPolicy.Language(language),
+            reservation.ReservationReference, reservation.ScheduledLocalDateTime, now);
+        delivery.Queue(now);
+    }
+
     private static EmailTemplateModel SelectEmailModel(string code, int version, Reservation? reservation)
     {
         if (version != NotificationPolicy.TemplateVersion || !NotificationPolicy.EmailAllowed(code))

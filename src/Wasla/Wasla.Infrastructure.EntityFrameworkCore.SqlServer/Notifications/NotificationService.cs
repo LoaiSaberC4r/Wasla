@@ -17,13 +17,17 @@ using Wasla.Domain.Security;
 using Wasla.Domain.Tickets;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Email;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
+using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.WhatsApp;
+using Wasla.Infrastructure.WhatsApp;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Notifications;
 
 internal sealed class NotificationService(WaslaDbContext db, IWaslaDataStore store, ICurrentUser current, IDateTimeProvider clock,
-    NotificationEligibility eligibility, NotificationEmailGuard emailGuard, IOptions<NotificationPrivacyOptions> privacy, ILogger<NotificationService> logger) : INotificationService
+    NotificationEligibility eligibility, NotificationEmailGuard emailGuard, IOptions<NotificationPrivacyOptions> privacy, ILogger<NotificationService> logger,
+    WhatsAppConfiguration whatsAppConfiguration, WhatsAppDeliveryGuard whatsAppGuard) : INotificationService
 {
     private static readonly string[] ClinicalSources = ["Prescription", "LabRequest", "RadiologyRequest", "LabResult", "RadiologyResult"];
+    private static readonly NotificationChannel[] PreferenceChannels = [NotificationChannel.Email, NotificationChannel.InApp];
     private static Error Denied => NotificationErrors.Denied;
     private static Error Missing => NotificationErrors.Missing;
     private static Error Conflict => NotificationErrors.Conflict;
@@ -131,7 +135,7 @@ internal sealed class NotificationService(WaslaDbContext db, IWaslaDataStore sto
         => Convert.ToBase64String(SHA256.HashData(rows.OrderBy(p => p.Category).ThenBy(p => p.Channel).SelectMany(p => p.RowVersion).ToArray()));
     private static PreferencesResponse Preferences(IReadOnlyList<NotificationPreference> rows)
         => new(rows.Count > 0 ? rows[0].PreferredLanguage : "ar", (from category in new[] { NotificationCategory.AppointmentReminder, NotificationCategory.ClinicalAvailability }
-                                                                   from channel in Enum.GetValues<NotificationChannel>()
+                                                                   from channel in PreferenceChannels
                                                                    let row = rows.SingleOrDefault(p => p.Category == category && p.Channel == channel)
                                                                    select new PreferenceItem(category, channel, row?.Enabled ?? NotificationPolicy.DefaultEnabled(category, channel))).ToArray(), PreferenceVersion(rows));
     public async Task<Result<PreferencesResponse>> PreferencesAsync(CancellationToken ct)
@@ -146,7 +150,7 @@ internal sealed class NotificationService(WaslaDbContext db, IWaslaDataStore sto
         var rows = await db.NotificationPreferences.Where(p => p.ApplicationUserId == user).ToListAsync(ct);
         if (request.RowVersion != PreferenceVersion(rows)) return Result<PreferencesResponse>.Fail(Conflict);
         foreach (var category in new[] { NotificationCategory.AppointmentReminder, NotificationCategory.ClinicalAvailability })
-            foreach (var channel in Enum.GetValues<NotificationChannel>())
+            foreach (var channel in PreferenceChannels)
             {
                 var row = rows.SingleOrDefault(p => p.Category == category && p.Channel == channel);
                 var enabled = request.Preferences.SingleOrDefault(p => p.Category == category && p.Channel == channel)?.Enabled ?? row?.Enabled ?? NotificationPolicy.DefaultEnabled(category, channel);
@@ -178,23 +182,40 @@ internal sealed class NotificationService(WaslaDbContext db, IWaslaDataStore sto
         public NotificationDelivery Delivery { get; init; } = null!;
         public NotificationEvent Event { get; init; } = null!;
         public EmailOutboxMessage? Outbox { get; init; }
+        public Guid? WhatsAppId { get; init; }
+        public WhatsAppOutboxStatus? WhatsAppStatus { get; init; }
+        public int? WhatsAppAttemptCount { get; init; }
+        public DateTime? WhatsAppLastAttemptAtUtc { get; init; }
+        public string? WhatsAppFailureCode { get; init; }
+        public byte[]? WhatsAppVersion { get; init; }
+        public NotificationDeliveryStatus Status { get; init; }
     }
     private IQueryable<DeliveryRow> DeliveryRows => from d in db.NotificationDeliveries.AsNoTracking()
                                                     join e in db.NotificationEvents.AsNoTracking() on d.NotificationEventId equals e.Id
-                                                    from m in db.EmailOutboxMessages.AsNoTracking().Where(m => m.NotificationDeliveryId == d.Id).DefaultIfEmpty()
-                                                    select new DeliveryRow { Delivery = d, Event = e, Outbox = m };
-    private static NotificationDeliveryStatus Status(DeliveryRow row) => row.Outbox?.Status switch
-    {
-        EmailOutboxStatus.Sent => NotificationDeliveryStatus.Sent,
-        EmailOutboxStatus.Failed => NotificationDeliveryStatus.Failed,
-        EmailOutboxStatus.Suppressed => NotificationDeliveryStatus.Suppressed,
-        _ => row.Delivery.Status
-    };
-    private static string DeliveryVersion(DeliveryRow row) => Convert.ToBase64String(SHA256.HashData([.. row.Delivery.RowVersion, .. row.Outbox?.RowVersion ?? []]));
-    private static DeliveryResponse Delivery(DeliveryRow r) => new(r.Delivery.Id, r.Event.EventType, r.Event.Category, r.Delivery.Channel, Status(r),
-        r.Outbox?.AttemptCount ?? 0, r.Delivery.CreatedAtUtc, r.Delivery.DispatchedAtUtc, r.Outbox?.LastAttemptOnUtc is { } attempted ? DateTime.SpecifyKind(attempted, DateTimeKind.Utc) : null,
-        r.Delivery.SafeFailureCode ?? (r.Outbox?.LastError is null ? null : "Email.SendFailed"),
-        r.Outbox?.Status == EmailOutboxStatus.Failed && r.Delivery.Status != NotificationDeliveryStatus.Suppressed, DeliveryVersion(r));
+                                                    from m in db.EmailOutboxMessages.AsNoTracking().Where(m => d.Channel == NotificationChannel.Email && m.NotificationDeliveryId == d.Id).DefaultIfEmpty()
+                                                    from w in db.WhatsAppOutboxMessages.AsNoTracking().Where(w => d.Channel == NotificationChannel.WhatsApp && w.NotificationDeliveryId == d.Id).DefaultIfEmpty()
+                                                    select new DeliveryRow
+                                                    {
+                                                        Delivery = d, Event = e, Outbox = m, WhatsAppId = (Guid?)w.Id,
+                                                        WhatsAppStatus = (WhatsAppOutboxStatus?)w.Status, WhatsAppVersion = w.RowVersion,
+                                                        WhatsAppAttemptCount = (int?)w.AttemptCount, WhatsAppLastAttemptAtUtc = w.LastAttemptAtUtc,
+                                                        WhatsAppFailureCode = w.FailureCode,
+                                                        Status = w.Status == WhatsAppOutboxStatus.ProviderAccepted ? NotificationDeliveryStatus.ProviderAccepted :
+                                                            w.Status == WhatsAppOutboxStatus.Unknown ? NotificationDeliveryStatus.Unknown :
+                                                            w.Status == WhatsAppOutboxStatus.Processing ? NotificationDeliveryStatus.Processing :
+                                                            w.Status == WhatsAppOutboxStatus.Failed || m.Status == EmailOutboxStatus.Failed ? NotificationDeliveryStatus.Failed :
+                                                            w.Status == WhatsAppOutboxStatus.Suppressed || m.Status == EmailOutboxStatus.Suppressed ? NotificationDeliveryStatus.Suppressed :
+                                                            m.Status == EmailOutboxStatus.Sent ? NotificationDeliveryStatus.Sent : d.Status
+                                                    };
+    private static string DeliveryVersion(DeliveryRow row) => Convert.ToBase64String(
+        SHA256.HashData([.. row.Delivery.RowVersion, .. row.WhatsAppVersion ?? row.Outbox?.RowVersion ?? []]));
+    private static bool FailedDelivery(DeliveryRow row) => row.Delivery.Status != NotificationDeliveryStatus.Suppressed &&
+        (row.WhatsAppStatus == WhatsAppOutboxStatus.Failed || row.Outbox?.Status == EmailOutboxStatus.Failed);
+    private static DeliveryResponse Delivery(DeliveryRow r) => new(r.Delivery.Id, r.Event.EventType, r.Event.Category, r.Delivery.Channel, r.Status,
+        r.WhatsAppAttemptCount ?? r.Outbox?.AttemptCount ?? 0, r.Delivery.CreatedAtUtc, r.Delivery.DispatchedAtUtc,
+        (r.WhatsAppLastAttemptAtUtc ?? r.Outbox?.LastAttemptOnUtc) is { } attempted ? DateTime.SpecifyKind(attempted, DateTimeKind.Utc) : null,
+        r.Delivery.SafeFailureCode ?? r.WhatsAppFailureCode ?? (r.Outbox?.LastError is null ? null : "Email.SendFailed"),
+        FailedDelivery(r), DeliveryVersion(r));
     public async Task<Result<NotificationPage<DeliveryResponse>>> DeliveriesAsync(DeliveryFilter filter, CancellationToken ct)
     {
         if (await ActorAsync(PermissionNames.NotificationsDeliveriesView, true, ct) is null) return Result<NotificationPage<DeliveryResponse>>.Fail(Denied);
@@ -203,9 +224,7 @@ internal sealed class NotificationService(WaslaDbContext db, IWaslaDataStore sto
         if (filter.EventType is { } type) q = q.Where(r => r.Event.EventType == type);
         if (filter.FromUtc is { } from) q = q.Where(r => r.Delivery.CreatedAtUtc >= from);
         if (filter.ToUtc is { } to) q = q.Where(r => r.Delivery.CreatedAtUtc <= to);
-        if (filter.Status is { } status) q = q.Where(r => (r.Outbox != null && r.Outbox.Status == EmailOutboxStatus.Sent ? NotificationDeliveryStatus.Sent :
-            r.Outbox != null && r.Outbox.Status == EmailOutboxStatus.Failed ? NotificationDeliveryStatus.Failed :
-            r.Outbox != null && r.Outbox.Status == EmailOutboxStatus.Suppressed ? NotificationDeliveryStatus.Suppressed : r.Delivery.Status) == status);
+        if (filter.Status is { } status) q = q.Where(r => r.Status == status);
         var total = await q.CountAsync(ct);
         var rows = await q.OrderByDescending(r => r.Delivery.CreatedAtUtc).ThenByDescending(r => r.Delivery.Id)
             .Skip((filter.PageNumber - 1) * filter.PageSize).Take(filter.PageSize).ToArrayAsync(ct);
@@ -232,19 +251,48 @@ internal sealed class NotificationService(WaslaDbContext db, IWaslaDataStore sto
         if (row is not null) await NotificationSourceLock.AcquireAsync(db, NotificationSourceLock.Resource(row.Event.SourceType, row.Event.SourceId), "Transaction", ct);
         row = await DeliveryRows.SingleOrDefaultAsync(r => r.Delivery.Id == id, ct);
         var denial = row is null ? "Delivery.NotFound" : request.RowVersion != DeliveryVersion(row) ? "Delivery.Conflict" :
-            row.Outbox?.Status != EmailOutboxStatus.Failed || row.Delivery.Status == NotificationDeliveryStatus.Suppressed ? "Delivery.InvalidRetryState" :
-            await emailGuard.DenialAsync(id, row.Outbox.RecipientEmail, ct);
+            !FailedDelivery(row) ? "Delivery.InvalidRetryState" : null;
         db.NotificationAudits.Add(new(Guid.NewGuid(), user.Value, id, "DeliveryRetryRequested", "Requested", request.Reason.Trim(), clock.UtcNow));
-        if (denial is null && row?.Outbox is { } message)
+        if (denial is null && row is not null)
         {
-            var changed = await db.EmailOutboxMessages.Where(m => m.Id == message.Id && m.Status == EmailOutboxStatus.Failed && m.RowVersion == message.RowVersion)
-                .ExecuteUpdateAsync(s => s.SetProperty(m => m.Status, EmailOutboxStatus.Pending).SetProperty(m => m.NextAttemptOnUtc, clock.UtcNow)
-                    .SetProperty(m => m.ProcessingToken, (Guid?)null).SetProperty(m => m.LastError, (string?)null).SetProperty(m => m.AttemptCount, 0), ct);
-            if (changed != 1) denial = "Delivery.Conflict";
+            denial = row.Delivery.Channel switch
+            {
+                NotificationChannel.Email when row.Outbox is { } message => await RetryEmailAsync(id, message, ct),
+                NotificationChannel.WhatsApp when row.WhatsAppId.HasValue => await RetryWhatsAppAsync(row, ct),
+                _ => "Delivery.InvalidRetryState"
+            };
         }
         db.NotificationAudits.Add(new(Guid.NewGuid(), user.Value, id, denial is null ? "DeliveryRetryAccepted" : "DeliveryRetryDenied", denial ?? "Accepted", null, clock.UtcNow));
         await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
         NotificationTelemetry.Record(logger, "notification.admin.retry", row?.Event.EventType ?? "Unavailable", row?.Delivery.Channel, denial is null ? "Accepted" : "Denied", denial ?? "None");
         return denial is null ? Result.Ok() : Result.Fail(row is null ? Missing : Conflict);
+    }
+
+    private async Task<string?> RetryEmailAsync(Guid id, EmailOutboxMessage message, CancellationToken ct)
+    {
+        var denial = await emailGuard.DenialAsync(id, message.RecipientEmail, ct);
+        if (denial is not null) return denial;
+        var changed = await db.EmailOutboxMessages.Where(m => m.Id == message.Id && m.Status == EmailOutboxStatus.Failed && m.RowVersion == message.RowVersion)
+            .ExecuteUpdateAsync(s => s.SetProperty(m => m.Status, EmailOutboxStatus.Pending).SetProperty(m => m.NextAttemptOnUtc, clock.UtcNow)
+                .SetProperty(m => m.ProcessingToken, (Guid?)null).SetProperty(m => m.LastError, (string?)null).SetProperty(m => m.AttemptCount, 0), ct);
+        return changed == 1 ? null : "Delivery.Conflict";
+    }
+
+    private async Task<string?> RetryWhatsAppAsync(DeliveryRow row, CancellationToken ct)
+    {
+        var failed = db.WhatsAppOutboxMessages.Where(m => m.Id == row.WhatsAppId &&
+            m.Status == WhatsAppOutboxStatus.Failed && m.RowVersion == row.WhatsAppVersion);
+        var message = await failed.AsNoTracking().SingleOrDefaultAsync(ct);
+        if (message is null) return "Delivery.Conflict";
+        if (message.PhoneNumber is null || message.MessageText is null) return "WhatsApp.PayloadMissing";
+        var denial = await whatsAppGuard.DenialAsync(row.Delivery, row.Event, message, whatsAppConfiguration.Active(clock.UtcNow), ct);
+        if (denial is not null) return denial;
+
+        var now = clock.UtcNow;
+        var changed = await failed.ExecuteUpdateAsync(s => s.SetProperty(m => m.Status, WhatsAppOutboxStatus.Pending)
+            .SetProperty(m => m.NextAttemptAtUtc, now).SetProperty(m => m.AttemptCount, 0)
+            .SetProperty(m => m.SubmissionStartedAtUtc, (DateTime?)null).SetProperty(m => m.CompletedAtUtc, (DateTime?)null)
+            .SetProperty(m => m.FailureCode, (string?)null), ct);
+        return changed == 1 ? null : "Delivery.Conflict";
     }
 }

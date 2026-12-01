@@ -94,6 +94,9 @@ public static class DependencyInjection
         services.AddOptions<Wasla.Application.Features.Notifications.NotificationPrivacyOptions>().Bind(configuration.GetSection("NotificationPrivacy"));
         services.AddScoped<Notifications.NotificationEligibility>();
         services.AddScoped<Notifications.NotificationEmailGuard>();
+        services.AddScoped<WhatsApp.WhatsAppDeliveryGuard>();
+        services.AddScoped<WhatsApp.WhatsAppOutbox>();
+        services.AddScoped<WhatsApp.WhatsAppOutboxProcessor>();
         services.AddScoped<Email.SubscriptionEmailGuard>();
         services.AddScoped<Notifications.NotificationDispatchProcessor>();
         services.AddScoped<Wasla.Application.Features.Notifications.INotificationService, Notifications.NotificationService>();
@@ -256,6 +259,7 @@ public static class DependencyInjection
         services.AddScoped<Subscriptions.SubscriptionLifecycleProcessor>();
         services.AddHostedService<Subscriptions.SubscriptionLifecycleBackgroundService>();
         services.AddHostedService<Notifications.NotificationDispatchBackgroundService>();
+        services.AddHostedService<WhatsApp.WhatsAppOutboxBackgroundService>();
         services.AddHostedService<ReservationExpirationBackgroundService>();
         services.AddHostedService<ReservationProjectionInvalidationBackgroundService>();
         services.AddHostedService<TicketOperationalDayBackgroundService>();
