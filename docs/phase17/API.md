@@ -26,7 +26,7 @@ Preferences expose four independent editable category/channel combinations: Appo
 
 Settings expose `appointmentReminderEnabled`, `reminderLeadMinutes`, monotonic `version` and base64 SQL rowversion (8 bytes). Update reason is required, max 500 characters. Settings updates do not rewrite existing intents.
 
-Delivery monitoring includes `id`, `eventType`, `category`, `channel`, `status`, `attemptCount`, `createdAtUtc`, `dispatchedAtUtc`, `lastAttemptAtUtc`, safe `failureCode`, `retryEligible` and `rowVersion`. Email state comes from the correlated outbox. Delivery version is a base64 hash of delivery plus outbox rowversions (32 bytes), so a worker claim invalidates stale retry requests. Retry supports failed correlated email only; sent, processing, queued, suppressed and stale work is rejected. The body has no arbitrary recipient/template/body fields.
+Delivery monitoring includes `id`, `eventType`, `category`, `channel`, `status`, `attemptCount`, `createdAtUtc`, `dispatchedAtUtc`, `lastAttemptAtUtc`, safe `failureCode`, `retryEligible` and `rowVersion`. Email and WhatsApp state come from their correlated outboxes. Delivery version is a base64 hash of delivery plus outbox rowversions (32 bytes), so a worker claim invalidates stale retry requests. Retry supports failed correlated Email and eligible definitively failed WhatsApp deliveries. The WhatsApp pilot adds the `WhatsApp` channel filter and the `Processing`, `ProviderAccepted`, and `Unknown` statuses. The retry route rejects accepted, unknown, suppressed, processing, queued, and stale work. See the [pilot configuration and status reference](WHATSAPP-PILOT.md).
 
 ## Grants
 
@@ -45,7 +45,7 @@ Patient, Doctor, Reception and SuperAdmin roles receive the four own inbox/prefe
 | Lab/Radiology request publication, including PostVisit | Actual Published history captures RequestAvailable; no draft event. |
 | Doctor result upload, submission accept, correction, void | Official result histories/current version capture the approved availability/update events. Pending patient submission is excluded. |
 
-Ticket Called/Recalled, digests, marketing, public arbitrary sends, Reception Inbox invitation, dependent clinical notifications, editable HTML templates, SignalR, SMS, WhatsApp and Push are not introduced.
+Ticket Called/Recalled, digests, marketing, public arbitrary sends, Reception Inbox invitation, dependent clinical notifications, editable HTML templates, SignalR, SMS and Push are outside this notification API.
 
 ## Exact mutation route inventory
 

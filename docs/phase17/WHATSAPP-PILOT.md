@@ -87,7 +87,7 @@ Add each approved identity to `Pilot.Allowlist`. This example contains synthetic
 
 - Use an international number with a leading `+` and a valid country code. The pilot accepts spaces, hyphens, dots, and balanced group parentheses. It compares canonical E.164 values and rejects local numbers, international dialling prefixes such as `00`, extensions, and chat IDs.
 - Set `PhoneRevision` to the current account value. Omit it or use null when the database value is null. After a phone update, verify ownership and consent again and use the new revision. A queued message tied to a prior revision cannot be sent under the new approval.
-- Set the original WAHA API key in the private runtime copy of `appsettings.json`. Use a UTC activation instant in `YYYY-MM-DDTHH:mm:ssZ` format. Set `Enabled` and `Pilot.Enabled` to true and leave `Outbox.Enabled` true. An invalid mapping, provider setting, or worker limit closes the WhatsApp gate. Duplicate users, patients, and canonical phones are rejected. The default worker limits shown above are unchanged from the brief.
+- Set the original WAHA API key in the private runtime copy of `appsettings.json`. The dashboard's SHA-512 fingerprint is for identification. Use a UTC activation instant in `YYYY-MM-DDTHH:mm:ssZ` format. Set `Enabled` and `Pilot.Enabled` to true and leave `Outbox.Enabled` true. An invalid mapping, provider setting, or worker limit closes the WhatsApp gate. Duplicate users, patients, and canonical phones are rejected. The default worker limits shown above are unchanged from the brief.
 - With the API's default configuration reload enabled, valid edits to runtime `appsettings.json` take effect without a restart after each running instance observes the file change. Replace the complete file atomically with valid JSON. Remove an entry or set its `ConsentGranted` to false to withdraw approval. Pause the pilot before an urgent change when propagation across instances cannot be confirmed. A request already initiated can finish.
 - While disabled, workers leave pending rows unsubmitted. For a new pilot window, advance `ActivatedAtUtc` when re-enabling. Earlier events then remain ineligible, including previously queued work and reminders sourced from an earlier booking revision. Keeping the old boundary can resume pending, still-eligible work. Completed intents are never replayed. An in-flight request interrupted after its durable marker becomes unknown once recovery resumes.
 
@@ -133,3 +133,167 @@ All examples use `WSL-R-ABCDEF` and an appointment of 9 December 2026 at 13:35 l
 The destination is derived from the verified current account phone. Family eligibility comes from reviewed operational authority for the exact adult-child pair. The rendered payload contains reservation operations data only and excludes names, clinical content, internal reasons, URLs, and authentication material. Provider requests and raw responses are excluded from application logs. Payload fields are cleared on acceptance, suppression, or unknown outcome. Pending and definitively failed records retain the approved phone and rendered text for eligible retries under current outbox access and retention controls.
 
 Restrict the private runtime file, database, backups, and WAHA access to the approved operator and runtime identities. Keep the file outside public static roots and source control. Never copy the API key, full phone, or message text into test results or support tickets. WAHA processes destination and appointment information outside Wasla. Use of the unofficial provider beyond the pilot requires a separate privacy and production-readiness assessment, an approved retention decision, and evidence for stability, capacity, session recovery, and service availability. The free 0.5 vCPU, 512 MiB host and prior infrastructure proof of concept provide no production service guarantee.
+
+## Changed files
+
+| Added file | Purpose |
+| --- | --- |
+| `Wasla.Application/Features/Notifications/WhatsAppContracts.cs` | Defines provider-independent settings, sender request/results, and template contract. |
+| `Wasla.Infrastructure/WhatsApp/WhatsAppConfiguration.cs` | Validates active settings and performs international phone normalization. |
+| `Wasla.Infrastructure/WhatsApp/WahaWhatsAppSender.cs` | Implements the bounded HTTPS request and safe response classification. |
+| `Wasla.Infrastructure/WhatsApp/WhatsAppTemplateRenderer.cs` | Renders five versioned templates in Arabic and English. |
+| `Wasla.Infrastructure.EntityFrameworkCore.SqlServer/WhatsApp/WhatsAppOutbox.cs` | Defines the persisted record and queues rendered messages within the dispatcher save. |
+| `Wasla.Infrastructure.EntityFrameworkCore.SqlServer/WhatsApp/WhatsAppDeliveryGuard.cs` | Checks the activation window, allowlist, and current account and reservation eligibility. |
+| `Wasla.Infrastructure.EntityFrameworkCore.SqlServer/WhatsApp/WhatsAppOutboxProcessor.cs` | Claims records, persists the submission boundary, and handles safe completion and retry. |
+| `Wasla.Infrastructure.EntityFrameworkCore.SqlServer/WhatsApp/WhatsAppOutboxBackgroundService.cs` | Polls in a scoped background worker. |
+| `20261201153532_WhatsAppReservationPilot.cs` | Creates the outbox table and adds the account phone revision. |
+| `20261201153532_WhatsAppReservationPilot.Designer.cs` | Captures the EF Core migration target model. |
+| `WhatsAppPilotTests.cs` | Tests phone formatting, pilot settings, bilingual templates, and mocked WAHA responses. |
+| `WhatsAppReservationPilotTests.cs` | Tests reservation flows, transactional dispatch, send-time checks, claims, and administrative retries. |
+| `WhatsAppPilotMigrationTests.cs` | Verifies the additive model and rehearses the migration against populated SQL Server data. |
+| `WhatsAppPilotArchitectureTests.cs` | Verifies provider boundaries and the absence of arbitrary-send APIs. |
+| `docs/phase17/WHATSAPP-PILOT.md` | Records rollout configuration, synthetic previews, validation, and the manual smoke scenario. |
+
+| Modified file | Purpose |
+| --- | --- |
+| `docs/phase17/API.md` | Documents additive admin channel and status values and links the pilot guide. |
+| `Directory.Packages.props` | Pins the HTTP client factory and phone number metadata dependencies. |
+| `Wasla.Api/appsettings.json` | Adds the disabled pilot, empty allowlist, and API key placeholder. |
+| `Wasla.Application/Features/Notifications/NotificationContracts.cs` | Keeps editable preference input limited to Email and InApp. |
+| `Wasla.Domain/Notifications/NotificationModels.cs` | Appends channel and status values, adds the event allowlist, and preserves preference defaults. |
+| `Wasla.Domain/Security/ApplicationUser.cs` | Changes the durable phone revision when the account phone changes. |
+| `Wasla.Infrastructure/Wasla.Infrastructure.csproj` | References phone metadata and HTTP client factory packages. |
+| `Wasla.Infrastructure/DependencyInjection.cs` | Registers options reload, templates, and the WAHA HTTP adapter. |
+| `Wasla.Infrastructure.EntityFrameworkCore.SqlServer/DependencyInjection.cs` | Registers the scoped outbox, delivery guard, processor, and hosted worker. |
+| `NotificationDispatchProcessor.cs` | Routes the independent delivery channels and persists WhatsApp work transactionally. |
+| `NotificationEligibility.cs` | Keeps the existing Email and InApp preference gate scoped to those channels. |
+| `NotificationService.cs` | Projects safe outbox status and supports authorized, versioned retries. |
+| `WaslaDbContext.Notifications.cs` | Maps the WhatsApp outbox table, relationship, indexes, and row version. |
+| `WaslaDbContextModelSnapshot.cs` | Records the updated EF Core model. |
+
+Account contact updates are the only affected component outside the notification path. The stored revision supports pilot reapproval after a phone change.
+
+## Validation
+
+Implementation and test commit `4b2af67445d939a5e55a5253ef14db92412e5b86`. Local execution used Windows 10 Pro x64, .NET SDK 10.0.401, and SQL Server 2022 Express 16.0.1000.6. Integration tests used SQLite fixtures or disposable SQL Server catalogs depending on the scenario. WAHA requests used synthetic data and mocked transport. CI and live provider verification were outside this execution.
+
+```powershell
+dotnet build Wasla.sln --artifacts-path artifacts/whatsapp-validation --verbosity quiet -m:4
+dotnet test tests/Wasla.Tests.Unit/Wasla.Tests.Unit.csproj --artifacts-path artifacts/whatsapp-validation --no-build --logger 'trx;LogFileName=whatsapp-validation-unit.trx'
+dotnet test tests/Wasla.Tests.Architecture/Wasla.Tests.Architecture.csproj --artifacts-path artifacts/whatsapp-validation --no-build --logger 'trx;LogFileName=whatsapp-validation-architecture.trx'
+$env:WASLA_SQLSERVER_CONNECTION_STRING='Server=.\SQLEXPRESS;Database=master;Integrated Security=True;TrustServerCertificate=True'
+dotnet test tests/Wasla.Tests.Integration/Wasla.Tests.Integration.csproj --artifacts-path artifacts/whatsapp-validation --no-build --filter 'FullyQualifiedName~Phase17' --logger 'trx;LogFileName=whatsapp-validation-phase17.trx'
+dotnet test tests/Wasla.Tests.Integration/Wasla.Tests.Integration.csproj --artifacts-path artifacts/whatsapp-validation --no-build --filter 'FullyQualifiedName~EmailOutbox&FullyQualifiedName!~Phase17' --logger 'trx;LogFileName=whatsapp-validation-email.trx'
+dotnet test tests/Wasla.Tests.Integration/Wasla.Tests.Integration.csproj --artifacts-path artifacts/whatsapp-validation --no-build --filter 'FullyQualifiedName~Reservation&FullyQualifiedName!~WhatsAppReservationPilotTests&FullyQualifiedName!~Phase17&FullyQualifiedName!~EmailOutbox' --logger 'trx;LogFileName=whatsapp-validation-reservations.trx'
+dotnet test tests/Wasla.Tests.Integration/Wasla.Tests.Integration.csproj --artifacts-path artifacts/whatsapp-validation --no-build --filter 'FullyQualifiedName~WhatsAppReservationPilotTests|FullyQualifiedName~WhatsAppPilotMigrationTests' --logger 'trx;LogFileName=whatsapp-validation-pilot.trx'
+$env:WASLA_SQLSERVER_CONNECTION_STRING='Server=.\SQLEXPRESS;Database=master;Integrated Security=True;TrustServerCertificate=True;Command Timeout=120'
+dotnet test tests/Wasla.Tests.Integration/Wasla.Tests.Integration.csproj --artifacts-path artifacts/whatsapp-validation --no-build --filter 'FullyQualifiedName~EmailOutbox&FullyQualifiedName!~Phase17' --logger 'trx;LogFileName=whatsapp-validation-email-retry.trx'
+```
+
+The SQL Server test connection only identifies the local instance. The fixtures generate disposable catalog names and apply their migrations there. The native migration rehearsal checks preservation of the reservation history IDs, notification delivery IDs, sent Email, and preferences across the upgrade, and confirms an empty WhatsApp outbox after migration. The static migration test checks the model snapshot and generated upgrade SQL.
+
+| Check | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| Solution build | Succeeded with 0 warnings and 0 errors | | |
+| Full unit suite, including 32 WhatsApp cases and 29 Phase 17 unit cases | 588 | 0 | 0 |
+| Full architecture suite, including the Phase 17 and WhatsApp boundary checks | 27 | 0 | 0 |
+| WhatsApp integration and migration | 26 | 0 | 0 |
+| Phase 17 integration regressions | 55 | 0 | 0 |
+| Reservation regressions selected by the test filter | 45 | 0 | 0 |
+| Email outbox integration and worker, first attempt | 8 | 1 | 0 |
+| Email outbox integration and worker, retry with longer test timeout | 9 | 0 | 0 |
+
+The successful integration runs covered 134 distinct cases. The reservation filter also matched the populated WhatsApp migration test, which passed in both runs. The 55 Phase 17 integration results include `Phase17NotificationTests` (17), `Phase17LifecycleNotificationTests` (11), `Phase17RecipientNotificationTests` (6), `Phase17ReliabilityNotificationTests` (3), `Phase17NotificationSqlServerTests` (8), `Phase17SmtpBoundaryTests` (1), `Phase17ClinicalNotificationTests` (6), `Phase17GovernanceNotificationTests` (1), and `Phase17NotificationMigrationTests` (2). The successful Email run includes `EmailOutboxTests` (8) and `EmailOutboxWorkerTests` (1).
+
+The first broad regression run exposed a SQLite translation error in the admin projection. Commit `4b2af67445d939a5e55a5253ef14db92412e5b86` uses explicit left joins. A simultaneous build and test attempt encountered Windows output-file locks. The final build used a separate artifacts directory and completed before the final suites started. The first post-fix Email run hit a local SQL command timeout during fixture initialization and cleanup. All nine cases passed with the longer test-only command timeout. No application runtime timeout setting changed.
+
+## Acceptance criteria
+
+### Functional
+
+| Criterion | Status |
+| --- | --- |
+| Independent WhatsApp channel | Passed |
+| All five approved reservation events | Passed |
+| Unsupported events cannot generate WhatsApp messages | Passed |
+| Existing reservation behavior preserved | Passed |
+| Existing Email behavior preserved | Passed |
+| Existing InApp behavior preserved | Passed |
+| Arabic and English templates | Passed |
+
+### Configuration
+
+| Criterion | Status |
+| --- | --- |
+| Single WhatsApp section in appsettings.json | Passed |
+| Configured WAHA BaseUrl | Passed |
+| API key read from appsettings.json | Passed |
+| Configurable WAHA session | Passed |
+| Configurable HTTP timeout | Passed |
+| Configurable outbox settings | Passed |
+| Configurable retry settings | Passed |
+| Configurable pilot allowlist | Passed |
+| Strongly typed options | Implemented |
+| Required settings fail closed | Passed |
+| Activation with appsettings.json and no User Secrets dependency | Implemented |
+| Activation with appsettings.json and no environment variable dependency | Implemented |
+| Activation with appsettings.json and no external secret manager dependency | Implemented |
+| Disabled by default | Passed |
+| Placeholder only in Git-tracked configuration | Passed |
+
+### Reliability
+
+| Criterion | Status |
+| --- | --- |
+| Asynchronous delivery | Passed |
+| Durable messages | Passed |
+| Transactional outbox persistence | Passed |
+| External requests outside SQL transactions | Passed |
+| Concurrent processing is safe | Passed |
+| Logical duplicate prevention | Passed |
+| Bounded retries | Passed |
+| Safe claim lease recovery | Passed |
+| Unknown external outcomes cannot be retried | Passed |
+| Existing channels operate independently of provider outages | Implemented |
+
+### Security
+
+| Criterion | Status |
+| --- | --- |
+| Pilot allowlist enforced | Passed |
+| Account and patient binding validated | Passed |
+| Phone ownership evidence required | Passed |
+| Pilot consent required | Passed |
+| Recipient eligibility revalidated before sending | Passed |
+| Family authority preserved | Passed |
+| Stale reminders suppressed | Passed |
+| Clinical content excluded | Passed |
+| Credentials and sensitive patient information excluded from responses and telemetry | Tested |
+| Arbitrary-recipient send surface excluded | Passed |
+
+### Database and administration
+
+| Criterion | Status |
+| --- | --- |
+| EF Core migration supplied | Implemented |
+| Migration rehearsed in isolation | Passed |
+| Historical data preserved | Passed |
+| Accurate WhatsApp status representation | Passed |
+| WhatsApp admin filtering | Passed |
+| Admin retry authorization and version checks | Passed |
+| Existing preferences contract preserved | Passed |
+| Historical notifications excluded from replay | Passed |
+
+### Quality
+
+| Criterion | Status |
+| --- | --- |
+| Relevant unit tests | Passed |
+| Relevant integration tests | Passed |
+| Architecture tests | Passed |
+| Existing Email outbox regression tests | Passed |
+| Existing Phase 17 regression tests | Passed |
+| Relevant reservation regression tests | Passed |
+| Solution build | Passed |
+| Configuration and manual smoke test documentation | Implemented |
+| CI and device receipt in the live WAHA smoke test | Not Verified |
