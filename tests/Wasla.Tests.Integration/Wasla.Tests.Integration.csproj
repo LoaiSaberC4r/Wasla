@@ -11,6 +11,8 @@
     <ProjectReference Include="../../src/Wasla/Wasla.Api/Wasla.Api.csproj" />
     <ProjectReference Include="../../src/Wasla/Wasla.Application/Wasla.Application.csproj" />
     <ProjectReference Include="../../src/Wasla/Wasla.Infrastructure.EntityFrameworkCore.SqlServer/Wasla.Infrastructure.EntityFrameworkCore.SqlServer.csproj" />
+    <!-- The tests launch the CLI as a process. Its Program type needs a separate compiler alias. -->
+    <ProjectReference Include="../../tools/Wasla.PatientIdentityMaintenance/Wasla.PatientIdentityMaintenance.csproj" Aliases="PatientIdentityMaintenance" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
