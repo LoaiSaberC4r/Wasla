@@ -5,7 +5,9 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Wasla.Application.Email;
 using Wasla.Application.Features.Families;
+using Wasla.Application.Features.Notifications;
 using Wasla.Domain.Families;
 using Wasla.Domain.Patients;
 using static Wasla.Tests.Integration.Phase13ApiFixture;
@@ -71,6 +73,7 @@ public sealed class FamilyGovernanceApiTests
     public async Task Invitation_is_one_use_private_and_requires_review_before_exact_second_parent_authority(bool sql)
     {
         await using var f = await CreateAsync(sql); Enable(f); using var father = await f.ClientAsync("patient"); using var mother = await f.ClientAsync("other-patient"); using var admin = await f.ClientAsync("root");
+        var recipient = await ApproveWhatsAppSubmitterAsync(f);
         var child = await Child(f, father, admin, "طفل دعوة");
         var key = Guid.NewGuid().ToString("N"); using var issued = await PostAsync(father, "/api/v1/families/mine/join-invitations", new { childPatientId = child, intendedParentRole = "Mother" }, key);
         Assert.True(issued.IsSuccessStatusCode, await issued.Content.ReadAsStringAsync(TestContext.Current.CancellationToken)); var invitation = await JsonAsync(issued); var token = invitation.GetProperty("invitationReference").GetString()!;
@@ -83,8 +86,71 @@ public sealed class FamilyGovernanceApiTests
         using var before = await mother.GetAsync($"/api/v1/families/mine/dependents/{child}/profile", TestContext.Current.CancellationToken); Assert.Equal(HttpStatusCode.NotFound, before.StatusCode);
         var details = await GetAsync(admin, $"/api/v1/admin/family-relationship-requests/{id}");
         using var approved = await PostAsync(admin, $"/api/v1/admin/family-relationship-requests/{id}/approve", new { rowVersion = details.GetProperty("request").GetProperty("rowVersion").GetString() }); Assert.True(approved.IsSuccessStatusCode, await approved.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        await AssertFamilyWhatsAppAsync(f, id, recipient, EmailTemplateKeys.FamilyRelationshipApproved);
         using var after = await mother.GetAsync($"/api/v1/families/mine/dependents/{child}/profile", TestContext.Current.CancellationToken); Assert.Equal(HttpStatusCode.OK, after.StatusCode);
         await f.WithDbAsync(async db => { Assert.Single(await db.Families.ToArrayAsync()); Assert.Equal(3, await db.FamilyMembers.CountAsync()); Assert.Equal(2, await db.Set<ParentChildOperationalAuthority>().CountAsync(p => p.ChildPatientId == child && p.IsActive)); Assert.DoesNotContain(token, (await db.Set<FamilyJoinInvitation>().SingleAsync()).TokenHash, StringComparison.Ordinal); });
+    }
+
+    [Theory]
+    [InlineData("reject", EmailTemplateKeys.FamilyRelationshipRejected)]
+    [InlineData("request-modification", EmailTemplateKeys.FamilyRelationshipChangesRequested)]
+    public async Task Review_outcome_targets_the_bound_submitter_and_excludes_review_notes(string action, string template)
+    {
+        await using var app = await CreateAsync();
+        Enable(app);
+        using var father = await app.ClientAsync("patient");
+        using var mother = await app.ClientAsync("other-patient");
+        using var admin = await app.ClientAsync("root");
+        var recipient = await ApproveWhatsAppSubmitterAsync(app);
+        var child = await Child(app, father, admin, "طفل تجريبي");
+        using var issued = await PostAsync(father, "/api/v1/families/mine/join-invitations",
+            new { childPatientId = child, intendedParentRole = "Mother" });
+        Assert.True(issued.IsSuccessStatusCode);
+        var token = (await JsonAsync(issued)).GetProperty("invitationReference").GetString()!;
+        using var redeemed = await Redeem(mother, token, Guid.NewGuid().ToString("N"));
+        Assert.Equal(HttpStatusCode.Accepted, redeemed.StatusCode);
+        var id = (await JsonAsync(redeemed)).GetProperty("requestId").GetGuid();
+        var details = await GetAsync(admin, $"/api/v1/admin/family-relationship-requests/{id}");
+        var version = details.GetProperty("request").GetProperty("rowVersion").GetString();
+        object body = action == "reject" ? new { rowVersion = version, reason = "PRIVATE_FAMILY_REVIEW" }
+            : new { rowVersion = version, message = "PRIVATE_FAMILY_REVIEW" };
+        using var reviewed = await PostAsync(admin, $"/api/v1/admin/family-relationship-requests/{id}/{action}", body);
+        Assert.True(reviewed.IsSuccessStatusCode, await reviewed.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        await AssertFamilyWhatsAppAsync(app, id, recipient, template);
+    }
+
+    private static async Task<Guid> ApproveWhatsAppSubmitterAsync(Phase13ApiFixture app)
+    {
+        var pilot = await WhatsAppReservationPilotTests.ConfigurePilotAsync(app);
+        pilot.Pilot.ExpandedActivatedAtUtc = app.Clock.UtcNow;
+        var binding = new WhatsAppPilotEntry { PatientId = app.OtherPatientId, PhoneNumber = "01112345678", OwnershipVerified = true, ConsentGranted = true };
+        await app.WithDbAsync(async db =>
+        {
+            var link = await db.PatientAccountLinks.SingleAsync(l => l.PatientId == app.OtherPatientId);
+            var user = await db.ApplicationUsers.SingleAsync(u => u.Id == link.ApplicationUserId);
+            Assert.True(user.UpdateContact(user.Email, binding.PhoneNumber).IsSuccess);
+            binding.ApplicationUserId = user.Id;
+            binding.PhoneRevision = user.PhoneRevision;
+            await db.SaveChangesAsync();
+        });
+        pilot.Pilot.Allowlist = [.. pilot.Pilot.Allowlist, binding];
+        return binding.ApplicationUserId;
+    }
+
+    private static async Task AssertFamilyWhatsAppAsync(Phase13ApiFixture app, Guid requestId, Guid recipient, string template)
+    {
+        await Phase17NotificationFixture.DispatchAsync(app);
+        await app.WithDbAsync(async db =>
+        {
+            var source = Assert.Single(await db.NotificationEvents.Where(e => e.SourceId == requestId && e.EventType == template).ToArrayAsync());
+            Assert.Equal(recipient, source.TargetApplicationUserId);
+            var delivery = Assert.Single(await db.NotificationDeliveries.Where(d => d.NotificationEventId == source.Id).ToArrayAsync());
+            Assert.Equal(recipient, delivery.RecipientApplicationUserId);
+            Assert.Equal(app.OtherPatientId, delivery.RecipientPatientId);
+            var message = await db.WhatsAppOutboxMessages.SingleAsync(m => m.NotificationDeliveryId == delivery.Id);
+            Assert.Equal("+201112345678", message.PhoneNumber);
+            Assert.DoesNotContain("PRIVATE_FAMILY_REVIEW", message.MessageText, StringComparison.Ordinal);
+        });
     }
     [Fact]
     public async Task Invitation_stops_when_issuing_proof_is_revoked()

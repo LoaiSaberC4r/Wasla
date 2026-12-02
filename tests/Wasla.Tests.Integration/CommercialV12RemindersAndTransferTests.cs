@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using BuildingBlock.Application.Email;
+using Wasla.Application.Email;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Email;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Options;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
@@ -69,6 +70,11 @@ public sealed class CommercialV12RemindersAndTransferTests
             Assert.Single(await db.EmailOutboxMessages.Where(e => e.IdempotencyKey == $"subscription-paid-reminder:{twoId}:0:D0").ToArrayAsync());
             var securedNotice = Assert.Single(await db.EmailOutboxMessages.Where(e => e.IdempotencyKey == $"subscription-paid-reminder:{oneId}:0:D7").ToArrayAsync());
             Assert.Equal(Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Email.EmailOutboxStatus.Suppressed, securedNotice.Status);
+            var reminder = Assert.Single(await db.NotificationEvents.Where(e => e.SourceId == oneId && e.EventType == EmailTemplateKeys.PaidSubscriptionReminder).ToArrayAsync());
+            Assert.Equal(securedNotice.IdempotencyKey, reminder.SourceEventKey);
+            Assert.False(await db.NotificationEvents.AnyAsync(e => e.SourceId == oneId && e.EventType == EmailTemplateKeys.SubscriptionExpired));
+            var expiry = Assert.Single(await db.NotificationEvents.Where(e => e.SourceId == twoId && e.EventType == EmailTemplateKeys.SubscriptionExpired).ToArrayAsync());
+            Assert.Equal($"subscription-paid-reminder:{twoId}:0:D0", expiry.SourceEventKey);
         });
     }
 

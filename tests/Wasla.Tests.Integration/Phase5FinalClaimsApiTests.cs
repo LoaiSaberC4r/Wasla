@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Http.Json;
 using Microsoft.EntityFrameworkCore;
+using Wasla.Application.Email;
+using Wasla.Application.Features.Notifications;
 using Wasla.Domain.Patients;
 using Wasla.Domain.Security;
 using Wasla.Domain.Common;
@@ -12,6 +14,8 @@ public sealed class Phase5FinalClaimsApiTests
     public async Task Verified_basic_claim_review_and_activation_preserve_original_patient(bool sql)
     {
         await using var app = await Phase13ApiFixture.CreateAsync(sql); using var staff = await app.ClientAsync("reception"); using var applicant = app.CreateClient();
+        var whatsapp = await WhatsAppReservationPilotTests.ConfigurePilotAsync(app);
+        whatsapp.Pilot.ExpandedActivatedAtUtc = app.Clock.UtcNow;
         await app.WithDbAsync(async db =>
         {
             var root = await db.ApplicationUsers.SingleAsync(u => u.UserName == "root");
@@ -38,6 +42,14 @@ public sealed class Phase5FinalClaimsApiTests
         }
         using var claimResponse = await Phase5IdentityApi.FormAsync(applicant, "/api/v1/patient-onboarding/claims", fields, evidence: true); Assert.Equal(HttpStatusCode.Created, claimResponse.StatusCode);
         var claim = (await JsonAsync(claimResponse)).GetProperty("claimRequestId").GetGuid();
+        await Phase17NotificationFixture.DispatchAsync(app);
+        await app.WithDbAsync(async db =>
+        {
+            var unbound = Assert.Single(await db.NotificationEvents.Where(e => e.SourceId == claim).ToArrayAsync());
+            Assert.Equal(EmailTemplateKeys.PatientIdentityClaimUpdate, unbound.EventType);
+            Assert.Null(unbound.TargetApplicationUserId);
+            Assert.False(await db.NotificationDeliveries.AnyAsync(d => d.NotificationEventId == unbound.Id));
+        });
         using var ownedRequest = new HttpRequestMessage(HttpMethod.Get, $"/api/v1/patient-onboarding/claims/{claim}"); ownedRequest.Headers.Add("X-Onboarding-Token", proof);
         using var owned = await applicant.SendAsync(ownedRequest, TestContext.Current.CancellationToken); Assert.Equal(HttpStatusCode.OK, owned.StatusCode); Assert.Equal("PendingReview", (await JsonAsync(owned)).GetProperty("status").GetString());
         var foreignProof = await Phase5IdentityApi.VerifyAsync(app, applicant, "foreign-claim-reader@example.test", "Claim");
@@ -65,7 +77,26 @@ public sealed class Phase5FinalClaimsApiTests
         using var resent = await PostAsync(applicant, "/api/v1/patient-onboarding/activation/resend", new { email, claimRequestId = claim, verificationToken = newProof }); Assert.Equal(HttpStatusCode.Accepted, resent.StatusCode);
         var replacement = await Phase5IdentityApi.InvitationAsync(app, email); Assert.NotEqual(invite, replacement); invite = replacement;
         using var activated = await applicant.PostAsJsonAsync("/api/v1/patient-onboarding/activate", new { invitationToken = invite, password = "SyntheticPass123!", confirmPassword = "SyntheticPass123!" }, TestContext.Current.CancellationToken); Assert.Equal(HttpStatusCode.OK, activated.StatusCode);
-        Assert.Equal(patient, (await JsonAsync(activated)).GetProperty("patientId").GetGuid());
+        var linked = await JsonAsync(activated);
+        Assert.Equal(patient, linked.GetProperty("patientId").GetGuid());
+        var claimedUser = linked.GetProperty("applicationUserId").GetGuid();
+        await app.WithDbAsync(async db =>
+        {
+            var user = await db.ApplicationUsers.SingleAsync(u => u.Id == claimedUser);
+            whatsapp.Pilot.Allowlist = [new WhatsAppPilotEntry { ApplicationUserId = user.Id, PatientId = patient,
+                PhoneNumber = user.PhoneNumber!, PhoneRevision = user.PhoneRevision, OwnershipVerified = true, ConsentGranted = true }];
+        });
+        await Phase17NotificationFixture.DispatchAsync(app);
+        await app.WithDbAsync(async db =>
+        {
+            var delivery = Assert.Single(await db.NotificationDeliveries.Where(d => db.NotificationEvents.Any(e => e.SourceId == claim && e.Id == d.NotificationEventId)).ToArrayAsync());
+            Assert.Equal(claimedUser, delivery.RecipientApplicationUserId);
+            Assert.Equal(patient, delivery.RecipientPatientId);
+            var payload = await db.WhatsAppOutboxMessages.SingleAsync(m => m.NotificationDeliveryId == delivery.Id);
+            Assert.Equal(EmailTemplateKeys.PatientIdentityClaimUpdate, payload.TemplateCode);
+            Assert.DoesNotContain(email, payload.MessageText, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(invite, payload.MessageText, StringComparison.Ordinal);
+        });
         Assert.Equal(3, (await GetAsync(admin, $"/api/v1/admin/patient-claims/{claim}/history")).GetProperty("items").GetArrayLength());
         await app.WithDbAsync(async db => { Assert.Equal(PatientClaimStatus.Linked, (await db.PatientClaimRequests.SingleAsync(c => c.Id == claim)).Status); Assert.Equal(PatientAccountLinkSource.PatientClaim, (await db.PatientAccountLinks.SingleAsync(l => l.PatientId == patient)).Source); Assert.Equal(3, await db.PatientClaimHistories.CountAsync(h => h.ClaimRequestId == claim)); });
     }

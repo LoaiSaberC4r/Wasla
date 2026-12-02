@@ -1,5 +1,6 @@
 using System.Net;
 using System.Reflection;
+using System.Text.Json;
 using BuildingBlock.Application.Time;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -115,6 +116,43 @@ public sealed class WhatsAppFullIntegrationTests
         var result = await provider.CheckAsync(new() { BaseUrl = "https://waha.example.test", ApiKey = "test", Session = "default" },
             TestContext.Current.CancellationToken);
         Assert.Equal(new WhatsAppReadiness(expected, status), result);
+    }
+
+    [Fact]
+    public async Task WAHA_builds_an_Egyptian_chat_id_and_keeps_the_sanitized_acceptance_id()
+    {
+        var canonical = WhatsAppPhoneNumber.Destination("01012345678", allowLegacyInternational: false)!;
+        using var client = new HttpClient(new Transport(async (request, ct) =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            Assert.Equal("201012345678@c.us", body.RootElement.GetProperty("chatId").GetString());
+            return new HttpResponseMessage(HttpStatusCode.Created)
+                { Content = new StringContent("""{"id":"true_201012345678@c.us_3EB0A1"}""") };
+        }));
+        var result = await new WahaWhatsAppSender(client).SendAsync(new(canonical, "Synthetic"),
+            new() { BaseUrl = "https://waha.example.test", ApiKey = "test", Session = "default" }, TestContext.Current.CancellationToken);
+        Assert.Equal(new WhatsAppSubmission(WhatsAppSubmissionStatus.Accepted, ProviderMessageId: "3EB0A1", HttpStatusCode: 201), result);
+    }
+
+    [Fact]
+    public async Task Probe_timeout_is_a_readiness_state_with_no_submission()
+    {
+        using var client = new HttpClient(new Transport(async (request, ct) =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }));
+        var result = await new WahaWhatsAppSender(client).CheckAsync(
+            new() { BaseUrl = "https://waha.example.test", ApiKey = "test", Session = "default", Readiness = new() { TimeoutSeconds = 1 } },
+            TestContext.Current.CancellationToken);
+        Assert.Equal(new WhatsAppReadiness(WhatsAppReadinessState.Timeout), result);
+    }
+
+    private sealed class Transport(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handle) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => handle(request, cancellationToken);
     }
 
     private sealed class MockReadiness(HttpStatusCode status, string body) : HttpMessageHandler

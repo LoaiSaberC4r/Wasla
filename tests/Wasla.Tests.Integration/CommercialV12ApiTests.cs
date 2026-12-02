@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Wasla.Application.Email;
 using Wasla.Domain.Subscriptions;
 using static Wasla.Tests.Integration.Phase13ApiFixture;
 
@@ -35,6 +36,10 @@ public sealed class CommercialV12ApiTests
             Assert.Equal(SubscriptionStatus.Active, (await db.DoctorSubscriptions.SingleAsync(p => p.DoctorId == app.DoctorId && p.SubscriptionKind == SubscriptionKind.Paid)).Status);
             Assert.Equal(4, await db.SubscriptionReminderSchedules.CountAsync(r => r.SubscriptionId == trial.GetProperty("id").GetGuid()));
             Assert.Single(await db.EmailOutboxMessages.Where(e => e.IdempotencyKey == "subscription-trial-started:" + trial.GetProperty("id").GetGuid()).ToArrayAsync());
+            var trialId = trial.GetProperty("id").GetGuid();
+            var source = Assert.Single(await db.NotificationEvents.Where(e => e.SourceId == trialId && e.EventType == EmailTemplateKeys.TrialStarted).ToArrayAsync());
+            Assert.Equal("subscription-trial-started:" + trialId, source.SourceEventKey);
+            Assert.Equal(app.DoctorUserId, source.TargetApplicationUserId);
         });
     }
 
