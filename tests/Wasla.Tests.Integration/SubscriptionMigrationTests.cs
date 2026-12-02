@@ -30,8 +30,10 @@ public sealed class SubscriptionMigrationTests
         var migrations = db.Database.GetMigrations().ToArray();
         Assert.Contains("20261105111042_CommercialContractsAndPracticeAllocations", migrations);
         Assert.Contains("20261108111713_HistoricalValidationReceipts", migrations);
-        Assert.Contains("20261129165321_PracticeLevelSubscriptionAddOns", migrations);
-        Assert.Equal("20261129191439_CommercialReviewRemediation", migrations[^1]);
+        // Unrelated migrations can follow the subscription upgrade.
+        const string practiceAddOns = "20261129165321_PracticeLevelSubscriptionAddOns";
+        Assert.Equal([practiceAddOns, "20261129191439_CommercialReviewRemediation"],
+            migrations.SkipWhile(migration => migration != practiceAddOns).Take(2));
         var entity = db.Model.FindEntityType(typeof(DoctorSubscription))!;
         Assert.Equal(4, entity.GetIndexes().Count(i => i.IsUnique && i.GetFilter() is not null));
         Assert.True(entity.FindProperty("RowVersion")!.IsConcurrencyToken);
