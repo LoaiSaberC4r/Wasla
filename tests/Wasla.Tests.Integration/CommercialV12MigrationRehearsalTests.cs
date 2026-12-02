@@ -32,10 +32,15 @@ public sealed class CommercialV12MigrationRehearsalTests
                 (await db.ApplicationUsers.SingleAsync(u => u.UserName == "patient")).Id, null, scheduled, DateTime.SpecifyKind(scheduled, DateTimeKind.Unspecified),
                 DateOnly.FromDateTime(scheduled), "Africa/Cairo", 30, "Segment", null, 0, "NewConsultation", "Consultation", null, 300, null, now)).Value;
             reservationId = reservation.Id; db.Add(reservation);
+            // Use the seeded history so this booking always predates any coverage.
+            var earliestPeriodStart = await db.DoctorSubscriptions
+                .Where(p => p.DoctorId == app.DoctorId && p.StartsAtUtc != null)
+                .MinAsync(p => p.StartsAtUtc!.Value, TestContext.Current.CancellationToken);
+            var unprovenAt = DateTime.SpecifyKind(earliestPeriodStart.AddDays(-1), DateTimeKind.Utc);
             var ambiguous = Reservation.Create(new ReservationCreationSnapshot(Guid.NewGuid(), "MIGRATION-UNPROVEN", app.DoctorId, app.PracticeId,
                 app.PatientId, app.SegmentId, app.ConsultationTypeId, ReservationBookingSource.Patient,
                 (await db.ApplicationUsers.SingleAsync(u => u.UserName == "patient")).Id, null, scheduled.AddDays(1), DateTime.SpecifyKind(scheduled.AddDays(1), DateTimeKind.Unspecified),
-                DateOnly.FromDateTime(scheduled.AddDays(1)), "Africa/Cairo", 30, "Segment", null, 0, "NewConsultation", "Consultation", null, 300, null, now.AddDays(-60))).Value;
+                DateOnly.FromDateTime(scheduled.AddDays(1)), "Africa/Cairo", 30, "Segment", null, 0, "NewConsultation", "Consultation", null, 300, null, unprovenAt)).Value;
             ambiguousId = ambiguous.Id; db.Add(ambiguous);
             var admin = await db.SuperAdmins.SingleAsync(a => a.IsRootSuperAdmin);
             db.Add(new SubscriptionPayment(Guid.NewGuid(), periodId, SubscriptionPaymentType.Initial, SubscriptionPaymentMethod.Cash, 499, "EGP", now,

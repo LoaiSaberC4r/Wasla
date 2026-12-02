@@ -6,8 +6,52 @@ on:
   pull_request:
 
 jobs:
-  build-and-test:
+  build:
+    name: Build and test without services
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet restore Wasla.sln
+      - run: dotnet build Wasla.sln --configuration Release --no-restore
+      - name: Verify App_Data publish exclusion
+        run: bash tools/verify-app-data-publish-exclusion.sh
+      - name: Unit tests
+        run: dotnet test tests/Wasla.Tests.Unit/Wasla.Tests.Unit.csproj --configuration Release --no-build --logger trx --results-directory TestResults/unit
+      - name: Architecture tests
+        run: dotnet test tests/Wasla.Tests.Architecture/Wasla.Tests.Architecture.csproj --configuration Release --no-build --logger trx --results-directory TestResults/architecture
+      - name: BuildingBlock foundation and frozen main API compatibility
+        run: dotnet test src/BuildingBlock/BuildingBlock.Tests/BuildingBlock.Tests.csproj --configuration Release --logger trx --results-directory TestResults/buildingblock
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-build
+          path: TestResults/
+
+  integration:
+    name: Integration (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: phase
+            filter: Category!=SQLServerConcurrency&Category!=BrowserIntegration&FullyQualifiedName~Wasla.Tests.Integration.Phase&FullyQualifiedName!~Phase18PartTwoSqlTests
+            threads: 2
+          - suite: api
+            filter: Category!=SQLServerConcurrency&Category!=BrowserIntegration&FullyQualifiedName!~Wasla.Tests.Integration.Phase&FullyQualifiedName!~DoctorPatientPrescriptionTests&FullyQualifiedName!~PracticeAddOnReportingReviewTests
+            threads: 2
+          - suite: browser
+            filter: Category!=SQLServerConcurrency&(Category=BrowserIntegration|FullyQualifiedName~DoctorPatientPrescriptionTests|FullyQualifiedName~Phase18PartTwoSqlTests|FullyQualifiedName~PracticeAddOnReportingReviewTests)
+            threads: 1
+          - suite: sql-concurrency
+            filter: Category=SQLServerConcurrency
+            threads: 2
     services:
       clamav:
         image: clamav/clamav:1.5.4@sha256:6d87c712e3391e13c1ba6e05dfb074d4b1ddb5a6834b23bb9da990d2a4ef042a
@@ -24,6 +68,7 @@ jobs:
         env:
           ACCEPT_EULA: Y
           MSSQL_SA_PASSWORD: "Wasla_CI_Only_2026!"
+          MSSQL_MEMORY_LIMIT_MB: "3072"
         ports:
           - 1433:1433
         options: >-
@@ -33,6 +78,7 @@ jobs:
           --health-retries 20
     env:
       WASLA_RUN_BROWSER_TESTS: "1"
+      Phase18__PdfTimeoutSeconds: "120"
       WASLA_SQLSERVER_CONNECTION_STRING: "Server=localhost,1433;Database=master;User ID=sa;Password=Wasla_CI_Only_2026!;TrustServerCertificate=True;Encrypt=True"
     steps:
       - uses: actions/checkout@v4
@@ -41,20 +87,35 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - run: dotnet restore Wasla.sln
-      - run: dotnet build Wasla.sln --configuration Release --no-restore
-      - name: Verify App_Data publish exclusion
-        run: bash tools/verify-app-data-publish-exclusion.sh
-      - name: Unit tests
-        run: dotnet test tests/Wasla.Tests.Unit/Wasla.Tests.Unit.csproj --configuration Release --no-build --logger trx --results-directory TestResults/unit
       - name: Integration tests
-        run: dotnet test tests/Wasla.Tests.Integration/Wasla.Tests.Integration.csproj --configuration Release --no-build --filter "Category!=SQLServerConcurrency" --logger trx --results-directory TestResults/integration -- xUnit.MaxParallelThreads=2
-      - name: SQL Server concurrency tests
-        run: dotnet test tests/Wasla.Tests.Integration/Wasla.Tests.Integration.csproj --configuration Release --no-build --filter "Category=SQLServerConcurrency" --logger trx --results-directory TestResults/sql-concurrency -- xUnit.MaxParallelThreads=2
-      - name: Architecture tests
-        run: dotnet test tests/Wasla.Tests.Architecture/Wasla.Tests.Architecture.csproj --configuration Release --no-build --logger trx --results-directory TestResults/architecture
-      - name: BuildingBlock foundation and frozen main API compatibility
-        run: dotnet test src/BuildingBlock/BuildingBlock.Tests/BuildingBlock.Tests.csproj --configuration Release --logger trx --results-directory TestResults/buildingblock
+        env:
+          SUITE: ${{ matrix.suite }}
+          TEST_FILTER: ${{ matrix.filter }}
+          TEST_THREADS: ${{ matrix.threads }}
+        run: >-
+          dotnet test tests/Wasla.Tests.Integration/Wasla.Tests.Integration.csproj
+          --configuration Release --filter "$TEST_FILTER" --logger trx
+          --results-directory "TestResults/$SUITE" -- "xUnit.MaxParallelThreads=$TEST_THREADS"
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.suite }}
+          path: TestResults/
+
+  build-and-test:
+    needs: [build, integration]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: test-results-*
+          merge-multiple: true
+          path: TestResults
       - name: Evidence provenance
         if: always()
         run: python tools/write-test-evidence.py
@@ -67,3 +128,11 @@ jobs:
             TestResults/**/*.trx
             TestResults/provenance.json
             TestResults/TEST-EVIDENCE.json
+      - name: Require all test jobs to pass
+        if: always()
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          INTEGRATION_RESULT: ${{ needs.integration.result }}
+        run: |
+          printf 'Build: %s\nIntegration: %s\n' "$BUILD_RESULT" "$INTEGRATION_RESULT"
+          [[ "$BUILD_RESULT" == success && "$INTEGRATION_RESULT" == success ]]
