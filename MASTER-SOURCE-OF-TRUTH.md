@@ -34,3 +34,10 @@ add-on purchases, credits, entitlement history, and related financial continuity
 
 [Transactional email design and architecture](docs/email-system/README.md) documents
 the shared renderer and the existing caller-owned Email Outbox integration.
+
+The Product Owner approved Egyptian national-format mobile storage, with Egypt
+as the current registration region and E.164 for comparison and external
+delivery. Formatting alone preserves the account phone revision. Ownership
+verification and consent remain separate from normalization. The decision and
+its rollout boundaries extend the [WhatsApp reservation pilot](docs/phase17/WHATSAPP-PILOT.md).
+See the [transactional WhatsApp scope and verification guide](docs/phase17/WHATSAPP-FULL-INTEGRATION.md).

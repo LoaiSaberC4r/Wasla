@@ -26,7 +26,15 @@ public sealed class FamilyMigrationRehearsalTests
                 await db.Database.GetService<IMigrator>().MigrateAsync("20261105111042_CommercialContractsAndPracticeAllocations", TestContext.Current.CancellationToken); created = true;
                 var reviewer = ApplicationUser.Create(Guid.NewGuid(), "migration-reviewer", "reviewer@migration.test", null, "synthetic-password-hash", UserType.SuperAdmin, false, now).Value;
                 var owner = ApplicationUser.Create(Guid.NewGuid(), "migration-parent", "parent@migration.test", null, "synthetic-password-hash", UserType.Patient, false, now).Value;
-                db.AddRange(reviewer, owner);
+                // Seed the historical tables by their own column contract. The current EF model
+                // expects account and patient columns that did not exist at this rehearsal point.
+                foreach (var user in new[] { reviewer, owner })
+                    await db.Database.ExecuteSqlInterpolatedAsync($"""
+                        INSERT INTO [ApplicationUsers] ([Id], [UserName], [Email], [PasswordHash], [UserType],
+                            [IsActive], [IsFirstLogin], [PasswordChangedOnUtc], [CreatedOnUtc])
+                        VALUES ({user.Id}, {user.UserName}, {user.Email}, {user.PasswordHash}, {(int)user.UserType},
+                            {user.IsActive}, {user.IsFirstLogin}, {user.PasswordChangedOnUtc}, {now})
+                        """, TestContext.Current.CancellationToken);
                 // Earlier migrations already seed some of the frozen permissions.
                 // Preserve and verify those rows; insert only the missing baseline names.
                 var seeded = await db.Permissions.AsNoTracking().ToDictionaryAsync(p => p.Name, p => p.Id, TestContext.Current.CancellationToken);
@@ -39,7 +47,12 @@ public sealed class FamilyMigrationRehearsalTests
                 {
                     var parent = Patient.Create(Guid.NewGuid(), "والد سابق " + i, null, today.AddYears(-40), Gender.Male, null, null, null, null, null, today).Value;
                     var child = Patient.Create(Guid.NewGuid(), "طفل سابق " + i, null, today.AddYears(-8 - i), Gender.Male, null, null, null, null, null, today).Value;
-                    db.AddRange(parent, child); patients.Add(parent.Id); patients.Add(child.Id);
+                    foreach (var patient in new[] { parent, child })
+                        await db.Database.ExecuteSqlInterpolatedAsync($"""
+                            INSERT INTO [Patients] ([Id], [NameAr], [DateOfBirth], [Gender], [CreatedOnUtc])
+                            VALUES ({patient.Id}, {patient.NameAr}, {patient.DateOfBirth}, {(int)patient.Gender}, {now})
+                            """, TestContext.Current.CancellationToken);
+                    patients.Add(parent.Id); patients.Add(child.Id);
                     if (i == 0) db.Add(PatientAccountLink.Create(Guid.NewGuid(), owner.Id, parent.Id, PatientAccountLinkSource.SelfRegistration, now).Value);
                     var family = Family.Create(Guid.NewGuid(), owner.Id).Value;
                     var request = FamilyRelationshipRequest.Create(Guid.NewGuid(), FamilyRelationshipRequestType.CreateFamily, null, parent.Id, child.Id, FamilyMemberRole.Father, FamilyMemberRole.Child, owner.Id, now).Value;

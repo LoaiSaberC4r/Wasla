@@ -10,6 +10,7 @@ using Wasla.Domain.ReferenceData;
 using Wasla.Domain.Families;
 using Wasla.Domain.Practices;
 using Wasla.Domain.Reservations;
+using PhoneSearchColumn = Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Configurations.PhoneSearchColumn;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
@@ -160,7 +161,9 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
         var normalizedName = name?.Trim();
         if (!string.IsNullOrWhiteSpace(normalizedPhone))
         {
-            query = query.Where(patient => patient.PhoneNumber != null && patient.PhoneNumber.Contains(normalizedPhone));
+            var phoneForms = PhoneNumberPolicy.EgyptianRepresentations(normalizedPhone);
+            query = query.Where(patient => phoneForms.Contains(EF.Property<string>(patient, PhoneSearchColumn.Name)) ||
+                                          patient.PhoneNumber != null && patient.PhoneNumber.Contains(normalizedPhone));
         }
         if (!string.IsNullOrWhiteSpace(normalizedName))
         {
@@ -346,12 +349,14 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
         var search = searchText?.Trim();
         if (!string.IsNullOrWhiteSpace(search))
         {
+            var phoneForms = PhoneNumberPolicy.EgyptianRepresentations(search);
             query = query.Where(doctor =>
                 doctor.NameAr.Contains(search) ||
                 doctor.NameEn != null && doctor.NameEn.Contains(search) ||
                 doctor.ApplicationUser.UserName.Contains(search) ||
                 doctor.ApplicationUser.Email.Contains(search) ||
-                doctor.ApplicationUser.PhoneNumber != null && doctor.ApplicationUser.PhoneNumber.Contains(search));
+                doctor.ApplicationUser.PhoneNumber != null && (doctor.ApplicationUser.PhoneNumber.Contains(search) ||
+                    phoneForms.Contains(doctor.ApplicationUser.PhoneNumber.Replace(" ", "").Replace(".", "").Replace("-", "").Replace("(", "").Replace(")", ""))));
         }
 
         var total = await query.LongCountAsync(cancellationToken);
@@ -1128,10 +1133,12 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
         var normalizedSearch = string.IsNullOrWhiteSpace(search) ? null : search.Trim();
         if (normalizedSearch is not null)
         {
+            var phoneForms = PhoneNumberPolicy.EgyptianRepresentations(normalizedSearch);
             query = query.Where(item =>
                 item.Reservation.ReservationReference.Contains(normalizedSearch) ||
                 item.Patient.NameAr.Contains(normalizedSearch) ||
                 item.Patient.NameEn != null && item.Patient.NameEn.Contains(normalizedSearch) ||
+                phoneForms.Contains(EF.Property<string>(item.Patient, PhoneSearchColumn.Name)) ||
                 item.Patient.PhoneNumber != null && item.Patient.PhoneNumber.Contains(normalizedSearch));
         }
 

@@ -110,7 +110,9 @@ internal sealed class UpdateDrugCatalogManagerHandler(DrugCatalogManagerAccounts
         var user = await accounts.FindAsync(r.Id, ct);
         if (user is null) return Result<DrugCatalogManagerResponse>.Fail(Error.NotFound("DrugCatalogManager.NotFound", Wasla.Domain.Resources.ErrorMessage.ApplicationUserNotFound));
         if (await store.EmailExistsAsync(r.Email.Trim().ToLowerInvariant(), user.Id, ct)) return Result<DrugCatalogManagerResponse>.Fail(GovernanceErrors.EmailAlreadyExists);
-        user.UpdateContact(r.Email, r.PhoneNumber); await store.SaveChangesAsync(ct);
+        var contact = user.UpdateContact(r.Email, r.PhoneNumber);
+        if (contact.IsFailure) return Result<DrugCatalogManagerResponse>.Fail(contact.Errors);
+        await store.SaveChangesAsync(ct);
         return Result<DrugCatalogManagerResponse>.Ok(DrugCatalogManagerAccounts.Map(user));
     }
 }

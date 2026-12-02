@@ -5,13 +5,15 @@ using BuildingBlock.Domain.Results;
 using Wasla.Application.Email;
 using Wasla.Application.Persistence;
 using Wasla.Application.Features.Reservations;
+using Wasla.Application.Features.Notifications;
 using Wasla.Domain.Doctors;
 using Wasla.Domain.Subscriptions;
 
 namespace Wasla.Application.Features.Subscriptions;
 
 public sealed class SubscriptionLifecycle(ISubscriptionDataStore store, IWaslaDataStore doctors,
-    IDateTimeProvider clock, IEmailNotificationFactory factory, IEmailOutbox outbox, ISubscriptionCatalogResolver resolver, IReservationProjectionInvalidationOutbox projections)
+    IDateTimeProvider clock, IEmailNotificationFactory factory, IEmailOutbox outbox, ISubscriptionCatalogResolver resolver,
+    IReservationProjectionInvalidationOutbox projections, IWhatsAppSourceCapture whatsapp)
 {
     public Result<DoctorSubscription> Select(Guid doctorId, SubscriptionTerms terms, Guid? contractId = null)
     {
@@ -53,16 +55,16 @@ public sealed class SubscriptionLifecycle(ISubscriptionDataStore store, IWaslaDa
             eventAtUtc ?? clock.UtcNow, reason, previousTerms, subscription.TermsSnapshotJson, metadata is null ? null : JsonSerializer.Serialize(metadata), key, eventAtUtc ?? clock.UtcNow));
     internal Task InvalidatePracticeAsync(Guid practiceId, Guid doctorId, string key, CancellationToken ct) =>
         projections.QueueAsync(new(key, practiceId, doctorId, true, true), ct);
-    public async Task NotifyAsync(DoctorSubscription subscription, string eventType, string key, CancellationToken ct)
+    public async Task NotifyAsync(DoctorSubscription subscription, string eventType, string key, CancellationToken ct, Guid? reminderId = null)
     {
         if (eventType is "Activated" or "TrialStarted" or "Expired" or "TrialExpired" or "TrialExtended")
             await QueueProjectionAsync(subscription, key, ct);
         // A renewal can reserve a future period while the current one is still active.
         if (eventType == "Activated" && subscription.Status == SubscriptionStatus.Scheduled) return;
-        await QueueEmailAsync(subscription, eventType, key, ct);
+        await QueueEmailAsync(subscription, eventType, key, ct, reminderId);
     }
 
-    internal async Task QueueEmailAsync(DoctorSubscription subscription, string eventType, string key, CancellationToken ct)
+    internal async Task QueueEmailAsync(DoctorSubscription subscription, string eventType, string key, CancellationToken ct, Guid? reminderId = null)
     {
         var doctor = await doctors.FindDoctorByIdAsync(subscription.DoctorId, ct);
         var user = doctor is null ? null : await doctors.FindUserByIdAsync(doctor.ApplicationUserId, ct);
@@ -112,6 +114,19 @@ public sealed class SubscriptionLifecycle(ISubscriptionDataStore store, IWaslaDa
         };
         var email = await factory.CreateAsync(model, ct);
         await outbox.QueueAsync(new QueueEmailMessage(key, user.Email, email.Subject, email.HtmlBody, email.TextBody), ct);
+        var templateCode = eventType switch
+        {
+            "TrialStarted" => EmailTemplateKeys.TrialStarted,
+            "TrialReminder" => EmailTemplateKeys.TrialReminder,
+            "TrialExpired" => EmailTemplateKeys.TrialExpired,
+            "TrialExtended" => EmailTemplateKeys.TrialExtended,
+            "Activated" => EmailTemplateKeys.PaidSubscriptionActivated,
+            "PaidReminder" => EmailTemplateKeys.PaidSubscriptionReminder,
+            "Expired" => EmailTemplateKeys.SubscriptionExpired,
+            _ => throw new InvalidOperationException("Unsupported subscription notification event.")
+        };
+        await whatsapp.SubscriptionAsync(templateCode, subscription, user.Id, key, reminderId,
+            new(plan.PlanCode, plan.NameAr, plan.NameEn, ends), clock.UtcNow, ct);
     }
     public async Task QueueProjectionAsync(DoctorSubscription subscription, string key, CancellationToken ct)
     {

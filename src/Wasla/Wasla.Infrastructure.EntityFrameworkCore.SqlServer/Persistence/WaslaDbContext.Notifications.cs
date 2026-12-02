@@ -30,6 +30,7 @@ public sealed partial class WaslaDbContext
         events.HasIndex(x => x.IdempotencyKey).IsUnique();
         events.HasIndex(x => new { x.SourceType, x.SourceId, x.SourceRevisionKey });
         events.Property(x => x.IdempotencyKey).HasMaxLength(300);
+        events.Property(x => x.WhatsAppPresentation).HasMaxLength(3000);
         events.Property(x => x.EventType).HasMaxLength(80); events.Property(x => x.SourceType).HasMaxLength(30);
         events.Property(x => x.SourceEventKey).HasMaxLength(100); events.Property(x => x.SourceRevisionKey).HasMaxLength(100);
         events.Property(x => x.RowVersion).IsRowVersion();

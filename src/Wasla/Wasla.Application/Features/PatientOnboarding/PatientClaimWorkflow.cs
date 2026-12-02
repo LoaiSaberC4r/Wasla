@@ -18,7 +18,7 @@ public sealed partial class PatientIdentityWorkflow
         var replay = await store.ClaimReplayAsync(proof.NormalizedEmail, command.IdempotencyKey!, ct);
         if (replay is not null) return replay.RequestFingerprint == fingerprint ? ClaimSubmitted(replay) : Conflict("PatientIdentity.IdempotencyKeyReused");
         if (proof.ConsumedOnUtc is not null) return Conflict("PatientOnboarding.TokenInvalidOrExpired");
-        if (!ValidProfile(p, Now)) return Invalid();
+        if (!ValidProfile(p, Now) || !PhoneNumberPolicy.TryOptional(p.PhoneNumber, out var nationalPhone, allowLandline: true)) return Invalid();
         if (Age(p.DateOfBirth, Now) < 16) return Result<object>.Fail(PatientIdentityErrors.Age("Patient.SelfRegistrationAgeRestricted"));
         var user = await store.UserByEmailAsync(proof.NormalizedEmail, ct);
         if (user is not null) return Conflict(user.UserType == UserType.Patient ? "Patient.AlreadyLinked" : "Identity.EmailOwnedByAnotherAccount");
@@ -35,7 +35,7 @@ public sealed partial class PatientIdentityWorkflow
         if (await store.OpenClaimAsync(proof.NormalizedEmail, target?.Id, null, ct)) return Conflict("PatientClaims.PendingAlreadyExists");
         if (!await SufficientSubmissionProofAsync(p, target?.Id, proof.NormalizedEmail, ct)) return Result<object>.Fail(PatientIdentityErrors.Proof);
         var claim = new PatientClaimRequest(Guid.NewGuid(), target?.Id, proof.NormalizedEmail, reference, p.NameAr, p.DateOfBirth,
-            p.Gender, p.PhoneNumber, proof.Id, command.IdempotencyKey!, fingerprint, Now);
+            p.Gender, nationalPhone, proof.Id, command.IdempotencyKey!, fingerprint, Now);
         data.Add(claim); await AddEvidenceAsync(claim, p, ct);
         History(claim, null, PatientClaimAction.Submitted, null);
         if (!ConsumeProof(proof, PatientOnboardingAction.Claim, fingerprint)) return Conflict("PatientOnboarding.TokenInvalidOrExpired");
@@ -191,8 +191,11 @@ public sealed partial class PatientIdentityWorkflow
             if (emailPatient is not null && emailPatient.Id != patient.Id) return Conflict("Patient.IdentityConflict");
             var role = await data.FindRoleByNameAsync(SystemRoleNames.Patient, ct); if (role is null) return Conflict("Identity.SecurityDataMissing");
             var name = await InternalUserNameAsync(ct); if (name is null) return Conflict("Identity.UserNameAlreadyExists");
-            var id = Guid.NewGuid(); user = ApplicationUser.Create(id, name, invitation.NormalizedEmail,
-                patient.PhoneNumber, await passwords.HashAsync(p.Password, ct), UserType.Patient, false, Now).Value;
+            var id = Guid.NewGuid();
+            var created = ApplicationUser.Create(id, name, invitation.NormalizedEmail,
+                PhoneNumberPolicy.Normalize(patient.PhoneNumber)?.National, await passwords.HashAsync(p.Password, ct), UserType.Patient, false, Now);
+            if (created.IsFailure) return Result<object>.Fail(created.Errors);
+            user = created.Value;
             var update = patient.UpdateProfile(patient.NameAr, patient.NameEn, patient.PhoneNumber, invitation.NormalizedEmail);
             if (update.IsFailure) return Invalid();
             data.Add(user); data.Add(new UserRole(Guid.NewGuid(), user.Id, role.Id));

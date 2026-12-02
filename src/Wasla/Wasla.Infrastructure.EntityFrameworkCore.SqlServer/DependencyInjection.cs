@@ -243,6 +243,7 @@ public static class DependencyInjection
         services.AddScoped<IReservationNoShowRuntimeReader, ReservationNoShowRuntimeReader>();
         services.AddScoped<WaslaSecuritySeeder>();
         services.AddScoped<ISubscriptionDataStore, SubscriptionDataStore>();
+        services.AddScoped<Wasla.Application.Features.Notifications.IWhatsAppSourceCapture, WhatsAppSourceCapture>();
         services.AddScoped<Persistence.Seeding.SubscriptionCatalogSeeder>();
         services.AddSingleton<Microsoft.Extensions.Options.IValidateOptions<Wasla.Application.Features.Subscriptions.SubscriptionCatalogOptions>, Wasla.Application.Features.Subscriptions.SubscriptionCatalogOptionsValidator>();
         services.AddOptions<Wasla.Application.Features.Subscriptions.SubscriptionCatalogOptions>()

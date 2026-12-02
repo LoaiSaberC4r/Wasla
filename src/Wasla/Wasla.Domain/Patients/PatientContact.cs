@@ -1,6 +1,7 @@
 using BuildingBlock.Domain.EntitiesHelper;
 using BuildingBlock.Domain.Primitive;
 using BuildingBlock.Domain.Results;
+using Wasla.Domain.Common;
 
 namespace Wasla.Domain.Patients;
 
@@ -52,7 +53,8 @@ public sealed class PatientContact : Entity<Guid>, IAuditableEntity, ISoftDelete
         var normalizedEmail = PatientIdentityEmail.Normalize(contactEmail);
         var normalizedAr = nameAr?.Trim() ?? string.Empty;
         var normalizedEn = string.IsNullOrWhiteSpace(nameEn) ? null : nameEn.Trim();
-        var normalizedPhone = phoneNumber?.Trim() ?? string.Empty;
+        if (!PhoneNumberPolicy.TryOptional(phoneNumber, out var normalizedPhone, allowLandline: true, existing: PhoneNumber) || normalizedPhone is null)
+            return Result.Fail(PatientErrors.InvalidContact);
         if (id == Guid.Empty || patientId == Guid.Empty || normalizedAr.Length is 0 or > 200 ||
             normalizedEn?.Length > 200 || normalizedPhone.Length is 0 or > 30 ||
             !PatientIdentityEmail.IsValid(normalizedEmail) || !Enum.IsDefined(relationshipType) || linkedPatientId == patientId)

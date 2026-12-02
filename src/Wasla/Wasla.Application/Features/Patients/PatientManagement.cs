@@ -336,6 +336,9 @@ internal sealed class UpdateMyPatientProfileCommandHandler(
 
         await identityStore.LockAsync(cancellationToken);
         var changedEmail = PatientIdentityEmail.Normalize(request.Email) != PatientIdentityEmail.Normalize(patient.Email);
+        var changedPhone = !PhoneNumberPolicy.Equivalent(request.PhoneNumber, patient.PhoneNumber);
+        var user = await dataStore.FindUserByIdAsync(currentUser.UserId!.Value, cancellationToken);
+        if (user is not { IsActive: true, UserType: UserType.Patient }) return Result<PatientProfileResponse>.Fail(PatientIdentityErrors.Denied);
         PatientOnboardingChallenge? emailProof = null;
         if (changedEmail)
         {
@@ -346,10 +349,12 @@ internal sealed class UpdateMyPatientProfileCommandHandler(
             var existing = await identityStore.PatientByEmailAsync(normalized, cancellationToken);
             if (existing is not null && existing.Id != patient.Id || await dataStore.EmailExistsAsync(normalized, currentUser.UserId, cancellationToken))
                 return Result<PatientProfileResponse>.Fail(PatientIdentityErrors.Conflict("Patient.IdentityConflict"));
-            var user = await dataStore.FindUserByIdAsync(currentUser.UserId!.Value, cancellationToken);
-            if (user is not { IsActive: true, UserType: UserType.Patient }) return Result<PatientProfileResponse>.Fail(PatientIdentityErrors.Denied);
-            user.UpdateContact(normalized, request.PhoneNumber);
         }
+        // Only an explicit change to this linked patient's own phone updates the account destination.
+        var accountPhone = changedPhone || PhoneNumberPolicy.Equivalent(user.PhoneNumber, request.PhoneNumber)
+            ? request.PhoneNumber : user.PhoneNumber;
+        var contact = user.UpdateContact(changedEmail ? PatientIdentityEmail.Normalize(request.Email)! : user.Email, accountPhone);
+        if (contact.IsFailure) return Result<PatientProfileResponse>.Fail(contact.Errors);
 
         string? newKey = null;
         try

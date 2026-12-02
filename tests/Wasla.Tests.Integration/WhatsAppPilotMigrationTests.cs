@@ -59,7 +59,8 @@ public sealed class WhatsAppPilotMigrationTests
             Assert.Equal(email.Status, (await db.EmailOutboxMessages.AsNoTracking().SingleAsync(m => m.Id == email.Id, ct)).Status);
             Assert.False((await db.NotificationPreferences.AsNoTracking().SingleAsync(p => p.Id == preference.Id, ct)).Enabled);
             Assert.Null(await db.ApplicationUsers.Where(u => u.Id == link.ApplicationUserId).Select(u => u.PhoneRevision).SingleAsync(ct));
-            Assert.Empty(await db.WhatsAppOutboxMessages.AsNoTracking().ToArrayAsync(ct));
+            // The pilot step predates the additional readiness and audit columns in the current model.
+            Assert.False(await db.WhatsAppOutboxMessages.AnyAsync(ct));
         });
     }
 }

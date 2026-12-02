@@ -2,6 +2,7 @@ using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using BuildingBlock.Application.Time;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -71,7 +72,7 @@ public sealed partial class NotificationDispatchProcessor(WaslaDbContext db, Not
                             where i.Id == id
                             select e).SingleAsync(ct);
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
-        await NotificationSourceLock.AcquireAsync(db, NotificationSourceLock.Resource(source.SourceType, source.SourceId), "Transaction", ct);
+        await NotificationSourceLock.AcquireAsync(db, NotificationSourceLock.Resource(source), "Transaction", ct);
         // The source lock can outlast a claim lease; verify ownership again after admission.
         var intent = await db.NotificationIntents.SingleAsync(i => i.Id == id, ct);
         if (intent.ProcessingToken != token || intent.Status != NotificationIntentStatus.Processing || intent.LeaseUntilUtc <= clock.UtcNow) return;
@@ -84,9 +85,7 @@ public sealed partial class NotificationDispatchProcessor(WaslaDbContext db, Not
         }
         else
         {
-            var recipients = await eligibility.ResolveAsync(source, ct);
-            var pilot = recipients.Count > 0 && NotificationPolicy.WhatsAppAllowed(source.EventType)
-                ? whatsAppConfiguration.Active(clock.UtcNow) : null;
+            var recipients = NotificationPolicy.WhatsAppOnly(source.EventType) ? [] : await eligibility.ResolveAsync(source, ct);
             foreach (var recipient in recipients)
             {
                 foreach (var channel in ExistingChannels)
@@ -129,10 +128,9 @@ public sealed partial class NotificationDispatchProcessor(WaslaDbContext db, Not
                     }
                     delivery.Queue(clock.UtcNow);
                 }
-                if (pilot is not null && WhatsAppDeliveryGuard.SourceAllowed(source, pilot))
-                    await QueueWhatsAppAsync(source, intent, recipient, pilot, ct);
             }
-            intent.Finish(NotificationIntentStatus.Dispatched, clock.UtcNow, recipients.Count == 0 ? "Recipient.NoneEligible" : null);
+            var whatsAppQueued = await TryQueueWhatsAppAsync(source, intent, ct);
+            intent.Finish(NotificationIntentStatus.Dispatched, clock.UtcNow, recipients.Count == 0 && !whatsAppQueued ? "Recipient.NoneEligible" : null);
         }
         await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
         var status = intent.Status.ToString();
@@ -148,22 +146,56 @@ public sealed partial class NotificationDispatchProcessor(WaslaDbContext db, Not
         Outcomes.Add(1, new KeyValuePair<string, object?>("status", status));
     }
 
-    private async Task QueueWhatsAppAsync(NotificationEvent source, NotificationIntent intent, NotificationRecipient recipient,
-        WhatsAppOptions pilot, CancellationToken ct)
+    private async Task<bool> TryQueueWhatsAppAsync(NotificationEvent source, NotificationIntent intent, CancellationToken ct)
     {
-        if (await whatsAppGuard.DestinationAsync(pilot, recipient, ct) is not { } destination) return;
-        var now = clock.UtcNow;
-        var delivery = new NotificationDelivery(source, intent, NotificationChannel.WhatsApp, recipient.LogicalKey, recipient.UserId, recipient.PatientId, now);
-        if (await db.NotificationDeliveries.AnyAsync(d => d.LogicalDeliveryKey == delivery.LogicalDeliveryKey, ct)) return;
+        if (!NotificationPolicy.WhatsAppAllowed(source.EventType)) return false;
+        WhatsAppOptions? pilot;
+        try { pilot = whatsAppConfiguration.Active(clock.UtcNow); }
+        catch (Exception ex) when (ex is IOException or TypeLoadException or TypeInitializationException or InvalidOperationException)
+        {
+            var failureType = ex.GetType().Name;
+            Outcome(logger, "WhatsAppUnavailable", failureType);
+            return false;
+        }
+        if (pilot is null || !WhatsAppDeliveryGuard.SourceAllowed(source, pilot) ||
+            await whatsAppGuard.SourceDenialAsync(source, intent, ct) is not null) return false;
+        var recipients = await whatsAppGuard.RecipientsAsync(source, ct);
+        if (recipients.Count == 0) return false;
+        var reactivated = source.EventType == "Doctor.Approved" &&
+            (await whatsAppGuard.CurrentDoctorHistoryAsync(source, ct))?.FromStatus == Wasla.Domain.Common.DoctorApprovalStatus.Suspended;
+        // Retain the pilot's persisted reservation template codes. The catalog maps their customer-facing identities.
+        var template = source.SourceType == "Reservation" ? source.EventType : WhatsAppTemplateCatalog.ForEvent(source.EventType, reactivated);
+        var data = await WhatsAppDataAsync(source, ct);
+        var queued = false;
+        foreach (var recipient in recipients)
+        {
+            if (await whatsAppGuard.DestinationAsync(source, pilot, recipient, ct) is not { } destination) continue;
+            var now = clock.UtcNow;
+            var delivery = new NotificationDelivery(source, intent, NotificationChannel.WhatsApp, recipient.LogicalKey, recipient.UserId,
+                recipient.PatientId == Guid.Empty ? null : recipient.PatientId, now, template);
+            if (await db.NotificationDeliveries.AnyAsync(d => d.LogicalDeliveryKey == delivery.LogicalDeliveryKey, ct)) continue;
+            var language = await db.NotificationPreferences.AsNoTracking().Where(p => p.ApplicationUserId == recipient.UserId)
+                .OrderByDescending(p => p.UpdatedAtUtc).ThenBy(p => p.Category).ThenBy(p => p.Channel)
+                .Select(p => p.PreferredLanguage).FirstOrDefaultAsync(ct);
+            try { whatsAppOutbox.Queue(delivery, destination.Phone, destination.Revision, NotificationPolicy.Language(language), data, now); }
+            catch (ArgumentException) { Outcome(logger, "WhatsAppUnavailable", "WhatsApp.TemplateUnavailable"); continue; }
+            db.NotificationDeliveries.Add(delivery);
+            delivery.Queue(now);
+            queued = true;
+        }
+        return queued;
+    }
 
-        var reservation = await db.Reservations.AsNoTracking().SingleAsync(r => r.Id == source.SourceId, ct);
-        var language = await db.NotificationPreferences.AsNoTracking().Where(p => p.ApplicationUserId == recipient.UserId)
-            .OrderByDescending(p => p.UpdatedAtUtc).ThenBy(p => p.Category).ThenBy(p => p.Channel)
-            .Select(p => p.PreferredLanguage).FirstOrDefaultAsync(ct);
-        db.NotificationDeliveries.Add(delivery);
-        whatsAppOutbox.Queue(delivery, destination.Phone, destination.Revision, NotificationPolicy.Language(language),
-            reservation.ReservationReference, reservation.ScheduledLocalDateTime, now);
-        delivery.Queue(now);
+    private async Task<WhatsAppTemplateData> WhatsAppDataAsync(NotificationEvent source, CancellationToken ct)
+    {
+        if (source.SourceType == "Reservation")
+        {
+            var reservation = await db.Reservations.AsNoTracking().SingleAsync(r => r.Id == source.SourceId, ct);
+            return new WhatsAppReservationData(reservation.ReservationReference, reservation.ScheduledLocalDateTime);
+        }
+        if (source.SourceType == "Subscription" && source.WhatsAppPresentation is { } snapshot &&
+            JsonSerializer.Deserialize<WhatsAppSubscriptionData>(snapshot) is { } data) return data;
+        return new WhatsAppGenericData();
     }
 
     private static EmailTemplateModel SelectEmailModel(string code, int version, Reservation? reservation)

@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <PackageReference Include="libphonenumber-csharp" />
     <ProjectReference Include="../../BuildingBlock/BuildingBlock.Domain/BuildingBlock.Domain.csproj" />
   </ItemGroup>
 </Project>

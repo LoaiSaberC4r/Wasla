@@ -3,7 +3,7 @@ namespace Wasla.Domain.Notifications;
 public enum NotificationCategory { SecurityCritical = 1, AccountGovernance, BookingTransactional, AppointmentReminder, ClinicalAvailability, DoctorOperational }
 public enum NotificationChannel { Email = 1, InApp = 2, WhatsApp = 3 }
 public enum NotificationIntentStatus { Scheduled = 1, Processing, Dispatched, Cancelled, Skipped, Failed }
-public enum NotificationDeliveryStatus { Pending = 1, Queued, Sent, Failed, Suppressed, ProviderAccepted, Unknown, Processing }
+public enum NotificationDeliveryStatus { Pending = 1, Queued, Sent, Failed, Suppressed, ProviderAccepted, Unknown, Processing, Deferred }
 public enum NotificationDataClassification { Operational = 1, Clinical }
 
 public static class NotificationPolicy
@@ -26,11 +26,17 @@ public static class NotificationPolicy
     public static bool EmailAllowed(string eventType) => eventType is "Reservation.Created" or "Reservation.Rescheduled" or
         "Reservation.Cancelled" or "Reservation.RestoredFromNoShow" or "Appointment.ReminderDue" || Clinical(eventType);
     public static bool WhatsAppAllowed(string eventType) => eventType is "Reservation.Created" or "Reservation.Rescheduled" or
-        "Reservation.Cancelled" or "Reservation.RestoredFromNoShow" or "Appointment.ReminderDue";
+        "Reservation.Cancelled" or "Reservation.RestoredFromNoShow" or "Appointment.ReminderDue" or
+        "Doctor.Approved" or "Doctor.Rejected" or "Doctor.Suspended" || Clinical(eventType) || WhatsAppOnly(eventType);
+    public static bool WhatsAppOnly(string eventType) => eventType is "Doctor.RegistrationReceived" or
+        "Doctor.SpecializationChangesRequested" or "Patient.IdentityClaimUpdate" or "Family.RelationshipApproved" or
+        "Family.RelationshipRejected" or "Family.RelationshipChangesRequested" or "Reception.AccountCreated" or
+        "Subscription.TrialStarted" or "Subscription.TrialReminder" or "Subscription.TrialExpired" or
+        "Subscription.TrialExtended" or "Subscription.PaidActivated" or "Subscription.PaidReminder" or "Subscription.Expired";
     public static bool Clinical(string eventType) => eventType is "Prescription.Available" or "Lab.RequestAvailable" or
         "Radiology.RequestAvailable" or "Lab.OfficialResultAvailable" or "Radiology.OfficialResultAvailable" or
         "DiagnosticResult.Corrected" or "DiagnosticResult.Voided";
-    public static bool KnownEvent(string eventType) => EmailAllowed(eventType) || eventType is "Reservation.Expired" or
+    public static bool KnownEvent(string eventType) => WhatsAppAllowed(eventType) || eventType is "Reservation.Expired" or
         "Reservation.MarkedNoShow" or "Patient.CheckedIn" or "Doctor.NewBooking" or "Doctor.BookingCancelled" or
         "Doctor.Approved" or "Doctor.Rejected" or "Doctor.Suspended";
 }
@@ -39,21 +45,24 @@ public sealed class NotificationEvent
 {
     private NotificationEvent() { }
     public NotificationEvent(string eventType, string sourceType, Guid sourceId, string sourceEventKey, string revision,
-        Guid? patientId, Guid? doctorId, Guid? practiceId, Guid? targetUser, DateTime now, bool legacyEmailOwned = false)
+        Guid? patientId, Guid? doctorId, Guid? practiceId, Guid? targetUser, DateTime now, bool legacyEmailOwned = false,
+        string? whatsAppPresentation = null)
     {
         if (!NotificationPolicy.KnownEvent(eventType) || sourceId == Guid.Empty || string.IsNullOrWhiteSpace(sourceEventKey) ||
             sourceEventKey.Length > 100 || revision.Length > 100 || now.Kind != DateTimeKind.Utc ||
-            sourceType is not ("Reservation" or "Doctor" or "Prescription" or "LabRequest" or "RadiologyRequest" or "LabResult" or "RadiologyResult"))
+            sourceType is not ("Reservation" or "Doctor" or "Prescription" or "LabRequest" or "RadiologyRequest" or "LabResult" or "RadiologyResult" or
+                "DoctorSpecialization" or "PatientClaim" or "FamilyRelationship" or "Reception" or "Subscription"))
             throw new ArgumentException("Invalid notification identity.");
         Id = Guid.NewGuid(); EventType = eventType; SourceType = sourceType; SourceId = sourceId; SourceEventKey = sourceEventKey;
         SourceRevisionKey = revision; PatientId = patientId; DoctorId = doctorId; DoctorPracticeId = practiceId;
         TargetApplicationUserId = targetUser; OccurredAtUtc = CreatedAtUtc = now; LegacyEmailOwned = legacyEmailOwned;
+        WhatsAppPresentation = whatsAppPresentation;
         DataClassification = NotificationPolicy.Clinical(eventType) ? NotificationDataClassification.Clinical : NotificationDataClassification.Operational;
         SourceVersionId = DataClassification == NotificationDataClassification.Clinical && Guid.TryParse(revision, out var version) ? version : null;
         Category = DataClassification == NotificationDataClassification.Clinical ? NotificationCategory.ClinicalAvailability :
             eventType == "Appointment.ReminderDue" ? NotificationCategory.AppointmentReminder :
             eventType is "Doctor.NewBooking" or "Doctor.BookingCancelled" ? NotificationCategory.DoctorOperational :
-            sourceType == "Doctor" ? NotificationCategory.AccountGovernance : NotificationCategory.BookingTransactional;
+            sourceType == "Doctor" || NotificationPolicy.WhatsAppOnly(eventType) ? NotificationCategory.AccountGovernance : NotificationCategory.BookingTransactional;
         IdempotencyKey = $"{eventType}:{sourceType}:{sourceId:N}:{sourceEventKey}";
     }
     public Guid Id { get; private set; }
@@ -72,6 +81,7 @@ public sealed class NotificationEvent
     public DateTime OccurredAtUtc { get; private set; }
     public DateTime CreatedAtUtc { get; private set; }
     public bool LegacyEmailOwned { get; private set; }
+    public string? WhatsAppPresentation { get; private set; }
     public string IdempotencyKey { get; private set; } = "";
     public byte[] RowVersion { get; private set; } = [];
 }
@@ -116,12 +126,12 @@ public sealed class NotificationDelivery
 {
     private NotificationDelivery() { }
     public NotificationDelivery(NotificationEvent source, NotificationIntent intent, NotificationChannel channel, string recipientKey,
-        Guid? userId, Guid? patientId, DateTime now)
+        Guid? userId, Guid? patientId, DateTime now, string? templateCode = null)
     {
         if (string.IsNullOrWhiteSpace(recipientKey) || recipientKey.Length > 100 || !Enum.IsDefined(channel)) throw new ArgumentException("Invalid delivery recipient.");
         Id = Guid.NewGuid(); NotificationEventId = source.Id; NotificationIntentId = intent.Id; Channel = channel;
         RecipientLogicalKey = recipientKey; RecipientApplicationUserId = userId; RecipientPatientId = patientId;
-        TemplateCode = source.EventType; TemplateVersion = NotificationPolicy.TemplateVersion;
+        TemplateCode = templateCode ?? source.EventType; TemplateVersion = NotificationPolicy.TemplateVersion;
         LogicalDeliveryKey = $"{source.IdempotencyKey}:{recipientKey}:{channel}"; CreatedAtUtc = now;
     }
     public Guid Id { get; private set; }
