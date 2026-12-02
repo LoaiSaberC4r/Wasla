@@ -214,6 +214,11 @@ public sealed class DoctorOnboardingApiTests
                 testToken);
             Assert.Contains("برجاء مراجعة &lt;التخصص&gt; الأساسي.", outbox.HtmlBody, StringComparison.Ordinal);
             Assert.DoesNotContain(modificationMessage, outbox.HtmlBody, StringComparison.Ordinal);
+            var history = await db.DoctorSpecializationRequestHistories.Where(h => h.DoctorSpecializationRequestId == requestId && h.RevisionNumber == 2)
+                .SingleAsync(h => h.Action == Wasla.Domain.Doctors.DoctorSpecializationRequestAction.ModificationRequested, testToken);
+            var source = await db.NotificationEvents.SingleAsync(e => e.SourceId == requestId && e.EventType == "Doctor.SpecializationChangesRequested", testToken);
+            Assert.Equal(history.Id.ToString("N"), source.SourceRevisionKey);
+            Assert.Equal(doctorId, source.DoctorId);
         }
 
         var open = await doctorClient.GetFromJsonAsync<JsonElement>(

@@ -106,6 +106,7 @@ internal sealed class PatientConfiguration : IWriteEntityConfiguration<Patient>
         builder.HasIndex("NormalizedSearchNameEn", nameof(Patient.DateOfBirth));
         builder.Property(patient => patient.Gender).HasConversion<int>().IsRequired();
         builder.Property(patient => patient.PhoneNumber).HasMaxLength(30);
+        PhoneSearchColumn.Configure(builder);
         builder.Property(patient => patient.Email).HasMaxLength(200);
         builder.Property<string>("NormalizedEmail").HasMaxLength(200).HasComputedColumnSql("LOWER(LTRIM(RTRIM([Email])))", stored: true);
         // SQL Server forbids computed columns in a filtered predicate; Email null iff NormalizedEmail null.
@@ -144,6 +145,7 @@ internal sealed class PatientContactConfiguration : IWriteEntityConfiguration<Pa
         builder.Property(item => item.NameAr).HasMaxLength(200).IsRequired();
         builder.Property(item => item.NameEn).HasMaxLength(200);
         builder.Property(item => item.PhoneNumber).HasMaxLength(30).IsRequired();
+        PhoneSearchColumn.Configure(builder);
         builder.Property(item => item.ContactEmail).HasMaxLength(200);
         builder.Property(item => item.RelationshipType).HasConversion<int>().IsRequired();
         builder.Property(item => item.IsPrimary).IsRequired();
@@ -152,5 +154,17 @@ internal sealed class PatientContactConfiguration : IWriteEntityConfiguration<Pa
         builder.HasIndex(item => item.LinkedPatientId).HasDatabaseName("IX_PatientContacts_LinkedPatientId");
         builder.HasOne<Patient>().WithMany().HasForeignKey(item => item.PatientId).OnDelete(DeleteBehavior.Restrict);
         builder.HasOne<Patient>().WithMany().HasForeignKey(item => item.LinkedPatientId).OnDelete(DeleteBehavior.Restrict);
+    }
+}
+
+internal static class PhoneSearchColumn
+{
+    public const string Name = "PhoneSearchValue";
+
+    public static void Configure<T>(EntityTypeBuilder<T> builder) where T : class
+    {
+        builder.Property<string>(Name).HasMaxLength(30).HasComputedColumnSql(
+            "CAST(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE([PhoneNumber], ' ', ''), '.', ''), '-', ''), '(', ''), ')', '') AS nvarchar(30))", stored: true);
+        builder.HasIndex(Name);
     }
 }

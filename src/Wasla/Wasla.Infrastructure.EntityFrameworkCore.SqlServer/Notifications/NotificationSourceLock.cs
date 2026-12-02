@@ -1,6 +1,7 @@
 using System.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using Wasla.Domain.Notifications;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Notifications;
@@ -8,6 +9,8 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Notifications;
 internal static class NotificationSourceLock
 {
     internal static string Resource(string sourceType, Guid sourceId) => $"Wasla:Notification:{sourceType}:{sourceId:N}";
+    internal static string Resource(NotificationEvent source) => source.SourceType == "Subscription" && source.DoctorId is { } doctor
+        ? $"Wasla:Subscription:Doctor:{doctor:N}" : Resource(source.SourceType, source.SourceId);
     internal static async Task AcquireAsync(WaslaDbContext db, string resource, string owner, CancellationToken ct)
     {
         if (!db.Database.IsSqlServer()) return;

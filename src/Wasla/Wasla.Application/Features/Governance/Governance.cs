@@ -267,7 +267,8 @@ internal sealed class UpdateSuperAdminCommandHandler(
             return Result<SuperAdminResponse>.Fail(update.Errors);
         }
 
-        record.User.UpdateContact(request.Email, request.PhoneNumber);
+        var contact = record.User.UpdateContact(request.Email, request.PhoneNumber);
+        if (contact.IsFailure) return Result<SuperAdminResponse>.Fail(contact.Errors);
         await dataStore.SaveChangesAsync(cancellationToken);
         return Result<SuperAdminResponse>.Ok(SuperAdminMapper.Map(record));
     }

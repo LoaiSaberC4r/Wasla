@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Wasla.Application.Email;
 using Wasla.Application.Features.Notifications;
 using Wasla.Domain.Notifications;
 using Wasla.Domain.Clinical;
@@ -52,6 +53,10 @@ public sealed class Phase17ClinicalNotificationTests
         using var reception = await app.ClientAsync("reception"); using var patient = await app.ClientAsync("patient");
         var gates = app.Services.GetRequiredService<IOptions<NotificationPrivacyOptions>>().Value;
         gates.ClinicalInAppReleaseApproved = true;
+        var whatsapp = await WhatsAppReservationPilotTests.ConfigurePilotAsync(app);
+        whatsapp.Pilot.ExpandedActivatedAtUtc = app.Clock.UtcNow;
+        var approvedPatient = Assert.Single(whatsapp.Pilot.Allowlist);
+        approvedPatient.ClinicalConsentGranted = true;
         await app.WithDbAsync(async db => { var link = await db.PatientAccountLinks.SingleAsync(l => l.PatientId == app.PatientId); await TrustEmailAsync(db, link.ApplicationUserId, app.Clock.UtcNow); await db.SaveChangesAsync(); });
         var ticket = await app.StartAsync(doctor, await app.WalkInAsync(reception)); var encounter = ticket.GetProperty("medicalEncounterId").GetGuid();
         var request = await AddAsync(app, doctor, encounter, kind, "PRIVATE_TEST_NAME"); var requestId = request.GetProperty("requestId").GetGuid();
@@ -64,7 +69,10 @@ public sealed class Phase17ClinicalNotificationTests
             Assert.Equal(kind == "lab" ? "Lab.RequestAvailable" : "Radiology.RequestAvailable", e.EventType);
             Assert.True(await db.NotificationDeliveries.AnyAsync(d => d.NotificationEventId == e.Id && d.Channel == NotificationChannel.Email && d.Status == NotificationDeliveryStatus.Suppressed));
             Assert.True(await db.UserNotifications.AnyAsync(n => n.EventType == e.EventType));
+            Assert.False(await db.NotificationDeliveries.AnyAsync(d => d.NotificationEventId == e.Id && d.Channel == NotificationChannel.WhatsApp));
         });
+        whatsapp.Privacy.ClinicalReleaseApproved = true;
+        approvedPatient.ClinicalConsentGranted = false;
         var preferences = await GetAsync(patient, "/api/v1/notifications/me/preferences");
         using (var updated = await patient.PutAsJsonAsync("/api/v1/notifications/me/preferences", new { preferredLanguage = "ar", preferences = new[] { new { category = "ClinicalAvailability", channel = "Email", enabled = true } }, rowVersion = preferences.GetProperty("rowVersion").GetString() }, TestContext.Current.CancellationToken)) Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
         var itemIds = request.GetProperty("items").EnumerateArray().Select(i => i.GetProperty("itemId").GetGuid()).ToArray();
@@ -89,8 +97,10 @@ public sealed class Phase17ClinicalNotificationTests
             var e = await db.NotificationEvents.SingleAsync(e => e.EventType == (kind == "lab" ? "Lab.OfficialResultAvailable" : "Radiology.OfficialResultAvailable"));
             Assert.True(await db.NotificationDeliveries.AnyAsync(d => d.NotificationEventId == e.Id && d.SafeFailureCode == "Clinical.EmailReleaseRequired"));
             Assert.All(await db.NotificationDeliveries.Where(d => d.NotificationEventId == e.Id).ToArrayAsync(), d => Assert.Equal(app.PatientId, d.RecipientPatientId));
+            Assert.False(await db.NotificationDeliveries.AnyAsync(d => d.NotificationEventId == e.Id && d.Channel == NotificationChannel.WhatsApp));
         });
         gates.ClinicalEmailReleaseApproved = true;
+        approvedPatient.ClinicalConsentGranted = true;
         var result = official.GetProperty("result"); var resultId = result.GetProperty("resultId").GetGuid();
         var corrected = await OkAsync(await UploadAsync(doctor, Url(kind, $"-results/{resultId}/corrections"), kind, itemIds, result.GetProperty("rowVersion").GetString(), "PRIVATE_CORRECTION_REASON"));
         await DispatchAsync(app);
@@ -104,6 +114,14 @@ public sealed class Phase17ClinicalNotificationTests
             Assert.NotEmpty(messages);
             Assert.All(messages, m => { Assert.DoesNotContain("PRIVATE_", m.HtmlBody, StringComparison.Ordinal); Assert.DoesNotContain("Attachments", m.HtmlBody, StringComparison.Ordinal); });
             Assert.All(await db.UserNotifications.Where(n => n.Category == NotificationCategory.ClinicalAvailability).ToArrayAsync(), n => { Assert.Equal("MedicalRecord", n.TargetResourceType); Assert.Null(n.TargetResourceKey); });
+            var whatsappRows = await db.WhatsAppOutboxMessages.Where(m => m.TemplateCode == EmailTemplateKeys.MedicalUpdateAvailable).ToArrayAsync();
+            Assert.Equal(2, whatsappRows.Length);
+            Assert.All(whatsappRows, m =>
+            {
+                Assert.Equal("+201012345678", m.PhoneNumber);
+                Assert.DoesNotContain("PRIVATE_", m.MessageText, StringComparison.Ordinal);
+                Assert.DoesNotContain(resultId.ToString(), m.MessageText, StringComparison.OrdinalIgnoreCase);
+            });
         });
         var inbox = await GetAsync(patient, "/api/v1/notifications/mine");
         Assert.DoesNotContain("PRIVATE_", inbox.GetRawText(), StringComparison.Ordinal);
@@ -117,6 +135,10 @@ public sealed class Phase17ClinicalNotificationTests
         using var manager = await app.ClientAsync("catalog-manager"); using var doctor = await app.ClientAsync("doctor"); using var reception = await app.ClientAsync("reception");
         using var patient = await app.ClientAsync("patient"); using var other = await app.ClientAsync("other-patient");
         app.Services.GetRequiredService<IOptions<NotificationPrivacyOptions>>().Value.ClinicalInAppReleaseApproved = true;
+        var whatsapp = await WhatsAppReservationPilotTests.ConfigurePilotAsync(app);
+        whatsapp.Pilot.ExpandedActivatedAtUtc = app.Clock.UtcNow;
+        whatsapp.Privacy.ClinicalReleaseApproved = true;
+        Assert.Single(whatsapp.Pilot.Allowlist).ClinicalConsentGranted = true;
         var drug = await Phase14MedicationApiTests.CatalogDrugAsync(manager);
         var ticket = await app.StartAsync(doctor, await app.WalkInAsync(reception)); var encounterId = ticket.GetProperty("medicalEncounterId").GetGuid();
         var prescription = await Phase14MedicationApiTests.AddAsync(doctor, app.EncounterUrl(encounterId) + "/prescription/items", Phase14MedicationApiTests.CompleteItem(drugId: drug.GetProperty("drugCatalogId").GetGuid()));
@@ -128,6 +150,16 @@ public sealed class Phase17ClinicalNotificationTests
         await OkAsync(await PostAsync(doctor, app.TicketUrl(ticket.GetProperty("ticketId").GetGuid()) + "/complete", new { visibility = "Hidden", ticketRowVersion = ticket.GetProperty("rowVersion").GetString(), encounterRowVersion = encounter.GetProperty("rowVersion").GetString(), prescriptionRowVersion = prescription.GetProperty("rowVersion").GetString() }));
         await DispatchAsync(app);
         var inbox = await GetAsync(patient, "/api/v1/notifications/mine"); Assert.Contains("Prescription.Available", inbox.GetRawText(), StringComparison.Ordinal);
+        await app.WithDbAsync(async db =>
+        {
+            var source = await db.NotificationEvents.SingleAsync(e => e.SourceId == id && e.EventType == "Prescription.Available");
+            var delivery = await db.NotificationDeliveries.SingleAsync(d => d.NotificationEventId == source.Id && d.Channel == NotificationChannel.WhatsApp);
+            var message = await db.WhatsAppOutboxMessages.SingleAsync(m => m.NotificationDeliveryId == delivery.Id);
+            Assert.Equal(app.PatientId, delivery.RecipientPatientId);
+            Assert.Equal(EmailTemplateKeys.MedicalUpdateAvailable, message.TemplateCode);
+            Assert.DoesNotContain("PRIVATE_CLINICAL_NOTES", message.MessageText, StringComparison.Ordinal);
+            Assert.DoesNotContain(id.ToString(), message.MessageText, StringComparison.OrdinalIgnoreCase);
+        });
         Assert.DoesNotContain("PRIVATE_CLINICAL_NOTES", inbox.GetRawText(), StringComparison.Ordinal);
         Assert.DoesNotContain(id.ToString(), inbox.GetRawText(), StringComparison.OrdinalIgnoreCase);
         using var denied = await other.GetAsync($"/api/v1/prescriptions/mine/{id}", TestContext.Current.CancellationToken); Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);

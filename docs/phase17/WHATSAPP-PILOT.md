@@ -1,5 +1,7 @@
 # WhatsApp reservation notification pilot
 
+This page records the original reservation pilot. The expanded workflow, shared phone policy and current operator procedures are in the [transactional WhatsApp integration guide](WHATSAPP-FULL-INTEGRATION.md).
+
 ## Repository
 
 The implementation branch is `feature/whatsapp-reservation-notifications`, based on `main` at `365dd3657720c6b292705a5d1a9130819dff401c`. The fetched GitHub branch matched the reviewed commit. There were no intervening changes. The Phase 17 event matrix, reminder delivery window, Email ownership rules, and family operational authority addenda govern the existing reservation behavior.

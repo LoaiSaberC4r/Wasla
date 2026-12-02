@@ -7,6 +7,7 @@ using BuildingBlock.Domain.Results;
 using FluentValidation;
 using Wasla.Application.Email;
 using Wasla.Application.Features.Doctors;
+using Wasla.Application.Features.Notifications;
 using Wasla.Application.Features.Subscriptions;
 using Wasla.Application.Persistence;
 using Wasla.Domain.Common;
@@ -213,7 +214,7 @@ internal sealed class CreateDoctorReceptionCommandHandler(
     IDateTimeProvider clock,
     IEmailNotificationFactory emailFactory,
     IEmailOutbox emailOutbox,
-    ISubscriptionDataStore subscriptionStore, ISubscriptionPermissionGuard guard)
+    ISubscriptionDataStore subscriptionStore, ISubscriptionPermissionGuard guard, IWhatsAppSourceCapture whatsapp)
     : ICommandHandler<CreateDoctorReceptionCommand, ReceptionResponse>
 {
     public async Task<Result<ReceptionResponse>> Handle(
@@ -305,6 +306,7 @@ internal sealed class CreateDoctorReceptionCommandHandler(
                 email.Subject,
                 email.HtmlBody,
                 email.TextBody), cancellationToken);
+            await whatsapp.ReceptionCreatedAsync(reception.Value, clock.UtcNow, cancellationToken);
         }
 
         await dataStore.SaveChangesAsync(cancellationToken);

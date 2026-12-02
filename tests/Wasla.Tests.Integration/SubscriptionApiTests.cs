@@ -6,6 +6,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Wasla.Application.Features.Subscriptions;
+using Wasla.Application.Email;
+using Wasla.Application.Features.Notifications;
 using Wasla.Domain.Common;
 using Wasla.Domain.Subscriptions;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
@@ -44,6 +46,21 @@ public sealed class SubscriptionApiTests
     public async Task Pending_payment_activation_is_exact_cash_only_idempotent_and_preserves_snapshot(bool sql)
     {
         await using var app = await Phase13ApiFixture.CreateAsync(sql); var id = await SubscriptionTestData.ReplaceAsync(app, activate: false);
+        var whatsapp = await WhatsAppReservationPilotTests.ConfigurePilotAsync(app);
+        whatsapp.Pilot.ExpandedActivatedAtUtc = app.Clock.UtcNow;
+        var doctorBinding = new WhatsAppPilotEntry
+        {
+            ApplicationUserId = app.DoctorUserId, DoctorId = app.DoctorId, PhoneNumber = "01512345678",
+            OwnershipVerified = true, ConsentGranted = true
+        };
+        await app.WithDbAsync(async db =>
+        {
+            var user = await db.ApplicationUsers.SingleAsync(u => u.Id == app.DoctorUserId, TestContext.Current.CancellationToken);
+            Assert.True(user.UpdateContact(user.Email, doctorBinding.PhoneNumber).IsSuccess);
+            doctorBinding.PhoneRevision = user.PhoneRevision;
+            await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        });
+        whatsapp.Pilot.Allowlist = [doctorBinding];
         using var admin = await app.ClientAsync("root"); using var doctor = await app.ClientAsync("doctor");
         var pending = await GetAsync(admin, "/api/v1/admin/subscriptions/" + id); var row = pending.GetProperty("rowVersion").GetString();
         await using (var scope = app.Services.CreateAsyncScope())
@@ -61,6 +78,7 @@ public sealed class SubscriptionApiTests
         var key = Guid.NewGuid().ToString(); var body = new { rowVersion = row, paymentMethod = "Cash", amountReceived = 499 };
         using var activated = await PostAsync(admin, $"/api/v1/admin/subscriptions/{id}/activate", body, key); Assert.Equal(HttpStatusCode.OK, activated.StatusCode);
         using var replay = await PostAsync(admin, $"/api/v1/admin/subscriptions/{id}/activate", body, key); Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
+        await Phase17NotificationFixture.DispatchAsync(app);
         await app.WithDbAsync(async db =>
         {
             var s = await db.DoctorSubscriptions.SingleAsync(s => s.Id == id); Assert.Equal(SubscriptionStatus.Active, s.Status);
@@ -68,6 +86,13 @@ public sealed class SubscriptionApiTests
             Assert.Equal(app.Clock.UtcNow, s.StartsAtUtc); Assert.Equal(app.Clock.UtcNow.AddMonths(1), s.EndsAtUtc);
             Assert.Single(await db.SubscriptionPayments.Where(p => p.SubscriptionId == id).ToArrayAsync());
             Assert.Single(await db.EmailOutboxMessages.Where(e => e.IdempotencyKey == "subscription-activated:" + id).ToArrayAsync());
+            var source = Assert.Single(await db.NotificationEvents.Where(e => e.SourceId == id && e.EventType == EmailTemplateKeys.PaidSubscriptionActivated).ToArrayAsync());
+            Assert.Equal("subscription-activated:" + id, source.SourceEventKey);
+            var delivery = Assert.Single(await db.NotificationDeliveries.Where(d => d.NotificationEventId == source.Id).ToArrayAsync());
+            Assert.Equal(app.DoctorUserId, delivery.RecipientApplicationUserId);
+            var message = Assert.Single(await db.WhatsAppOutboxMessages.Where(m => m.NotificationDeliveryId == delivery.Id).ToArrayAsync());
+            Assert.Equal("+201512345678", message.PhoneNumber);
+            Assert.DoesNotContain(id.ToString(), message.MessageText, StringComparison.OrdinalIgnoreCase);
         });
     }
     [Theory][InlineData(false)][InlineData(true)]
@@ -85,10 +110,18 @@ public sealed class SubscriptionApiTests
             Assert.Equal(3, await db.SubscriptionReminderSchedules.CountAsync(r => r.SubscriptionId == id && r.Status == SubscriptionReminderStatus.Cancelled));
             Assert.Equal(4, await db.SubscriptionReminderSchedules.CountAsync(r => r.SubscriptionId == id && r.TrialRevision == 1));
             Assert.Empty(await db.SubscriptionPayments.Where(p => p.SubscriptionId == id).ToArrayAsync());
+            var reminder = Assert.Single(await db.NotificationEvents.Where(e => e.SourceId == id && e.EventType == EmailTemplateKeys.TrialReminder).ToArrayAsync());
+            var extension = Assert.Single(await db.NotificationEvents.Where(e => e.SourceId == id && e.EventType == EmailTemplateKeys.TrialExtended).ToArrayAsync());
+            Assert.NotEqual(reminder.SourceRevisionKey, extension.SourceRevisionKey);
         });
         app.Clock.UtcNow = started.AddDays(25); await Process(app, id); await Process(app, id);
         await app.WithDbAsync(async db =>
-        { Assert.Equal(SubscriptionStatus.Expired, (await db.DoctorSubscriptions.SingleAsync(s => s.Id == id)).Status); Assert.Single(await db.SubscriptionHistories.Where(h => h.SubscriptionId == id && h.EventType == "Expired").ToArrayAsync()); });
+        {
+            Assert.Equal(SubscriptionStatus.Expired, (await db.DoctorSubscriptions.SingleAsync(s => s.Id == id)).Status);
+            Assert.Single(await db.SubscriptionHistories.Where(h => h.SubscriptionId == id && h.EventType == "Expired").ToArrayAsync());
+            var expiry = Assert.Single(await db.NotificationEvents.Where(e => e.SourceId == id && e.EventType == EmailTemplateKeys.TrialExpired).ToArrayAsync());
+            Assert.EndsWith(":1:D0", expiry.SourceEventKey, StringComparison.Ordinal);
+        });
     }
     [Theory][InlineData(false)][InlineData(true)]
     public async Task Upgrade_is_server_priced_and_keeps_period_end_then_renewal_schedules_next_paid_period(bool sql)
@@ -109,13 +142,19 @@ public sealed class SubscriptionApiTests
         Assert.Equal("Scheduled", next.GetProperty("status").GetString()); Assert.Equal(upgraded.GetProperty("subscription").GetProperty("endsAtUtc").GetDateTime(), next.GetProperty("startsAtUtc").GetDateTime());
         var nextId = next.GetProperty("id").GetGuid();
         var activationKey = "subscription-activated:" + nextId;
-        await app.WithDbAsync(async db => Assert.False(await db.EmailOutboxMessages.AnyAsync(e => e.IdempotencyKey == activationKey)));
+        await app.WithDbAsync(async db =>
+        {
+            Assert.False(await db.EmailOutboxMessages.AnyAsync(e => e.IdempotencyKey == activationKey));
+            Assert.False(await db.NotificationEvents.AnyAsync(e => e.SourceId == nextId && e.EventType == EmailTemplateKeys.PaidSubscriptionActivated));
+        });
         app.Clock.UtcNow = next.GetProperty("startsAtUtc").GetDateTime(); await Process(app, nextId);
         await app.WithDbAsync(async db =>
         {
             Assert.Equal(1, await db.DoctorSubscriptions.CountAsync(s => s.DoctorId == app.DoctorId && s.Status == SubscriptionStatus.Active));
             var activated = Assert.Single(await db.EmailOutboxMessages.Where(e => e.IdempotencyKey == activationKey).ToArrayAsync());
             Assert.Contains("Subscription Activated", activated.Subject, StringComparison.Ordinal);
+            var source = Assert.Single(await db.NotificationEvents.Where(e => e.SourceId == nextId && e.EventType == EmailTemplateKeys.PaidSubscriptionActivated).ToArrayAsync());
+            Assert.Equal(activationKey, source.SourceEventKey);
         });
         await Process(app, nextId);
         await app.WithDbAsync(async db => Assert.Equal(1, await db.EmailOutboxMessages.CountAsync(e => e.IdempotencyKey == activationKey)));

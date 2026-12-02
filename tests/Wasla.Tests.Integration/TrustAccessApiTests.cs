@@ -13,6 +13,7 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Wasla.Domain.Common;
 using Wasla.Domain.Security;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
@@ -45,6 +46,7 @@ public sealed class TrustAccessApiTests
             Assert.StartsWith($"Doctors/{doctorId}/", storedDoctor.PersonalIdFrontMediaKey, StringComparison.Ordinal);
             Assert.False(Path.IsPathRooted(storedDoctor.PersonalIdFrontMediaKey));
         }
+        await AssertDoctorSourceAsync(factory, doctorId, "Doctor.RegistrationReceived", null, DoctorApprovalStatus.Pending, testToken);
 
         var privateStaticAttempt = await anonymous.GetAsync(
             $"/App_Data/Media/Doctors/{doctorId}/Verification/PersonalIdentity/Front/file.png",
@@ -89,6 +91,7 @@ public sealed class TrustAccessApiTests
         Assert.Equal(HttpStatusCode.OK, approved.StatusCode);
         var approvedJson = await ReadJsonAsync(approved, testToken);
         Assert.Equal("Approved", approvedJson.GetProperty("approvalStatus").GetString());
+        await AssertDoctorSourceAsync(factory, doctorId, "Doctor.Approved", DoctorApprovalStatus.Pending, DoctorApprovalStatus.Approved, testToken);
         var staleSuspend = await rootClient.PostAsJsonAsync(
             $"/api/v1/admin/doctors/{doctorId}/suspend",
             new { reason = "stale", rowVersion },
@@ -105,6 +108,7 @@ public sealed class TrustAccessApiTests
         Assert.Equal(HttpStatusCode.OK, suspended.StatusCode);
         var suspendedJson = await ReadJsonAsync(suspended, testToken);
         Assert.Equal("Suspended", suspendedJson.GetProperty("approvalStatus").GetString());
+        await AssertDoctorSourceAsync(factory, doctorId, "Doctor.Suspended", DoctorApprovalStatus.Approved, DoctorApprovalStatus.Suspended, testToken);
         var suspendedOnboarding = await doctorClient.GetAsync("/api/v1/doctors/me/onboarding", testToken);
         Assert.Equal(HttpStatusCode.OK, suspendedOnboarding.StatusCode);
         Assert.Equal(
@@ -118,6 +122,7 @@ public sealed class TrustAccessApiTests
         Assert.Equal(
             "Approved",
             (await ReadJsonAsync(reactivated, testToken)).GetProperty("approvalStatus").GetString());
+        await AssertDoctorSourceAsync(factory, doctorId, "Doctor.Approved", DoctorApprovalStatus.Suspended, DoctorApprovalStatus.Approved, testToken);
 
         using (var rejectedRegistration = CreateDoctorRegistration("doctor2", "doctor2@example.test"))
         {
@@ -141,6 +146,7 @@ public sealed class TrustAccessApiTests
             },
             testToken);
         Assert.Equal(HttpStatusCode.OK, rejected.StatusCode);
+        await AssertDoctorSourceAsync(factory, doctor2Id, "Doctor.Rejected", DoctorApprovalStatus.Pending, DoctorApprovalStatus.Rejected, testToken);
         var rejectedOnboarding = await doctor2Client.GetAsync("/api/v1/doctors/me/onboarding", testToken);
         var rejectedOnboardingJson = await ReadJsonAsync(rejectedOnboarding, testToken);
         Assert.Equal("Rejected", rejectedOnboardingJson.GetProperty("approvalStatus").GetString());
@@ -178,7 +184,7 @@ public sealed class TrustAccessApiTests
             {
                 userName = "admin1",
                 email = "admin1@example.test",
-                phoneNumber = "0101",
+                phoneNumber = "01012345678",
                 nameAr = "مشرف",
                 nameEn = "Admin",
                 initialPassword = "AdminPass123",
@@ -432,6 +438,18 @@ public sealed class TrustAccessApiTests
             permissionId => PermissionNames.RootOnly.Any(name => SystemPermissionIds.For(name) == permissionId));
     }
 
+    private static async Task AssertDoctorSourceAsync(WaslaApiFactory factory, Guid doctorId, string eventType,
+        DoctorApprovalStatus? from, DoctorApprovalStatus to, CancellationToken ct)
+    {
+        await using var scope = factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<WaslaDbContext>();
+        var history = await db.DoctorStatusHistories.SingleAsync(h => h.DoctorId == doctorId && h.FromStatus == from && h.ToStatus == to, ct);
+        var historyKey = history.Id.ToString("N");
+        var source = await db.NotificationEvents.SingleAsync(e => e.SourceId == doctorId && e.EventType == eventType && e.SourceEventKey == historyKey, ct);
+        Assert.Equal(await db.Doctors.Where(d => d.Id == doctorId).Select(d => d.ApplicationUserId).SingleAsync(ct), source.TargetApplicationUserId);
+        Assert.True(await db.NotificationIntents.AnyAsync(i => i.NotificationEventId == source.Id, ct));
+    }
+
     private static MultipartFormDataContent CreateDoctorRegistration(string userName, string email)
     {
         var content = BaseRegistration(userName, email, "DoctorPass123");
@@ -556,6 +574,9 @@ public sealed class TrustAccessApiTests
                 }));
             builder.ConfigureServices(services =>
             {
+                // This fixture shares one in-memory SQLite connection across HTTP scopes.
+                // Background database work belongs in the dedicated worker fixtures.
+                services.RemoveAll<IHostedService>();
                 services.RemoveAll<DbContextOptions<WaslaDbContext>>();
                 services.RemoveAll<IDbContextOptionsConfiguration<WaslaDbContext>>();
                 services.RemoveAll<WaslaDbContext>();

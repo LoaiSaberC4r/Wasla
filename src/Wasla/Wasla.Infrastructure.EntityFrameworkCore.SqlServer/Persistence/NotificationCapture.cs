@@ -15,7 +15,7 @@ public sealed partial class WaslaDbContext
 {
     private bool NotificationCaptureEnabled => notificationOptions?.Value.Enabled ?? true;
     private bool HasNotificationSourceChanges => ChangeTracker.Entries().Any(e => e.State is EntityState.Added or EntityState.Modified &&
-        e.Entity is Reservation or Doctor or Prescription or LabRequest or RadiologyRequest or LabResult or RadiologyResult);
+        (e.Entity is Reservation or Doctor or Prescription or LabRequest or RadiologyRequest or LabResult or RadiologyResult || IsWhatsAppWorkflowSource(e.Entity)));
 
     private async Task CaptureNotificationsAsync(CancellationToken ct)
     {
@@ -28,6 +28,7 @@ public sealed partial class WaslaDbContext
         var reservations = sources.OfType<Reservation>().OrderBy(r => r.Id).ToArray();
         foreach (var r in reservations)
             await NotificationSourceLock.AcquireAsync(this, NotificationSourceLock.Resource("Reservation", r.Id), "Transaction", ct);
+        await CaptureWhatsAppWorkflowSourcesAsync(sources, ct);
         foreach (var r in reservations)
         {
             var revision = Wasla.Application.Features.Notifications.AppointmentRevisionIdentity.Current(r);
@@ -76,7 +77,14 @@ public sealed partial class WaslaDbContext
         foreach (var doctor in sources.OfType<Doctor>())
             foreach (var h in ChangeTracker.Entries<DoctorStatusHistory>().Where(e => e.State == EntityState.Added && e.Entity.DoctorId == doctor.Id).Select(e => e.Entity).ToArray())
             {
-                var type = h.ToStatus switch { DoctorApprovalStatus.Approved => "Doctor.Approved", DoctorApprovalStatus.Rejected => "Doctor.Rejected", DoctorApprovalStatus.Suspended => "Doctor.Suspended", _ => null };
+                var type = h.ToStatus switch
+                {
+                    DoctorApprovalStatus.Approved => "Doctor.Approved",
+                    DoctorApprovalStatus.Rejected => "Doctor.Rejected",
+                    DoctorApprovalStatus.Suspended => "Doctor.Suspended",
+                    DoctorApprovalStatus.Pending when h.FromStatus is null => "Doctor.RegistrationReceived",
+                    _ => null
+                };
                 if (type is not null) await AddNotificationAsync(type, "Doctor", doctor.Id, h.Id.ToString("N"), h.Id.ToString("N"), null, doctor.Id,
                     null, doctor.ApplicationUserId, h.OccurredOnUtc, true, ct: ct);
             }
@@ -105,9 +113,9 @@ public sealed partial class WaslaDbContext
 
     private async Task AddNotificationAsync(string type, string source, Guid id, string key, string revision, Guid? patient,
         Guid? doctor, Guid? practice, Guid? user, DateTime now, bool legacy = false, DateTime? due = null,
-        DateTime? appointment = null, int? lead = null, long? settings = null, CancellationToken ct = default)
+        DateTime? appointment = null, int? lead = null, long? settings = null, string? whatsAppPresentation = null, CancellationToken ct = default)
     {
-        var e = new NotificationEvent(type, source, id, key, revision, patient, doctor, practice, user, DateTime.SpecifyKind(now, DateTimeKind.Utc), legacy);
+        var e = new NotificationEvent(type, source, id, key, revision, patient, doctor, practice, user, DateTime.SpecifyKind(now, DateTimeKind.Utc), legacy, whatsAppPresentation);
         if (NotificationEvents.Local.Any(x => x.IdempotencyKey == e.IdempotencyKey) || await NotificationEvents.AnyAsync(x => x.IdempotencyKey == e.IdempotencyKey, ct)) return;
         NotificationEvents.Add(e); NotificationIntents.Add(new NotificationIntent(e, due ?? e.OccurredAtUtc, appointment, lead, settings));
         NotificationTelemetry.Record(notificationLogger, "notification.event.captured", type, null, "Staged");

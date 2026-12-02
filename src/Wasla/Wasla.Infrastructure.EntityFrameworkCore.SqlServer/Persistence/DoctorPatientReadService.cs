@@ -4,11 +4,13 @@ using Wasla.Application.Features.Clinical;
 using Wasla.Application.Features.DoctorPatients;
 using Wasla.Domain.Archives;
 using Wasla.Domain.Clinical;
+using Wasla.Domain.Common;
 using Wasla.Domain.Diagnostics;
 using Wasla.Domain.Medications;
 using Wasla.Domain.Reservations;
 using Wasla.Domain.Security;
 using Wasla.Domain.Tickets;
+using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Configurations;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
@@ -74,7 +76,7 @@ internal sealed class DoctorPatientReadService(WaslaDbContext db, IDateTimeProvi
                 .OrderBy(t => t.Id).Select(t => t.Id).First()
             select new
             {
-                g, p.Id, p.NameAr, p.NameEn, p.PhoneNumber, p.Email, p.DateOfBirth, p.Gender,
+                g, p.Id, p.NameAr, p.NameEn, p.PhoneNumber, PhoneSearch = EF.Property<string>(p, PhoneSearchColumn.Name), p.Email, p.DateOfBirth, p.Gender,
                 last.BusinessDate, PracticeId = practice.Id, PracticeNameAr = practice.NameAr, PracticeNameEn = practice.NameEn,
                 practice.IsActive,
                 HistoricalOnly = !Attendances(a.DoctorId).Any(t => t.PatientId == p.Id && db.DoctorPractices.Any(pr => pr.Id == t.DoctorPracticeId && pr.IsActive)),
@@ -90,10 +92,11 @@ internal sealed class DoctorPatientReadService(WaslaDbContext db, IDateTimeProvi
             var term = q.Search.Trim();
             var lower = term.ToLowerInvariant();
             var phone = new string(term.Where(c => char.IsAsciiDigit(c) || c == '+').ToArray());
+            var phoneForms = PhoneNumberPolicy.EgyptianRepresentations(term);
 #pragma warning disable CA1304, CA1311, CA1862 // SQL LOWER; invariant/comparison overloads cannot be translated by EF.
             rows = rows.Where(r => r.NameAr.Contains(term) || r.NameEn != null && r.NameEn.ToLower().Contains(lower) ||
                 r.Email != null && r.Email.ToLower().Contains(lower) ||
-                phone.Length > 0 && r.PhoneNumber != null && r.PhoneNumber.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "").Contains(phone));
+                phoneForms.Contains(r.PhoneSearch) || phone.Length > 0 && r.PhoneSearch != null && r.PhoneSearch.Contains(phone));
 #pragma warning restore CA1304, CA1311, CA1862
         }
         if (q.LastAttendanceFrom is { } from) rows = rows.Where(r => r.BusinessDate >= from);

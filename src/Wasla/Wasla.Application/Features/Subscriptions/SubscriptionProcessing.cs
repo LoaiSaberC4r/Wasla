@@ -62,7 +62,7 @@ internal sealed class ProcessSubscriptionLifecycleCommandHandler(ISubscriptionDa
                     await lifecycle.NotifyAsync(s, s.SubscriptionKind == SubscriptionKind.Trial
                         ? reminder.ReminderCode == "D0" ? "TrialExpired" : "TrialReminder"
                         : reminder.ReminderCode == "D0" ? "Expired" : "PaidReminder",
-                        $"subscription-{(s.SubscriptionKind == SubscriptionKind.Trial ? "trial" : "paid")}-reminder:{s.Id}:{reminder.TrialRevision}:{reminder.ReminderCode}", cancellationToken);
+                        $"subscription-{(s.SubscriptionKind == SubscriptionKind.Trial ? "trial" : "paid")}-reminder:{s.Id}:{reminder.TrialRevision}:{reminder.ReminderCode}", cancellationToken, reminder.Id);
                 reminder.Queue(now);
             }
         if (s.EndsAtUtc <= now)

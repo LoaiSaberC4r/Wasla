@@ -63,7 +63,7 @@ public sealed class WhatsAppPilotTests
     [Theory]
     [InlineData("Reservation.Expired")]
     [InlineData("Doctor.NewBooking")]
-    [InlineData("Prescription.Available")]
+    [InlineData("Prescription.Voided")]
     public void Rejects_unsupported_events_and_template_versions(string code)
     {
         var renderer = new WhatsAppTemplateRenderer();

@@ -204,7 +204,7 @@ public sealed class Phase5FamilyDomainTests
     [Fact]
     public void ContactOnlyFather_GrantsNoFamilyOrMedicalAccess()
     {
-        var contact = PatientContact.Create(Guid.NewGuid(), Guid.NewGuid(), "أحمد", null, "0101",
+        var contact = PatientContact.Create(Guid.NewGuid(), Guid.NewGuid(), "أحمد", null, "01012345678",
             PatientContactRelationshipType.Father, null, true).Value;
 
         Assert.Equal(PatientContactRelationshipType.Father, contact.RelationshipType);

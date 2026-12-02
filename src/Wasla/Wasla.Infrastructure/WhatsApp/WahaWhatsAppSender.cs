@@ -5,8 +5,45 @@ using Wasla.Application.Features.Notifications;
 
 namespace Wasla.Infrastructure.WhatsApp;
 
-public sealed class WahaWhatsAppSender(HttpClient client) : IWhatsAppSender
+public sealed class WahaWhatsAppSender(HttpClient client) : IWhatsAppSender, IWhatsAppReadinessProbe
 {
+    public async Task<WhatsAppReadiness> CheckAsync(WhatsAppOptions options, CancellationToken cancellationToken)
+    {
+        var endpoint = WhatsAppConfiguration.Endpoint(options);
+        if (endpoint is null) return new(WhatsAppReadinessState.Unexpected);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(options.Readiness.TimeoutSeconds));
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(endpoint, $"/api/sessions/{Uri.EscapeDataString(options.Session)}"));
+        request.Headers.Add("X-Api-Key", options.ApiKey);
+        int? status = null;
+        try
+        {
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            status = (int)response.StatusCode;
+            if (status is 401 or 403) return new(WhatsAppReadinessState.AuthenticationFailed, status);
+            if (status is 429 or >= 500) return new(WhatsAppReadinessState.Unavailable, status);
+            if (status != 200) return new(WhatsAppReadinessState.Unexpected, status);
+            using var body = await ReadAsync(response, timeout.Token);
+            var value = body.RootElement;
+            if (value.ValueKind != JsonValueKind.Object || StringProperty(value, "name") != options.Session)
+                return new(WhatsAppReadinessState.Unexpected, status);
+            return new(StringProperty(value, "status") switch
+            {
+                "WORKING" => WhatsAppReadinessState.Working,
+                "STARTING" => WhatsAppReadinessState.Starting,
+                "STOPPED" => WhatsAppReadinessState.Stopped,
+                "FAILED" => WhatsAppReadinessState.Failed,
+                "SCAN_QR_CODE" => WhatsAppReadinessState.ScanQr,
+                _ => WhatsAppReadinessState.Unexpected
+            }, status);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        { return new(WhatsAppReadinessState.Timeout, status); }
+        catch (JsonException) { return new(WhatsAppReadinessState.Unexpected, status); }
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
+        { return new(WhatsAppReadinessState.Unavailable, status); }
+    }
+
     public async Task<WhatsAppSubmission> SendAsync(WhatsAppMessage message, WhatsAppOptions options, CancellationToken cancellationToken)
     {
         var endpoint = WhatsAppConfiguration.Endpoint(options);
@@ -21,10 +58,12 @@ public sealed class WahaWhatsAppSender(HttpClient client) : IWhatsAppSender
             Content = JsonContent.Create(new { session = options.Session, chatId = phone[1..] + "@c.us", text = message.Text })
         };
         request.Headers.Add("X-Api-Key", options.ApiKey);
+        int? status = null;
         try
         {
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-            return response.StatusCode switch
+            status = (int)response.StatusCode;
+            WhatsAppSubmission outcome = response.StatusCode switch
             {
                 HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => new(WhatsAppSubmissionStatus.PermanentRejection, "WhatsApp.AuthenticationFailed"),
                 HttpStatusCode.TooManyRequests => new(WhatsAppSubmissionStatus.TransientRejection, "WhatsApp.RateLimited"),
@@ -35,15 +74,16 @@ public sealed class WahaWhatsAppSender(HttpClient client) : IWhatsAppSender
                 _ when response.IsSuccessStatusCode => await AcceptanceAsync(response, timeout.Token),
                 _ => new(WhatsAppSubmissionStatus.Unknown, "WhatsApp.ProviderOutcomeUnknown")
             };
+            return outcome with { HttpStatusCode = status };
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        { return new(WhatsAppSubmissionStatus.Unknown, "WhatsApp.Timeout"); }
+        { return new(WhatsAppSubmissionStatus.Unknown, "WhatsApp.Timeout", HttpStatusCode: status); }
         catch (HttpRequestException)
-        { return new(WhatsAppSubmissionStatus.Unknown, "WhatsApp.TransportOutcomeUnknown"); }
+        { return new(WhatsAppSubmissionStatus.Unknown, "WhatsApp.TransportOutcomeUnknown", HttpStatusCode: status); }
         catch (IOException)
-        { return new(WhatsAppSubmissionStatus.Unknown, "WhatsApp.TransportOutcomeUnknown"); }
+        { return new(WhatsAppSubmissionStatus.Unknown, "WhatsApp.TransportOutcomeUnknown", HttpStatusCode: status); }
         catch (JsonException)
-        { return new(WhatsAppSubmissionStatus.Unknown, "WhatsApp.InvalidProviderResponse"); }
+        { return new(WhatsAppSubmissionStatus.Unknown, "WhatsApp.InvalidProviderResponse", HttpStatusCode: status); }
     }
 
     private static async Task<WhatsAppSubmission> AcceptanceAsync(HttpResponseMessage response, CancellationToken ct)

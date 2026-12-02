@@ -5657,6 +5657,10 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.Property<Guid?>("TargetApplicationUserId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<string>("WhatsAppPresentation")
+                        .HasMaxLength(3000)
+                        .HasColumnType("nvarchar(3000)");
+
                     b.HasKey("Id");
 
                     b.HasIndex("IdempotencyKey")
@@ -7090,6 +7094,12 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .HasMaxLength(30)
                         .HasColumnType("nvarchar(30)");
 
+                    b.Property<string>("PhoneSearchValue")
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)")
+                        .HasComputedColumnSql("CAST(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE([PhoneNumber], ' ', ''), '.', ''), '-', ''), '(', ''), ')', '') AS nvarchar(30))", true);
+
                     b.Property<string>("ProfileImageMediaKey")
                         .HasMaxLength(1000)
                         .HasColumnType("nvarchar(1000)");
@@ -7124,6 +7134,8 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
 
                     b.HasIndex("PhoneNumber")
                         .HasDatabaseName("IX_Patients_PhoneNumber");
+
+                    b.HasIndex("PhoneSearchValue");
 
                     b.HasIndex("DateOfBirth", "Gender");
 
@@ -7524,6 +7536,12 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .HasMaxLength(30)
                         .HasColumnType("nvarchar(30)");
 
+                    b.Property<string>("PhoneSearchValue")
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)")
+                        .HasComputedColumnSql("CAST(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE([PhoneNumber], ' ', ''), '.', ''), '-', ''), '(', ''), ')', '') AS nvarchar(30))", true);
+
                     b.Property<int>("RelationshipType")
                         .HasColumnType("int");
 
@@ -7540,6 +7558,8 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
 
                     b.HasIndex("PhoneNumber")
                         .HasDatabaseName("IX_PatientContacts_PhoneNumber");
+
+                    b.HasIndex("PhoneSearchValue");
 
                     b.ToTable("PatientContacts", (string)null);
                 });
@@ -12843,97 +12863,6 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.ToTable("EmailOutboxMessages", (string)null);
                 });
 
-            modelBuilder.Entity("Wasla.Infrastructure.EntityFrameworkCore.SqlServer.WhatsApp.WhatsAppOutboxMessage", b =>
-                {
-                    b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<int>("AttemptCount")
-                        .HasColumnType("int");
-
-                    b.Property<DateTime?>("CompletedAtUtc")
-                        .HasColumnType("datetime2");
-
-                    b.Property<DateTime>("CreatedAtUtc")
-                        .HasColumnType("datetime2");
-
-                    b.Property<string>("FailureCode")
-                        .HasMaxLength(80)
-                        .HasColumnType("nvarchar(80)");
-
-                    b.Property<DateTime?>("LastAttemptAtUtc")
-                        .HasColumnType("datetime2");
-
-                    b.Property<DateTime?>("LeaseUntilUtc")
-                        .HasColumnType("datetime2");
-
-                    b.Property<string>("LogicalDeliveryKey")
-                        .IsRequired()
-                        .HasMaxLength(450)
-                        .HasColumnType("nvarchar(450)");
-
-                    b.Property<string>("MessageText")
-                        .HasMaxLength(500)
-                        .HasColumnType("nvarchar(500)");
-
-                    b.Property<DateTime?>("NextAttemptAtUtc")
-                        .HasColumnType("datetime2");
-
-                    b.Property<Guid>("NotificationDeliveryId")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<string>("PhoneNumber")
-                        .HasMaxLength(16)
-                        .IsUnicode(false)
-                        .HasColumnType("varchar(16)");
-
-                    b.Property<Guid?>("PhoneRevision")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<Guid?>("ProcessingToken")
-                        .HasColumnType("uniqueidentifier");
-
-                    b.Property<string>("ProviderMessageId")
-                        .HasMaxLength(128)
-                        .IsUnicode(false)
-                        .HasColumnType("varchar(128)");
-
-                    b.Property<byte[]>("RowVersion")
-                        .IsConcurrencyToken()
-                        .IsRequired()
-                        .ValueGeneratedOnAddOrUpdate()
-                        .HasColumnType("rowversion");
-
-                    b.Property<int>("Status")
-                        .HasColumnType("int");
-
-                    b.Property<DateTime?>("SubmissionStartedAtUtc")
-                        .HasColumnType("datetime2");
-
-                    b.Property<string>("TemplateCode")
-                        .IsRequired()
-                        .HasMaxLength(80)
-                        .HasColumnType("nvarchar(80)");
-
-                    b.Property<int>("TemplateVersion")
-                        .HasColumnType("int");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("LogicalDeliveryKey")
-                        .IsUnique();
-
-                    b.HasIndex("NotificationDeliveryId")
-                        .IsUnique();
-
-                    b.HasIndex("Status", "LeaseUntilUtc");
-
-                    b.HasIndex("Status", "NextAttemptAtUtc");
-
-                    b.ToTable("WhatsAppOutboxMessages", (string)null);
-                });
-
             modelBuilder.Entity("Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.PublicDoctorSearchRank", b =>
                 {
                     b.Property<Guid>("DoctorId")
@@ -13050,6 +12979,103 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .HasDatabaseName("IX_ReservationProjectionInvalidations_Pending");
 
                     b.ToTable("ReservationProjectionInvalidations", (string)null);
+                });
+
+            modelBuilder.Entity("Wasla.Infrastructure.EntityFrameworkCore.SqlServer.WhatsApp.WhatsAppOutboxMessage", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("CompletedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("FailureCode")
+                        .HasMaxLength(80)
+                        .HasColumnType("nvarchar(80)");
+
+                    b.Property<DateTime?>("LastAttemptAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("LeaseUntilUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("LogicalDeliveryKey")
+                        .IsRequired()
+                        .HasMaxLength(450)
+                        .HasColumnType("nvarchar(450)");
+
+                    b.Property<string>("MessageText")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<DateTime?>("NextAttemptAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid>("NotificationDeliveryId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("PhoneNumber")
+                        .HasMaxLength(16)
+                        .IsUnicode(false)
+                        .HasColumnType("varchar(16)");
+
+                    b.Property<Guid?>("PhoneRevision")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("ProcessingToken")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("ProviderMessageId")
+                        .HasMaxLength(128)
+                        .IsUnicode(false)
+                        .HasColumnType("varchar(128)");
+
+                    b.Property<int>("ReadinessDeferralCount")
+                        .HasColumnType("int");
+
+                    b.Property<Guid?>("RetryAuditId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<byte[]>("RowVersion")
+                        .IsConcurrencyToken()
+                        .IsRequired()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("rowversion");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("SubmissionStartedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("TemplateCode")
+                        .IsRequired()
+                        .HasMaxLength(80)
+                        .HasColumnType("nvarchar(80)");
+
+                    b.Property<int>("TemplateVersion")
+                        .HasColumnType("int");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("LogicalDeliveryKey")
+                        .IsUnique();
+
+                    b.HasIndex("NotificationDeliveryId")
+                        .IsUnique();
+
+                    b.HasIndex("Status", "LeaseUntilUtc");
+
+                    b.HasIndex("Status", "NextAttemptAtUtc");
+
+                    b.ToTable("WhatsAppOutboxMessages", (string)null);
                 });
 
             modelBuilder.Entity("Wasla.Domain.Archives.ArchiveIntegrityIssue", b =>

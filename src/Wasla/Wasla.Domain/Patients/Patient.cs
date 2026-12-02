@@ -72,7 +72,8 @@ public sealed class Patient : AggregateRoot<Guid>, IAuditableEntity
     {
         var normalizedAr = NormalizeRequired(nameAr);
         var normalizedEn = Normalize(nameEn);
-        var normalizedPhone = Normalize(phoneNumber);
+        if (!PhoneNumberPolicy.TryOptional(phoneNumber, out var normalizedPhone, allowLandline: true))
+            return Result<Patient>.Fail(PatientErrors.Invalid);
         var normalizedEmail = Normalize(email)?.ToLowerInvariant();
         if (id == Guid.Empty ||
             normalizedAr.Length is 0 or > 200 || normalizedEn?.Length > 200 ||
@@ -98,7 +99,8 @@ public sealed class Patient : AggregateRoot<Guid>, IAuditableEntity
     {
         var normalizedAr = NormalizeRequired(nameAr);
         var normalizedEn = Normalize(nameEn);
-        var normalizedPhone = Normalize(phoneNumber);
+        if (!PhoneNumberPolicy.TryOptional(phoneNumber, out var normalizedPhone, allowLandline: true, existing: PhoneNumber))
+            return Result.Fail(PatientErrors.Invalid);
         var normalizedEmail = Normalize(email)?.ToLowerInvariant();
         if (normalizedAr.Length is 0 or > 200 || normalizedEn?.Length > 200 ||
             normalizedPhone?.Length > 30 || !PatientIdentityEmail.IsValid(normalizedEmail))

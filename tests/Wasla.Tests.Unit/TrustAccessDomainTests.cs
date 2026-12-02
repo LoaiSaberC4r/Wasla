@@ -25,7 +25,7 @@ public sealed class TrustAccessDomainTests
             Guid.NewGuid(),
             "  Ahmed  ",
             "  AHMED@EXAMPLE.COM ",
-            " 0100 ",
+            " +20 (10) 1234-5678 ",
             "hash",
             UserType.Patient,
             isFirstLogin: true,
@@ -33,7 +33,7 @@ public sealed class TrustAccessDomainTests
 
         Assert.Equal("Ahmed", user.UserName);
         Assert.Equal("ahmed@example.com", user.Email);
-        Assert.Equal("0100", user.PhoneNumber);
+        Assert.Equal("01012345678", user.PhoneNumber);
         user.Deactivate();
         Assert.False(user.IsActive);
         user.Activate();

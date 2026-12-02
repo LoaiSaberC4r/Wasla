@@ -15,7 +15,8 @@ public sealed class ChildOnboardingRequest : Entity<Guid>
             !ValidContact(phone, contactName, contactPhone))
             throw new ArgumentException("Invalid private child intake.");
         Id = Guid.NewGuid(); ActorApplicationUserId = actor; ParentPatientId = parent; ParentRole = role; NameAr = nameAr.Trim(); NameEn = nameEn?.Trim();
-        DateOfBirth = birth; Gender = gender; PhoneNumber = phone?.Trim(); ContactNameAr = contactName.Trim(); ContactPhone = contactPhone.Trim();
+        DateOfBirth = birth; Gender = gender; PhoneNumber = PhoneNumberPolicy.Normalize(phone, allowLandline: true)?.National;
+        ContactNameAr = contactName.Trim(); ContactPhone = PhoneNumberPolicy.Normalize(contactPhone, allowLandline: true)?.National ?? "";
         IdempotencyKey = key; Fingerprint = fingerprint; IntentHash = intent; CreatedAtUtc = now;
     }
     public Guid ActorApplicationUserId { get; private set; }
@@ -68,6 +69,8 @@ public sealed class ChildOnboardingRequest : Entity<Guid>
     }
     public static bool ValidContact(string? phone, string? contactName, string? contactPhone) =>
         phone?.Length is not > 30 && contactName?.Length is not > 200 && contactPhone?.Length is not > 30 &&
+        PhoneNumberPolicy.TryOptional(phone, out _, allowLandline: true) &&
+        PhoneNumberPolicy.TryOptional(contactPhone, out _, allowLandline: true) &&
         (!string.IsNullOrWhiteSpace(phone) || !string.IsNullOrWhiteSpace(contactPhone)) &&
         (string.IsNullOrWhiteSpace(contactPhone) || !string.IsNullOrWhiteSpace(contactName));
     public void CorrectPendingIntake(string nameAr, string? nameEn, DateOnly birth, Gender gender, string? phone, string contactName, string contactPhone, string intent)
@@ -75,7 +78,10 @@ public sealed class ChildOnboardingRequest : Entity<Guid>
         if (Status != ChildOnboardingStatus.ModificationRequested || string.IsNullOrWhiteSpace(nameAr) || nameAr.Length > 200 || nameEn?.Length > 200 ||
             birth == default || gender is not (Gender.Male or Gender.Female) || !ValidContact(phone, contactName, contactPhone))
             throw new ArgumentException("Invalid revised child intake.");
-        NameAr = nameAr.Trim(); NameEn = nameEn?.Trim(); DateOfBirth = birth; Gender = gender; PhoneNumber = phone?.Trim(); ContactNameAr = contactName.Trim(); ContactPhone = contactPhone.Trim(); IntentHash = intent;
+        NameAr = nameAr.Trim(); NameEn = nameEn?.Trim(); DateOfBirth = birth; Gender = gender;
+        PhoneNumber = PhoneNumberPolicy.Normalize(phone, allowLandline: true)?.National;
+        ContactNameAr = contactName.Trim(); ContactPhone = PhoneNumberPolicy.Normalize(contactPhone, allowLandline: true)?.National ?? "";
+        IntentHash = intent;
     }
 }
 public sealed class ChildOnboardingRevision : Entity<Guid>

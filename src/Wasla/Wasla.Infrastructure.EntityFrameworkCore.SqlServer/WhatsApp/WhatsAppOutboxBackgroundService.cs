@@ -15,23 +15,25 @@ internal sealed partial class WhatsAppOutboxBackgroundService(IServiceScopeFacto
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                var options = configuration.Active(clock.UtcNow);
-                if (options is not null)
+                var delay = 15;
+                try
                 {
-                    try
+                    var options = configuration.Active(clock.UtcNow);
+                    if (options is not null)
                     {
+                        delay = options.Outbox.PollingIntervalSeconds;
                         await using var scope = scopes.CreateAsyncScope();
                         await scope.ServiceProvider.GetRequiredService<WhatsAppOutboxProcessor>().ProcessBatchAsync(stoppingToken);
                     }
-                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-                    catch (Exception) { CycleFailed(logger); }
                 }
-                await Task.Delay(TimeSpan.FromSeconds(options?.Outbox.PollingIntervalSeconds ?? 15), stoppingToken);
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+                catch (Exception ex) { CycleFailed(logger, ex.GetType().Name); delay = 30; }
+                await Task.Delay(TimeSpan.FromSeconds(delay), stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 
-    [LoggerMessage(EventId = 4712, Level = LogLevel.Warning, Message = "WhatsApp outbox cycle failed. Its persisted state controls recovery.")]
-    private static partial void CycleFailed(ILogger logger);
+    [LoggerMessage(EventId = 4712, Level = LogLevel.Warning, Message = "WhatsApp outbox cycle failed ({FailureType}). Its persisted state controls recovery.")]
+    private static partial void CycleFailed(ILogger logger, string failureType);
 }

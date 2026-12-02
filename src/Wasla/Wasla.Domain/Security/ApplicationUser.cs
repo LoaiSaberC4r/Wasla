@@ -64,7 +64,8 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
     {
         var normalizedUserName = userName?.Trim() ?? string.Empty;
         var normalizedEmail = email?.Trim().ToLowerInvariant() ?? string.Empty;
-        var normalizedPhone = string.IsNullOrWhiteSpace(phoneNumber) ? null : phoneNumber.Trim();
+        if (!PhoneNumberPolicy.TryOptional(phoneNumber, out var normalizedPhone, allowLandline: !UsesMobile(userType)))
+            return Result<ApplicationUser>.Fail(InvalidPhone());
         if (id == Guid.Empty ||
             normalizedUserName.Length is 0 or > 100 ||
             normalizedEmail.Length is 0 or > 200 ||
@@ -103,24 +104,29 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
         IsFirstLogin = false;
     }
 
-    public void UpdateContact(string email, string? phoneNumber)
+    public Result UpdateContact(string email, string? phoneNumber)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(email);
         var normalizedEmail = email.Trim().ToLowerInvariant();
-        var normalizedPhone = string.IsNullOrWhiteSpace(phoneNumber) ? null : phoneNumber.Trim();
+        if (!PhoneNumberPolicy.TryOptional(phoneNumber, out var normalizedPhone, allowLandline: !UsesMobile(UserType), existing: PhoneNumber))
+            return Result.Fail(InvalidPhone());
         if (normalizedEmail.Length > 200 || normalizedPhone?.Length > 30)
         {
             throw new ArgumentOutOfRangeException(nameof(email));
         }
 
         Email = normalizedEmail;
-        if (PhoneNumber != normalizedPhone) PhoneRevision = Guid.NewGuid();
+        if (!PhoneNumberPolicy.Equivalent(PhoneNumber, normalizedPhone)) PhoneRevision = Guid.NewGuid();
         PhoneNumber = normalizedPhone;
+        return Result.Ok();
     }
 
     public void Activate() => IsActive = true;
 
     public void Deactivate() => IsActive = false;
+
+    private static bool UsesMobile(UserType type) => type is UserType.Patient or UserType.Doctor or UserType.Reception;
+    private static Error InvalidPhone() => Error.Validation("Identity.InvalidMobileNumber", "Enter a valid Egyptian mobile number.");
 
     private static DateTime RequireUtc(DateTime value)
         => value.Kind == DateTimeKind.Utc ? value : value.ToUniversalTime();

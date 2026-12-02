@@ -12,7 +12,7 @@ using Wasla.Infrastructure.WhatsApp;
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.WhatsApp;
 
 public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppDeliveryGuard guard, WhatsAppConfiguration configuration,
-    IWhatsAppSender sender, IDateTimeProvider clock, ILogger<WhatsAppOutboxProcessor> logger)
+    IWhatsAppSender sender, IDateTimeProvider clock, ILogger<WhatsAppOutboxProcessor> logger, IWhatsAppReadinessProbe readinessProbe)
 {
     public async Task<int> ProcessBatchAsync(CancellationToken ct = default)
     {
@@ -34,6 +34,7 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
             catch (Exception)
             {
                 // The persisted submission marker determines recovery if a database commit or worker fails.
+                db.ChangeTracker.Clear();
                 WorkFailed(logger, id);
             }
         }
@@ -41,7 +42,7 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
     }
 
     private IQueryable<WhatsAppOutboxMessage> Available(DateTime now) => db.WhatsAppOutboxMessages.Where(m =>
-        m.Status == WhatsAppOutboxStatus.Pending && m.NextAttemptAtUtc <= now ||
+        (m.Status == WhatsAppOutboxStatus.Pending || m.Status == WhatsAppOutboxStatus.Deferred) && m.NextAttemptAtUtc <= now ||
         m.Status == WhatsAppOutboxStatus.Processing && m.LeaseUntilUtc <= now);
 
     private IQueryable<WhatsAppOutboxMessage> Owned(Guid id, Guid token) => db.WhatsAppOutboxMessages.Where(m =>
@@ -63,7 +64,7 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
         {
             var status = message.SubmissionStartedAtUtc.HasValue ? WhatsAppOutboxStatus.Unknown : WhatsAppOutboxStatus.Failed;
             var code = status == WhatsAppOutboxStatus.Unknown ? "WhatsApp.SubmissionInterrupted" : "WhatsApp.AttemptsExhausted";
-            var changed = await CompleteAsync(available.Where(m => m.RowVersion == message.RowVersion), status, code, null, null, now, ct);
+            var changed = await CompleteAsync(available.Where(m => m.RowVersion == message.RowVersion), message, status, code, null, null, now, ct);
             if (changed) Report(message, source, status, code, elapsed.ElapsedMilliseconds);
             return changed;
         }
@@ -72,14 +73,43 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
         var lease = now.AddSeconds(options.Outbox.ClaimLeaseSeconds);
         var claimed = await available.Where(m => m.SubmissionStartedAtUtc == null && m.AttemptCount < options.Outbox.MaxAttempts)
             .ExecuteUpdateAsync(s => s.SetProperty(m => m.Status, WhatsAppOutboxStatus.Processing)
-                .SetProperty(m => m.ProcessingToken, token).SetProperty(m => m.LeaseUntilUtc, lease)
-                .SetProperty(m => m.LastAttemptAtUtc, now).SetProperty(m => m.AttemptCount, m => m.AttemptCount + 1), ct);
+                .SetProperty(m => m.ProcessingToken, token).SetProperty(m => m.LeaseUntilUtc, lease), ct);
         if (claimed != 1) return false;
 
         var owned = Owned(id, token);
+        var intent = await (from d in db.NotificationDeliveries.AsNoTracking()
+                            join i in db.NotificationIntents.AsNoTracking() on d.NotificationIntentId equals i.Id
+                            where d.Id == message.NotificationDeliveryId select i).SingleAsync(ct);
+        if (intent.ExpiresAtUtc < clock.UtcNow)
+            return await CompleteAsync(owned, message, WhatsAppOutboxStatus.Suppressed, "WhatsApp.SourceExpired", null, null, clock.UtcNow, ct);
+
+        var readinessElapsed = Stopwatch.StartNew();
+        var readiness = await readinessProbe.CheckAsync(options, ct);
+        var readinessCode = readiness.State.ToString();
+        if (logger.IsEnabled(LogLevel.Information))
+            ProviderOperation(logger, message.NotificationDeliveryId, message.LogicalDeliveryKey, "WAHA", "Readiness",
+                readiness.HttpStatusCode, readinessCode, message.AttemptCount, readinessElapsed.ElapsedMilliseconds, null);
+        if (readiness.State != WhatsAppReadinessState.Working)
+        {
+            now = clock.UtcNow;
+            var count = message.ReadinessDeferralCount + 1;
+            var nextCheck = now.AddSeconds(Math.Min(options.Readiness.MaxRetryDelaySeconds,
+                options.Readiness.InitialRetryDelaySeconds * Math.Pow(2, count - 1)));
+            var reason = $"WhatsApp.Readiness.{readinessCode}";
+            if (count >= options.Readiness.MaxDeferrals || intent.ExpiresAtUtc <= now)
+                return await CompleteAsync(owned, message, WhatsAppOutboxStatus.Suppressed, reason, null, null, now, ct);
+            if (intent.ExpiresAtUtc is { } expiry && nextCheck > expiry) nextCheck = expiry;
+            return await owned.Where(m => m.LeaseUntilUtc > now && m.SubmissionStartedAtUtc == null)
+                .ExecuteUpdateAsync(s => s.SetProperty(m => m.Status, WhatsAppOutboxStatus.Deferred)
+                    .SetProperty(m => m.ReadinessDeferralCount, count).SetProperty(m => m.FailureCode, reason)
+                    .SetProperty(m => m.NextAttemptAtUtc, nextCheck).SetProperty(m => m.ProcessingToken, (Guid?)null)
+                    .SetProperty(m => m.LeaseUntilUtc, (DateTime?)null), ct) == 1;
+        }
+
         Task<WhatsAppSubmission> submission;
+        var sendElapsed = new Stopwatch();
         // Keep the source locked through admission and request initiation, with no transaction spanning HTTP.
-        await using (await NotificationSourceLock.SessionAsync(db, NotificationSourceLock.Resource(source.SourceType, source.SourceId), ct))
+        await using (await NotificationSourceLock.SessionAsync(db, NotificationSourceLock.Resource(source), ct))
         {
             var admission = await AdmitAsync(owned, source, options, ct);
             if (admission.Message is null) return false;
@@ -89,6 +119,7 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
                 Report(message, source, WhatsAppOutboxStatus.Suppressed, denial, elapsed.ElapsedMilliseconds);
                 return true;
             }
+            sendElapsed.Start();
             submission = configuration.Active(clock.UtcNow) == options
                 ? sender.SendAsync(new(message.PhoneNumber!, message.MessageText!), options, ct)
                 : Task.FromResult(new WhatsAppSubmission(WhatsAppSubmissionStatus.Suppressed, "WhatsApp.DisabledOrConfigurationChanged"));
@@ -114,7 +145,11 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
         var next = finalStatus == WhatsAppOutboxStatus.Pending
             ? now.AddSeconds(Math.Min(options.Outbox.MaxRetryDelaySeconds, options.Outbox.InitialRetryDelaySeconds * Math.Pow(2, message.AttemptCount - 1)))
             : (DateTime?)null;
-        if (await CompleteAsync(owned, finalStatus, outcome.FailureCode, outcome.ProviderMessageId, next, now, ct))
+        var outcomeCode = outcome.FailureCode ?? outcome.Status.ToString();
+        if (logger.IsEnabled(LogLevel.Information))
+            ProviderOperation(logger, message.NotificationDeliveryId, message.LogicalDeliveryKey, "WAHA", "Send",
+                outcome.HttpStatusCode, outcomeCode, message.AttemptCount, sendElapsed.ElapsedMilliseconds, outcome.ProviderMessageId);
+        if (await CompleteAsync(owned, message, finalStatus, outcome.FailureCode, outcome.ProviderMessageId, next, now, ct))
             Report(message, source, finalStatus, outcome.FailureCode, elapsed.ElapsedMilliseconds);
         return true;
     }
@@ -133,24 +168,30 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
         if (denial is not null || message.PhoneNumber is null || message.MessageText is null)
         {
             denial ??= "WhatsApp.PayloadMissing";
-            await CompleteAsync(owned, WhatsAppOutboxStatus.Suppressed, denial, null, null, now, ct);
+            await CompleteAsync(owned, message, WhatsAppOutboxStatus.Suppressed, denial, null, null, now, ct);
             await transaction.CommitAsync(ct);
             return (message, denial);
         }
 
         var started = await owned.Where(m => m.LeaseUntilUtc > now && m.SubmissionStartedAtUtc == null)
             .ExecuteUpdateAsync(s => s.SetProperty(m => m.SubmissionStartedAtUtc, now)
+                .SetProperty(m => m.LastAttemptAtUtc, now).SetProperty(m => m.AttemptCount, m => m.AttemptCount + 1)
+                .SetProperty(m => m.ReadinessDeferralCount, 0)
                 .SetProperty(m => m.LeaseUntilUtc, now.AddSeconds(options.Outbox.ClaimLeaseSeconds)), ct);
         if (started != 1) return (null, null);
+        message = await owned.AsNoTracking().SingleAsync(ct);
         await transaction.CommitAsync(ct);
         return (message, null);
     }
 
-    private static async Task<bool> CompleteAsync(IQueryable<WhatsAppOutboxMessage> query, WhatsAppOutboxStatus status,
+    private async Task<bool> CompleteAsync(IQueryable<WhatsAppOutboxMessage> query, WhatsAppOutboxMessage message, WhatsAppOutboxStatus status,
         string? code, string? providerId, DateTime? next, DateTime now, CancellationToken ct)
     {
         var erasePayload = status is WhatsAppOutboxStatus.Suppressed or WhatsAppOutboxStatus.Unknown or WhatsAppOutboxStatus.ProviderAccepted;
-        return await query.ExecuteUpdateAsync(s => s.SetProperty(m => m.Status, status)
+        var auditId = next is null ? message.RetryAuditId : null;
+        await using var transaction = auditId.HasValue && db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(ct) : null;
+        var changed = await query.ExecuteUpdateAsync(s => s.SetProperty(m => m.Status, status)
             .SetProperty(m => m.ProcessingToken, (Guid?)null).SetProperty(m => m.LeaseUntilUtc, (DateTime?)null)
             .SetProperty(m => m.SubmissionStartedAtUtc, m => next == null ? m.SubmissionStartedAtUtc : null)
             .SetProperty(m => m.FailureCode, code).SetProperty(m => m.ProviderMessageId, providerId)
@@ -158,6 +199,15 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
             .SetProperty(m => m.PhoneNumber, m => erasePayload ? null : m.PhoneNumber)
             .SetProperty(m => m.PhoneRevision, m => erasePayload ? null : m.PhoneRevision)
             .SetProperty(m => m.MessageText, m => erasePayload ? null : m.MessageText), ct) == 1;
+        if (changed && auditId is { } acceptedId)
+        {
+            var accepted = await db.NotificationAudits.AsNoTracking().SingleAsync(a => a.Id == acceptedId, ct);
+            db.NotificationAudits.Add(new(Guid.NewGuid(), accepted.ActorApplicationUserId, message.NotificationDeliveryId,
+                $"DeliveryRetry{status}", code ?? status.ToString(), acceptedId.ToString("N"), now));
+            await db.SaveChangesAsync(ct);
+        }
+        if (transaction is not null) await transaction.CommitAsync(ct);
+        return changed;
     }
 
     private void Report(WhatsAppOutboxMessage message, NotificationEvent source, WhatsAppOutboxStatus status, string? code, long elapsedMs)
@@ -174,4 +224,9 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
 
     [LoggerMessage(EventId = 4711, Level = LogLevel.Warning, Message = "WhatsApp outbox work {OutboxId} failed. Its persisted state controls recovery.")]
     private static partial void WorkFailed(ILogger logger, Guid outboxId);
+
+    [LoggerMessage(EventId = 4713, Level = LogLevel.Information,
+        Message = "{Provider} {Operation} for {DeliveryId} ({LogicalKey}), attempt {Attempt}, HTTP {HttpStatus}, outcome {OutcomeCode}, elapsed {ElapsedMs} ms, provider message {ProviderMessageId}.")]
+    private static partial void ProviderOperation(ILogger logger, Guid deliveryId, string logicalKey, string provider,
+        string operation, int? httpStatus, string outcomeCode, int attempt, long elapsedMs, string? providerMessageId);
 }

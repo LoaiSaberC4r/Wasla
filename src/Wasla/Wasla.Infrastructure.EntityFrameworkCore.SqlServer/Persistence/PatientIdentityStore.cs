@@ -2,6 +2,8 @@ using Microsoft.EntityFrameworkCore;
 using Wasla.Application.Persistence;
 using Wasla.Domain.Patients;
 using Wasla.Domain.Medications;
+using Wasla.Domain.Common;
+using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Configurations;
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
 internal sealed class PatientIdentityStore(WaslaDbContext db) : IPatientIdentityStore
@@ -27,14 +29,20 @@ internal sealed class PatientIdentityStore(WaslaDbContext db) : IPatientIdentity
         var q = db.Patients.AsQueryable();
         if (c.OnlyUnlinked) q = q.Where(p => !db.PatientAccountLinks.Any(l => l.PatientId == p.Id));
         var email = PatientIdentityEmail.Normalize(c.Email); var phone = c.PhoneNumber?.Trim(); var secondary = c.SecondaryPhoneNumber?.Trim(); var name = c.NameAr?.Trim().ToUpperInvariant();
+        var primaryForms = PhoneNumberPolicy.EgyptianRepresentations(phone);
+        var secondaryForms = PhoneNumberPolicy.EgyptianRepresentations(secondary);
+        var softForms = primaryForms.Concat(secondaryForms).Distinct(StringComparer.Ordinal).ToArray();
         if (email is not null && !softOr) q = q.Where(p => p.Email != null && EF.Property<string>(p, "NormalizedEmail") == email);
         else if (softOr) q = q.Where(p => email != null && p.Email != null && EF.Property<string>(p, "NormalizedEmail") == email ||
+            softForms.Contains(EF.Property<string>(p, PhoneSearchColumn.Name)) || db.PatientContacts.Any(c => c.PatientId == p.Id &&
+                softForms.Contains(EF.Property<string>(c, PhoneSearchColumn.Name))) ||
             phone != null && phone != "" && (p.PhoneNumber == phone || db.PatientContacts.Any(c => c.PatientId == p.Id && c.PhoneNumber == phone)) ||
             secondary != null && secondary != "" && (p.PhoneNumber == secondary || db.PatientContacts.Any(c => c.PatientId == p.Id && c.PhoneNumber == secondary)) || name != null && name != "" && EF.Property<string>(p, "NormalizedSearchNameAr") == name &&
             p.DateOfBirth == c.DateOfBirth && (!c.Gender.HasValue || p.Gender == c.Gender));
         else
         {
-            if (!string.IsNullOrEmpty(phone)) q = q.Where(p => p.PhoneNumber == phone || db.PatientContacts.Any(c => c.PatientId == p.Id && c.PhoneNumber == phone));
+            if (!string.IsNullOrEmpty(phone)) q = q.Where(p => p.PhoneNumber == phone || primaryForms.Contains(EF.Property<string>(p, PhoneSearchColumn.Name)) ||
+                db.PatientContacts.Any(c => c.PatientId == p.Id && (c.PhoneNumber == phone || primaryForms.Contains(EF.Property<string>(c, PhoneSearchColumn.Name)))));
             if (!string.IsNullOrEmpty(name)) q = q.Where(p => EF.Property<string>(p, "NormalizedSearchNameAr").StartsWith(name) || p.NameEn != null && EF.Property<string>(p, "NormalizedSearchNameEn").StartsWith(name));
             if (c.DateOfBirth.HasValue) q = q.Where(p => p.DateOfBirth == c.DateOfBirth);
             if (c.Gender.HasValue) q = q.Where(p => p.Gender == c.Gender);

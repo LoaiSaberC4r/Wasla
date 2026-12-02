@@ -12,11 +12,12 @@ public sealed class PatientClaimRequest : AggregateRoot<Guid>, IAuditableEntity
     public PatientClaimRequest(Guid id, Guid? targetId, string email, Guid? reference, string name, DateOnly dob,
         Gender gender, string? phone, Guid challengeId, string idempotencyKey, string fingerprint, DateTime now) : base(id)
     {
+        if (!PhoneNumberPolicy.TryOptional(phone, out var nationalPhone, allowLandline: true)) throw new ArgumentException("Invalid claim phone.");
         if (id == Guid.Empty || challengeId == Guid.Empty || string.IsNullOrWhiteSpace(name) || name.Trim().Length > 200 ||
             dob == default || dob > DateOnly.FromDateTime(now) || gender is not Gender.Male and not Gender.Female ||
             !PatientIdentityEmail.IsValid(email) || string.IsNullOrEmpty(email) || phone?.Length > 30) throw new ArgumentException("Invalid claim.");
         TargetPatientId = targetId; ClaimantNormalizedEmail = PatientIdentityEmail.Normalize(email)!; PatientReference = reference;
-        ApplicantNameAr = name.Trim(); ApplicantDateOfBirth = dob; ApplicantGender = gender; ApplicantPhoneNumber = phone?.Trim();
+        ApplicantNameAr = name.Trim(); ApplicantDateOfBirth = dob; ApplicantGender = gender; ApplicantPhoneNumber = nationalPhone;
         SourceChallengeId = challengeId; IdempotencyKey = idempotencyKey; RequestFingerprint = fingerprint;
         EvidenceRevision = 1; CreatedOnUtc = SubmittedOnUtc = LastActivityOnUtc = now;
     }
@@ -71,10 +72,14 @@ public sealed class PatientClaimRequest : AggregateRoot<Guid>, IAuditableEntity
     public Result CorrectApplicant(string? name, DateOnly? dob, Gender? gender, string? phone, DateTime now)
     {
         if (Status != PatientClaimStatus.ModificationRequested) return Result.Fail(PatientIdentityErrors.Conflict("PatientClaims.InvalidState"));
+        if (!PhoneNumberPolicy.TryOptional(phone, out var nationalPhone, allowLandline: true, existing: ApplicantPhoneNumber))
+            return Result.Fail(PatientIdentityErrors.Invalid);
         if (name is not null && (string.IsNullOrWhiteSpace(name) || name.Trim().Length > 200) || dob.HasValue && (dob.Value == default || dob.Value > DateOnly.FromDateTime(now)) ||
             gender.HasValue && gender is not (Gender.Male or Gender.Female) || phone?.Length > 30) return Result.Fail(PatientIdentityErrors.Invalid);
         ApplicantNameAr = name?.Trim() ?? ApplicantNameAr; ApplicantDateOfBirth = dob ?? ApplicantDateOfBirth;
-        ApplicantGender = gender ?? ApplicantGender; ApplicantPhoneNumber = phone?.Trim() ?? ApplicantPhoneNumber; return Result.Ok();
+        ApplicantGender = gender ?? ApplicantGender;
+        if (phone is not null) ApplicantPhoneNumber = nationalPhone;
+        return Result.Ok();
     }
     public Result Link(Guid userId, DateTime now)
     {

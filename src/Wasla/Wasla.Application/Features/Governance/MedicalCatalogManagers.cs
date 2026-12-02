@@ -111,7 +111,9 @@ internal sealed class UpdateMedicalCatalogManagerHandler(MedicalCatalogManagerAc
         var user = await accounts.FindAsync(r.Id, ct);
         if (user is null) return Result<MedicalCatalogManagerResponse>.Fail(Error.NotFound("MedicalCatalogManager.NotFound", Wasla.Domain.Resources.ErrorMessage.ApplicationUserNotFound));
         if (await store.EmailExistsAsync(r.Email.Trim().ToLowerInvariant(), user.Id, ct)) return Result<MedicalCatalogManagerResponse>.Fail(GovernanceErrors.EmailAlreadyExists);
-        user.UpdateContact(r.Email, r.PhoneNumber); await store.SaveChangesAsync(ct);
+        var contact = user.UpdateContact(r.Email, r.PhoneNumber);
+        if (contact.IsFailure) return Result<MedicalCatalogManagerResponse>.Fail(contact.Errors);
+        await store.SaveChangesAsync(ct);
         return Result<MedicalCatalogManagerResponse>.Ok(MedicalCatalogManagerAccounts.Map(user));
     }
 }

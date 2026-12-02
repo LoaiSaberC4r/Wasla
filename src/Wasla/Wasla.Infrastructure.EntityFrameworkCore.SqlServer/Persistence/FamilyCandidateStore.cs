@@ -8,6 +8,8 @@ using Wasla.Application.Features.Families;
 using Wasla.Application.Features.Tickets.Common;
 using Wasla.Domain.Archives;
 using Wasla.Domain.Families;
+using Wasla.Domain.Common;
+using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Configurations;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
@@ -28,8 +30,10 @@ internal sealed class FamilyCandidateStore(WaslaDbContext db, ITicketQueueLock l
         // Phone only ranks identities that already match all three required fields.
         // A shared or missing phone never broadens the identity search.
         var phone = criteria.PhoneNumber?.Trim();
+        var phoneForms = PhoneNumberPolicy.EgyptianRepresentations(phone);
         var found = await FamilyIdentitySearch.Exact(eligible, name)
-            .OrderByDescending(p => phone != null && phone != "" && p.PhoneNumber == phone).ThenBy(p => p.Id)
+            .OrderByDescending(p => phoneForms.Contains(EF.Property<string>(p, PhoneSearchColumn.Name)) ||
+                phone != null && phone != "" && p.PhoneNumber == phone).ThenBy(p => p.Id)
             .Select(p => new { p.Id, p.DateOfBirth }).Take(options.Value.SearchMaxCandidates + 1).ToArrayAsync(ct);
         db.Add(new ArchiveAuditEvent("FamilyCandidateSearch", "FamilyCandidate", null, null, actor, clock.UtcNow));
         var results = new List<FamilyCandidateResponse>();

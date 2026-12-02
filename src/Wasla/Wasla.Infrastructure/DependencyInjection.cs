@@ -5,6 +5,7 @@ using Microsoft.Extensions.Options;
 using Wasla.Application.Features.Notifications;
 using Wasla.Application.Media;
 using Wasla.Application.Security;
+using Wasla.Domain.Common;
 using Wasla.Infrastructure.Email;
 using Wasla.Infrastructure.Media;
 using Wasla.Infrastructure.Security;
@@ -49,6 +50,15 @@ public static class DependencyInjection
                 "Password reset options are invalid.")
             .ValidateOnStart();
         services.AddWaslaEmailRendering(configuration);
+        var phoneSettings = configuration.GetSection("PhoneNumbers");
+        services.AddOptions<PhoneNumberOptions>().Configure(o =>
+            {
+                o.DefaultRegion = phoneSettings[nameof(o.DefaultRegion)] ?? PhoneNumberPolicy.DefaultRegion;
+                o.SupportedRegions = phoneSettings.GetSection(nameof(o.SupportedRegions)).Get<string[]>() ?? [PhoneNumberPolicy.DefaultRegion];
+            })
+            .Validate(o => o.DefaultRegion == PhoneNumberPolicy.DefaultRegion && o.SupportedRegions is [PhoneNumberPolicy.DefaultRegion],
+                "This release supports Egyptian phone registration only.")
+            .ValidateOnStart();
         var whatsApp = configuration.GetSection(WhatsAppOptions.SectionName);
         services.AddOptions<WhatsAppOptions>().Configure(options => WhatsAppConfiguration.Bind(whatsApp, options));
         services.AddSingleton<IOptionsChangeTokenSource<WhatsAppOptions>>(
@@ -58,6 +68,9 @@ public static class DependencyInjection
         services.AddHttpClient<IWhatsAppSender, WahaWhatsAppSender>()
             .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false })
             .RemoveAllLoggers();
+        services.AddHttpClient<IWhatsAppReadinessProbe, WahaWhatsAppSender>()
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false })
+            .RemoveAllLoggers();
 
         services.AddSingleton<IAccessTokenService, JwtAccessTokenService>();
         services.AddSingleton<IPasswordResetProtector, PasswordResetProtector>();
@@ -65,4 +78,10 @@ public static class DependencyInjection
 
         return services;
     }
+}
+
+internal sealed class PhoneNumberOptions
+{
+    public string DefaultRegion { get; set; } = PhoneNumberPolicy.DefaultRegion;
+    public string[] SupportedRegions { get; set; } = [PhoneNumberPolicy.DefaultRegion];
 }
