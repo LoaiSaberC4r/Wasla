@@ -29,6 +29,7 @@ public sealed partial class WaslaDbContext(DbContextOptions<WaslaDbContext> opti
 {
     public DbSet<EmailOutboxMessage> EmailOutboxMessages => Set<EmailOutboxMessage>();
     public DbSet<ApplicationUser> ApplicationUsers => Set<ApplicationUser>();
+    public DbSet<AuthenticationDeliveryMessage> AuthenticationDeliveries => Set<AuthenticationDeliveryMessage>();
     public DbSet<Role> Roles => Set<Role>();
     public DbSet<Permission> Permissions => Set<Permission>();
     public DbSet<RolePermission> RolePermissions => Set<RolePermission>();
@@ -167,7 +168,8 @@ public sealed partial class WaslaDbContext(DbContextOptions<WaslaDbContext> opti
         var hasNewArchiveIdentities = HasNewArchiveIdentities;
         await using var identityTransaction = hasNewArchiveIdentities && Database.CurrentTransaction is null
             ? await Database.BeginTransactionAsync(cancellationToken) : null;
-        if (ChangeTracker.Entries<PatientClaimHistory>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))
+        if (ChangeTracker.Entries<PatientClaimHistory>().Any(e => e.State is EntityState.Modified or EntityState.Deleted) ||
+            ChangeTracker.Entries<AccountRecoveryHistory>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))
             throw new InvalidOperationException("Patient claim history is append-only; aggregate retention uses the restricted worker.");
         PrepareArchiveIdentities();
         await CaptureArchiveGovernanceAsync(cancellationToken);

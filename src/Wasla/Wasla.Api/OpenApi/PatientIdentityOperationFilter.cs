@@ -10,13 +10,15 @@ public sealed class PatientIdentityOperationFilter : IOperationFilter
         var controller = context.MethodInfo.DeclaringType;
         var method = context.MethodInfo.Name;
         var legacyRegistration = controller == typeof(AuthController) && method == "RegisterPatient";
+        var recovery = controller == typeof(AccountRecoveryController) || controller == typeof(AccountRecoveryAdminController);
+        var credentialChange = controller == typeof(PatientAuthenticationMethodsController);
         var identity = controller == typeof(PatientOnboardingController) || controller == typeof(PatientsRegistrationController) ||
             controller == typeof(PatientClaimsAdminController) || controller == typeof(PatientDuplicatesAdminController) || legacyRegistration;
-        if (!identity) return;
+        if (!identity && !recovery && !credentialChange) return;
         operation.Parameters ??= [];
-        if (context.ApiDescription.HttpMethod == "POST" && method is not ("Start" or "Verify" or "Activate"))
+        if (identity && context.ApiDescription.HttpMethod == "POST" && method is not ("Start" or "Verify" or "VerifyEmail" or "StartActivation"))
             operation.Parameters.Add(new OpenApiParameter { Name = "Idempotency-Key", In = ParameterLocation.Header,
-                Required = method != "Matches", Description = method == "Matches" ? "Required for ConfirmReuse/ConfirmClaimIdentity; optional for Search." : "UUID; replay with identical payload.",
+                Required = method is not ("Matches" or "Activate"), Description = method == "Matches" ? "Required for ConfirmReuse/ConfirmClaimIdentity. Optional for Search." : "UUID for replay with an identical payload.",
                 Schema = new OpenApiSchema { Type = JsonSchemaType.String, Format = "uuid", MaxLength = 100 } });
         if (controller == typeof(PatientOnboardingController) && method is "ClaimStatus" or "Resubmit")
             operation.Parameters.Add(new OpenApiParameter { Name = "X-Onboarding-Token", In = ParameterLocation.Header, Required = true,
@@ -32,16 +34,19 @@ public sealed class PatientIdentityOperationFilter : IOperationFilter
                 Content = new Dictionary<string, OpenApiMediaType> { ["application/problem+json"] = new() { Schema = context.SchemaGenerator.GenerateSchema(typeof(Microsoft.AspNetCore.Mvc.ProblemDetails), context.SchemaRepository) } } });
         if (operation.RequestBody?.Content is not null)
         {
-            var required = legacyRegistration || controller == typeof(PatientOnboardingController) && method == "Register"
-                ? new[] { "emailVerificationToken" } : controller == typeof(PatientsRegistrationController) && method == "Full"
-                ? new[] { "doctorPracticeId", "nameAr", "dateOfBirth", "gender", "email", "verifiedInPerson", "identityVerificationBasis" } : [];
+            var required = controller == typeof(PatientsRegistrationController) && method == "Full"
+                ? new[] { "doctorPracticeId", "nameAr", "dateOfBirth", "gender", "verifiedInPerson", "identityVerificationBasis" } : [];
             foreach (var content in operation.RequestBody.Content.Values)
                 if (content.Schema is OpenApiSchema { Properties: not null } schema)
                     foreach (var field in schema.Properties.Keys.Where(f => required.Contains(f, StringComparer.OrdinalIgnoreCase)))
                     { schema.Required ??= new HashSet<string>(); schema.Required.Add(field); }
         }
-        if (controller == typeof(PatientClaimsAdminController) && method == "Evidence")
+        if ((controller == typeof(PatientClaimsAdminController) || controller == typeof(AccountRecoveryAdminController)) && method == "Evidence")
             operation.Responses["200"] = new OpenApiResponse { Description = "Private identity evidence stream, Cache-Control:no-store; access audited.",
                 Content = new Dictionary<string, OpenApiMediaType> { ["application/octet-stream"] = new() { Schema = new OpenApiSchema { Type = JsonSchemaType.String, Format = "binary" } } } };
+        if (legacyRegistration || controller == typeof(PatientOnboardingController) && method is "Register" or "Claim")
+            operation.Description = "Submit either the legacy EmailVerificationToken or the channel-aware VerificationToken. Email is required for email registration.";
+        if (controller == typeof(PatientOnboardingController) && method == "Activate")
+            operation.Description = "Submit the opaque invitation token. Explicit channel invitations also require the proof from activation/start and verify.";
     }
 }

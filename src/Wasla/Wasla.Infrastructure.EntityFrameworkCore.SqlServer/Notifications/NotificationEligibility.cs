@@ -122,6 +122,11 @@ public sealed class NotificationEligibility(WaslaDbContext db, IWaslaDataStore s
         var user = await db.ApplicationUsers.AsNoTracking().SingleAsync(u => u.Id == link.ApplicationUserId, ct);
         if (user.UserType != UserType.Patient) return;
         var email = user.Email;
+        if (email is null || user.EmailVerifiedOnUtc is not null)
+        {
+            result.Add(new($"patient:{patientId:N}:user:{user.Id:N}", user.Id, patientId, email));
+            return;
+        }
         var fingerprint = NotificationVerifiedContact.Fingerprint(email);
         var proofs = await db.PatientOnboardingChallenges.AsNoTracking().Where(c => c.NormalizedEmail == email && c.VerifiedOnUtc != null &&
             c.ConsumedOnUtc != null && c.InvalidatedOnUtc == null && (c.Purpose == PatientOnboardingPurpose.Register ||

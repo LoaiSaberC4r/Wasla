@@ -9,6 +9,7 @@ using Wasla.Application.Features.PatientOnboarding;
 using Wasla.Application.Persistence;
 using Wasla.Domain.Archives;
 using Wasla.Domain.Patients;
+using Wasla.Domain.Security;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
@@ -29,6 +30,15 @@ public sealed class PatientIdentityRetention(WaslaDbContext db, IPatientIdentity
                 var old = c.Status; if (!c.Expire(now, o.ClaimInactivityExpiryDays)) continue;
                 db.PatientClaimHistories.Add(new(Guid.NewGuid(), c.Id, c.EvidenceRevision, old, c.Status, PatientClaimAction.Expired, null, now));
                 foreach (var invite in await store.LiveInvitationsAsync(c.Id, null, ct)) invite.Revoke(now);
+                count++;
+            }
+            var recoveries = await db.Set<AccountRecoveryRequest>().Where(r => r.ClosedOnUtc == null && r.ExpiresOnUtc <= now)
+                .OrderBy(r => r.ExpiresOnUtc).Take(o.WorkerBatchSize).ToArrayAsync(ct);
+            foreach (var recovery in recoveries)
+            {
+                var from = recovery.Status;
+                recovery.Close(now, cancel: false);
+                db.Set<AccountRecoveryHistory>().Add(new(Guid.NewGuid(), recovery.Id, recovery.EvidenceRevision, from, recovery.Status, null, now));
                 count++;
             }
             if (o.EvidencePurgingEnabled)
@@ -79,7 +89,8 @@ public sealed class PatientIdentityRetention(WaslaDbContext db, IPatientIdentity
         {
             await store.LockAsync(ct); var cutoff = now.AddHours(-o.ExpiredChallengeCleanupHours);
             var ids = await db.PatientOnboardingChallenges.Where(c => c.OtpExpiresOnUtc < cutoff && (c.ContinuationTokenExpiresOnUtc == null || c.ContinuationTokenExpiresOnUtc < cutoff) &&
-                !db.PatientClaimRequests.Any(r => r.SourceChallengeId == c.Id)).OrderBy(c => c.OtpExpiresOnUtc).Take(o.WorkerBatchSize).Select(c => c.Id).ToArrayAsync(ct);
+                !db.PatientClaimRequests.Any(r => r.SourceChallengeId == c.Id) && !db.Set<AccountRecoveryRequest>().Any(r => r.SourceChallengeId == c.Id))
+                .OrderBy(c => c.OtpExpiresOnUtc).Take(o.WorkerBatchSize).Select(c => c.Id).ToArrayAsync(ct);
             await db.PatientOnboardingChallenges.Where(c => ids.Contains(c.Id)).ExecuteDeleteAsync(ct); await transaction.CommitAsync(ct);
         }
         return count;

@@ -18,6 +18,8 @@ internal sealed class PatientIdentityMediaCompensation(IMediaService media, ISer
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             await using var scope = scopes.CreateAsyncScope(); var db = scope.ServiceProvider.GetRequiredService<WaslaDbContext>();
             var retained = await db.PatientClaimEvidences.AsNoTracking().Where(e => e.PrivateMediaKey != null && _keys.Contains(e.PrivateMediaKey)).Select(e => e.PrivateMediaKey!).ToListAsync(timeout.Token);
+            retained.AddRange(await db.Set<Wasla.Domain.Security.AccountRecoveryEvidence>().AsNoTracking()
+                .Where(e => _keys.Contains(e.PrivateMediaKey)).Select(e => e.PrivateMediaKey).ToArrayAsync(timeout.Token));
             retained.AddRange(await db.Patients.AsNoTracking().Where(p => p.ProfileImageMediaKey != null && _keys.Contains(p.ProfileImageMediaKey))
                 .Select(p => p.ProfileImageMediaKey!).ToArrayAsync(timeout.Token));
             var identities = await db.Patients.AsNoTracking().Where(p => _keys.Contains(p.PersonalIdFrontMediaKey!) || _keys.Contains(p.PersonalIdBackMediaKey!))

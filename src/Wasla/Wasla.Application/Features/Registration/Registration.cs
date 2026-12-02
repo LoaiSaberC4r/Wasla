@@ -45,7 +45,7 @@ public sealed record RegisterDoctorResponse(
 
 public sealed record RegisterPatientCommand(
     string UserName,
-    string Email,
+    string? Email,
     string PhoneNumber,
     string Password,
     string ConfirmPassword,
@@ -57,10 +57,12 @@ public sealed record RegisterPatientCommand(
     MediaUpload? PersonalIdFrontImage,
     MediaUpload? PersonalIdBackImage,
     string? EmailVerificationToken = null,
-    string? IdempotencyKey = null)
+    string? IdempotencyKey = null,
+    string? VerificationToken = null,
+    VerificationChannel? RegistrationChannel = null)
     : ICommand<RegisterPatientResponse>, ITransactionalCommand<WaslaWritePersistence>;
 
-public sealed record RegisterPatientResponse(Guid PatientId, Guid ApplicationUserId, string AccountStatus = "Active");
+public sealed record RegisterPatientResponse(Guid PatientId, Guid ApplicationUserId, string AccountStatus = "Active", bool EmailEnrollmentRequired = false);
 
 internal sealed class RegisterDoctorCommandValidator : AbstractValidator<RegisterDoctorCommand>
 {
@@ -94,7 +96,9 @@ internal sealed class RegisterPatientCommandValidator : AbstractValidator<Regist
     public RegisterPatientCommandValidator(IDateTimeProvider clock)
     {
         RuleFor(command => command.UserName).NotEmpty().WithMessage(ErrorMessage.UserNameRequired).MaximumLength(100);
-        RuleFor(command => command.Email).NotEmpty().WithMessage(ErrorMessage.EmailRequired).EmailAddress().WithMessage(ErrorMessage.EmailInvalid).MaximumLength(200);
+        RuleFor(command => command.Email).NotEmpty().WithMessage(ErrorMessage.EmailRequired).When(command => command.VerificationToken is null);
+        RuleFor(command => command.Email).EmailAddress().WithMessage(ErrorMessage.EmailInvalid).MaximumLength(200).When(command => command.Email is not null);
+        RuleFor(command => command.RegistrationChannel).IsInEnum();
         RuleFor(command => command.PhoneNumber).NotEmpty().WithMessage(ErrorMessage.PhoneNumberRequired).MaximumLength(30);
         RuleFor(command => command.Password).NotEmpty().WithMessage(ErrorMessage.PasswordRequired);
         RuleFor(command => command.ConfirmPassword).Equal(command => command.Password).WithMessage(ErrorMessage.PasswordConfirmationMismatch);
@@ -222,7 +226,7 @@ internal sealed class RegisterDoctorCommandHandler(
                 new(doctorResult.Value.NameAr, doctorResult.Value.NameEn), now), cancellationToken);
             await emailOutbox.QueueAsync(new QueueEmailMessage(
                 $"doctor-registration-received:{doctorId}",
-                userResult.Value.Email,
+                userResult.Value.Email!,
                 email.Subject,
                 email.HtmlBody,
                 email.TextBody), cancellationToken);
@@ -291,7 +295,8 @@ internal sealed class RegisterPatientCommandHandler(Wasla.Application.Features.P
                 UserName = request.UserName, Email = request.Email, PhoneNumber = request.PhoneNumber, Password = request.Password,
                 ConfirmPassword = request.ConfirmPassword, NameAr = request.NameAr, NameEn = request.NameEn, DateOfBirth = request.DateOfBirth,
                 Gender = request.Gender, ProfileImage = request.ProfileImage, PersonalIdFrontImage = request.PersonalIdFrontImage,
-                PersonalIdBackImage = request.PersonalIdBackImage, EmailVerificationToken = request.EmailVerificationToken
+                PersonalIdBackImage = request.PersonalIdBackImage, EmailVerificationToken = request.EmailVerificationToken,
+                VerificationToken = request.VerificationToken, Channel = request.RegistrationChannel
             }, request.IdempotencyKey), cancellationToken);
         if (result.IsFailure) return Result<RegisterPatientResponse>.Fail(result.Errors);
         return Result<RegisterPatientResponse>.Ok(System.Text.Json.JsonSerializer.Deserialize<RegisterPatientResponse>(

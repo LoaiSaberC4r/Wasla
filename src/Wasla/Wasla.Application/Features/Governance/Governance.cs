@@ -507,7 +507,7 @@ internal static class SuperAdminMapper
             record.SuperAdmin.Id,
             record.User.Id,
             record.User.UserName,
-            record.User.Email,
+            record.User.Email!,
             record.User.PhoneNumber,
             record.SuperAdmin.NameAr,
             record.SuperAdmin.NameEn,

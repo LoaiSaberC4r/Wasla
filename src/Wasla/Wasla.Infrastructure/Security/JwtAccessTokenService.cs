@@ -39,11 +39,14 @@ internal sealed class JwtAccessTokenService(
             new(JwtRegisteredClaimNames.Sub, descriptor.ApplicationUserId.ToString()),
             new(JwtClaimTypesCustom.UserId, descriptor.ApplicationUserId.ToString()),
             new(JwtClaimTypesCustom.UserName, descriptor.UserName),
-            new(JwtClaimTypesCustom.Email, descriptor.Email),
             new(UserTypeClaim, descriptor.UserType.ToString()),
             new(PasswordChangeRequiredClaim, descriptor.PasswordChangeRequired.ToString(CultureInfo.InvariantCulture).ToLowerInvariant()),
             new(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
         };
+        if (descriptor.Email is { Length: > 0 } email)
+        {
+            claims.Add(new Claim(JwtClaimTypesCustom.Email, email));
+        }
         claims.AddRange(descriptor.Roles.Select(role => new Claim(JwtClaimTypesCustom.Role, role)));
         claims.AddRange(descriptor.Permissions.Select(permission => new Claim(JwtClaimTypesCustom.Permission, permission)));
         if (descriptor.DoctorId is { } doctorId)

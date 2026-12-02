@@ -14,10 +14,10 @@ internal sealed partial class MedicationReadService(WaslaDbContext db) : IMedica
     public async Task<ClinicalPage<DrugCatalogManagerResponse>> ListAsync(string? search, int page, int size, CancellationToken ct)
     {
         var query = db.ApplicationUsers.AsNoTracking().Where(u => u.UserType == UserType.DrugCatalogManager);
-        if (!string.IsNullOrWhiteSpace(search)) query = query.Where(u => u.UserName.Contains(search) || u.Email.Contains(search));
+        if (!string.IsNullOrWhiteSpace(search)) query = query.Where(u => u.UserName.Contains(search) || u.Email != null && u.Email.Contains(search));
         var count = await query.LongCountAsync(ct);
         var rows = await query.OrderBy(u => u.UserName).ThenBy(u => u.Id).Skip((page - 1) * size).Take(size)
-            .Select(u => new DrugCatalogManagerResponse(u.Id, u.UserName, u.Email, u.PhoneNumber, u.IsActive, u.IsFirstLogin, u.CreatedOnUtc)).ToArrayAsync(ct);
+            .Select(u => new DrugCatalogManagerResponse(u.Id, u.UserName, u.Email!, u.PhoneNumber, u.IsActive, u.IsFirstLogin, u.CreatedOnUtc)).ToArrayAsync(ct);
         return new(rows, count, page, size);
     }
     public async Task<ClinicalPage<DrugCatalogResponse>> CatalogAsync(string? search, DrugCatalogStatus? status, bool doctorSearch, int page, int size, CancellationToken ct)

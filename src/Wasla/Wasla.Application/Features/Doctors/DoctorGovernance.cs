@@ -194,7 +194,7 @@ internal sealed class ListDoctorsQueryHandler(IWaslaDataStore dataStore, IDateTi
             record.Doctor.Id,
             record.Doctor.NameAr,
             record.Doctor.NameEn,
-            record.User.Email,
+            record.User.Email!,
             record.User.PhoneNumber,
             record.Doctor.DateOfBirth,
             record.Doctor.GetAge(today),
@@ -521,7 +521,7 @@ internal sealed class DoctorLifecycleService(
         var email = await emailFactory.CreateAsync(delivery.Model, cancellationToken);
         await emailOutbox.QueueAsync(new QueueEmailMessage(
             $"doctor-{delivery.EventName}:{doctor.Id}:{historyId}",
-            user.Email,
+            user.Email!,
             email.Subject,
             email.HtmlBody,
             email.TextBody), cancellationToken);
@@ -596,7 +596,7 @@ internal static class DoctorMapper
             user.UserName,
             doctor.NameAr,
             doctor.NameEn,
-            user.Email,
+            user.Email!,
             user.PhoneNumber,
             doctor.DateOfBirth,
             doctor.GetAge(today),

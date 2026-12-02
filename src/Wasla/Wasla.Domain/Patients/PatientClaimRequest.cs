@@ -2,6 +2,7 @@ using BuildingBlock.Domain.EntitiesHelper;
 using BuildingBlock.Domain.Primitive;
 using BuildingBlock.Domain.Results;
 using Wasla.Domain.Common;
+using Wasla.Domain.Security;
 
 namespace Wasla.Domain.Patients;
 
@@ -10,19 +11,25 @@ public sealed class PatientClaimRequest : AggregateRoot<Guid>, IAuditableEntity
 {
     private PatientClaimRequest() { }
     public PatientClaimRequest(Guid id, Guid? targetId, string email, Guid? reference, string name, DateOnly dob,
-        Gender gender, string? phone, Guid challengeId, string idempotencyKey, string fingerprint, DateTime now) : base(id)
+        Gender gender, string? phone, Guid challengeId, string idempotencyKey, string fingerprint, DateTime now,
+        VerificationChannel channel = VerificationChannel.Email, bool requiresActivationOtp = false) : base(id)
     {
+        var destination = ClaimDestination(channel, email);
         if (!PhoneNumberPolicy.TryOptional(phone, out var nationalPhone, allowLandline: true)) throw new ArgumentException("Invalid claim phone.");
         if (id == Guid.Empty || challengeId == Guid.Empty || string.IsNullOrWhiteSpace(name) || name.Trim().Length > 200 ||
             dob == default || dob > DateOnly.FromDateTime(now) || gender is not Gender.Male and not Gender.Female ||
-            !PatientIdentityEmail.IsValid(email) || string.IsNullOrEmpty(email) || phone?.Length > 30) throw new ArgumentException("Invalid claim.");
-        TargetPatientId = targetId; ClaimantNormalizedEmail = PatientIdentityEmail.Normalize(email)!; PatientReference = reference;
+            destination is null || phone?.Length > 30) throw new ArgumentException("Invalid claim.");
+        TargetPatientId = targetId; ClaimantNormalizedEmail = destination; PatientReference = reference;
+        ClaimantChannel = channel; RequiresActivationOtp = requiresActivationOtp || channel == VerificationChannel.WhatsApp;
         ApplicantNameAr = name.Trim(); ApplicantDateOfBirth = dob; ApplicantGender = gender; ApplicantPhoneNumber = nationalPhone;
         SourceChallengeId = challengeId; IdempotencyKey = idempotencyKey; RequestFingerprint = fingerprint;
         EvidenceRevision = 1; CreatedOnUtc = SubmittedOnUtc = LastActivityOnUtc = now;
     }
     public Guid? TargetPatientId { get; private set; }
     public string ClaimantNormalizedEmail { get; private set; } = string.Empty;
+    public VerificationChannel ClaimantChannel { get; private set; } = VerificationChannel.Email;
+    public bool RequiresActivationOtp { get; private set; }
+    public string? ApprovedIdentityBinding { get; private set; }
     public Guid? PatientReference { get; private set; }
     public PatientClaimStatus Status { get; private set; } = PatientClaimStatus.PendingReview;
     public string ApplicantNameAr { get; private set; } = string.Empty;
@@ -49,7 +56,7 @@ public sealed class PatientClaimRequest : AggregateRoot<Guid>, IAuditableEntity
     public string RequestFingerprint { get; private set; } = string.Empty;
     public byte[] RowVersion { get; private set; } = [];
     public bool IsTerminal => Status is PatientClaimStatus.Linked or PatientClaimStatus.Rejected or PatientClaimStatus.Expired or PatientClaimStatus.Cancelled;
-    public Result Decide(PatientClaimStatus status, Guid reviewer, string? reason, Guid? target, DateTime now)
+    public Result Decide(PatientClaimStatus status, Guid reviewer, string? reason, Guid? target, DateTime now, string? identityBinding = null)
     {
         if (Status != PatientClaimStatus.PendingReview || reviewer == Guid.Empty ||
             status is not (PatientClaimStatus.ApprovedPendingActivation or PatientClaimStatus.Rejected or PatientClaimStatus.ModificationRequested))
@@ -60,10 +67,21 @@ public sealed class PatientClaimRequest : AggregateRoot<Guid>, IAuditableEntity
         // Pending/modification inactivity runs from the applicant's last submission.
         // Approval issues an invitation and begins its separate activity window.
         if (status != PatientClaimStatus.ModificationRequested) LastActivityOnUtc = now;
-        if (status == PatientClaimStatus.ApprovedPendingActivation) ApprovedTargetPatientId = TargetPatientId = target;
+        if (status == PatientClaimStatus.ApprovedPendingActivation)
+        {
+            ApprovedTargetPatientId = TargetPatientId = target;
+            ApprovedIdentityBinding = identityBinding;
+        }
         if (status == PatientClaimStatus.Rejected) ClosedOnUtc = now;
         return Result.Ok();
     }
+
+    internal static string? ClaimDestination(VerificationChannel channel, string? destination) => channel switch
+    {
+        VerificationChannel.Email when PatientIdentityEmail.IsValid(destination) => PatientIdentityEmail.Normalize(destination),
+        VerificationChannel.WhatsApp => PhoneNumberPolicy.Normalize(destination)?.National,
+        _ => null
+    };
     public Result Resubmit(DateTime now)
     {
         if (Status != PatientClaimStatus.ModificationRequested) return Result.Fail(PatientIdentityErrors.Conflict("PatientClaims.InvalidState"));

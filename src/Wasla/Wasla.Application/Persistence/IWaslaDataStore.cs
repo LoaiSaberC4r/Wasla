@@ -132,6 +132,9 @@ public interface IWaslaDataStore
     Task<bool> EmailExistsAsync(string email, Guid? excludingUserId, CancellationToken cancellationToken);
     Task<ApplicationUser?> FindUserByIdAsync(Guid id, CancellationToken cancellationToken);
     Task<ApplicationUser?> FindUserByIdentifierAsync(string identifier, CancellationToken cancellationToken);
+    Task<ApplicationUser?> FindUserByEmailAsync(string normalizedEmail, CancellationToken cancellationToken);
+    Task<ApplicationUser?> FindUserByUserNameAsync(string userName, CancellationToken cancellationToken);
+    Task<ApplicationUser?> FindPatientUserByVerifiedMobileAsync(string nationalMobile, CancellationToken cancellationToken);
     Task<UserAccessSnapshot?> GetAccessSnapshotAsync(Guid applicationUserId, CancellationToken cancellationToken);
     Task<Doctor?> FindDoctorByIdAsync(Guid doctorId, CancellationToken cancellationToken);
     Task<Doctor?> FindDoctorByUserIdAsync(Guid applicationUserId, CancellationToken cancellationToken);

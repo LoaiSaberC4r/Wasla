@@ -72,9 +72,9 @@ internal sealed class DiagnosticReadService(WaslaDbContext db) : IDiagnosticRead
     public async Task<ClinicalPage<MedicalCatalogManagerResponse>> ListAsync(string? search, int page, int size, CancellationToken ct)
     {
         var q = db.ApplicationUsers.AsNoTracking().Where(u => u.UserType == Wasla.Domain.Common.UserType.MedicalCatalogManager);
-        if (!string.IsNullOrWhiteSpace(search)) q = q.Where(u => u.UserName.Contains(search) || u.Email.Contains(search));
+        if (!string.IsNullOrWhiteSpace(search)) q = q.Where(u => u.UserName.Contains(search) || u.Email != null && u.Email.Contains(search));
         return new(await q.OrderBy(u => u.UserName).ThenBy(u => u.Id).Skip((Page(page) - 1) * Size(size)).Take(Size(size))
-            .Select(u => new MedicalCatalogManagerResponse(u.Id, u.UserName, u.Email, u.PhoneNumber, u.IsActive, u.IsFirstLogin, u.CreatedOnUtc)).ToArrayAsync(ct), await q.LongCountAsync(ct), Page(page), Size(size));
+            .Select(u => new MedicalCatalogManagerResponse(u.Id, u.UserName, u.Email!, u.PhoneNumber, u.IsActive, u.IsFirstLogin, u.CreatedOnUtc)).ToArrayAsync(ct), await q.LongCountAsync(ct), Page(page), Size(size));
     }
     public Task<ClinicalPage<MedicalCatalogResponse>> CatalogAsync(SearchMedicalCatalogQuery q, IReadOnlyList<string> p, CancellationToken ct)
         => q.Kind == DiagnosticKind.Lab ? LabCatalogAsync(q, p, ct) : RadiologyCatalogAsync(q, p, ct);

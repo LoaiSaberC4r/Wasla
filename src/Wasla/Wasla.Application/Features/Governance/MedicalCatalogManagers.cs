@@ -62,7 +62,7 @@ internal sealed class MedicalCatalogManagerAccounts(IWaslaDataStore store, ICurr
         return user?.UserType == UserType.MedicalCatalogManager ? user : null;
     }
     public static MedicalCatalogManagerResponse Map(ApplicationUser u)
-        => new(u.Id, u.UserName, u.Email, u.PhoneNumber, u.IsActive, u.IsFirstLogin, u.CreatedOnUtc);
+        => new(u.Id, u.UserName, u.Email!, u.PhoneNumber, u.IsActive, u.IsFirstLogin, u.CreatedOnUtc);
 }
 internal sealed class ListMedicalCatalogManagersHandler(MedicalCatalogManagerAccounts accounts, IMedicalCatalogManagerReader reader)
     : IQueryHandler<ListMedicalCatalogManagersQuery, ClinicalPage<MedicalCatalogManagerResponse>>

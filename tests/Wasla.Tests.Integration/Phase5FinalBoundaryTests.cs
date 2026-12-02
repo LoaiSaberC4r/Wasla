@@ -13,7 +13,7 @@ namespace Wasla.Tests.Integration;
 public sealed class Phase5FinalBoundaryTests
 {
     [Fact, Trait("Category", "SQLServerConcurrency")]
-    public async Task Full_creation_racing_verified_email_change_has_one_identity_and_no_partial_account()
+    public async Task Full_creation_racing_verified_contact_email_change_has_one_patient_and_no_partial_account()
     {
         await using var app = await Phase13ApiFixture.CreateAsync(true);
         using var patient = await app.ClientAsync("patient"); using var staff = await app.ClientAsync("reception");
@@ -43,13 +43,13 @@ public sealed class Phase5FinalBoundaryTests
             await app.WithDbAsync(async db =>
             {
                 Assert.Equal(1, await db.Patients.CountAsync(p => p.Email == email));
-                Assert.Equal(1, await db.ApplicationUsers.CountAsync(u => u.Email == email));
+                Assert.Equal(fullWon ? 1 : 0, await db.ApplicationUsers.CountAsync(u => u.Email == email));
                 Assert.Equal(fullWon ? 3 : 2, await db.PatientAccountLinks.CountAsync());
                 Assert.Equal(fullWon ? 1 : 0, await db.PatientActivationInvitations.CountAsync());
                 var originalPatient = await db.Patients.SingleAsync(p => p.Id == app.PatientId);
                 var originalUser = await db.ApplicationUsers.SingleAsync(u => u.UserName == "patient");
                 Assert.Equal(fullWon ? "patient@example.test" : email, originalPatient.Email);
-                Assert.Equal(originalPatient.Email, originalUser.Email);
+                Assert.Equal("patient@example.test", originalUser.Email);
                 Assert.False(await db.ApplicationUsers.AnyAsync(u => u.UserType == UserType.Patient &&
                     !db.PatientAccountLinks.Any(l => l.ApplicationUserId == u.Id)));
             });
@@ -68,7 +68,7 @@ public sealed class Phase5FinalBoundaryTests
             Assert.Equal(HttpStatusCode.Accepted, response.StatusCode); return (await JsonAsync(response)).GetProperty("requestId").GetGuid();
         }
         var first = await Start(); var cooldown = await Start(); Assert.NotEqual(first, cooldown);
-        await app.WithDbAsync(async db => { Assert.Equal(1, await db.PatientOnboardingChallenges.CountAsync()); Assert.Equal(1, await db.EmailOutboxMessages.CountAsync(m => m.RecipientEmail == email)); });
+        await app.WithDbAsync(async db => { Assert.Equal(1, await db.PatientOnboardingChallenges.CountAsync()); Assert.Equal(1, await db.AuthenticationDeliveries.CountAsync(m => m.Destination == email)); });
         var code = await Code(app, first); app.Clock.UtcNow = app.Clock.UtcNow.AddMinutes(10);
         using var expired = await client.PostAsJsonAsync("/api/v1/patient-onboarding/verify-email", new { requestId = first, otp = code }, TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.BadRequest, expired.StatusCode);
@@ -117,7 +117,7 @@ public sealed class Phase5FinalBoundaryTests
 
     private static async Task<string> Code(Phase13ApiFixture app, Guid id)
     {
-        string text = ""; await app.WithDbAsync(async db => text = (await db.EmailOutboxMessages.SingleAsync(m => m.IdempotencyKey == "patient-otp:" + id.ToString("N"))).TextBody!);
+        var text = await AuthenticationDeliveryTestMailbox.TextAsync(app.Services, id, TestContext.Current.CancellationToken);
         return Regex.Match(text, @"Verification code: (\d+)", RegexOptions.CultureInvariant).Groups[1].Value;
     }
 }

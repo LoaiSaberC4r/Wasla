@@ -33,7 +33,7 @@ internal static class Phase17NotificationFixture
     internal static async Task TrustEmailAsync(WaslaDbContext db, Guid userId, DateTime now)
     {
         var user = await db.ApplicationUsers.SingleAsync(u => u.Id == userId);
-        var proof = new PatientOnboardingChallenge(Guid.NewGuid(), PatientOnboardingPurpose.EmailChange, user.Email, userId, null, "test-only-hash", now, now.AddMinutes(10), 5);
+        var proof = new PatientOnboardingChallenge(Guid.NewGuid(), PatientOnboardingPurpose.EmailChange, user.Email!, userId, null, "test-only-hash", now, now.AddMinutes(10), 5);
         proof.Verify("test-token", PatientOnboardingAction.EmailChange, now, now.AddMinutes(5)); proof.Consume(now, "test-only-fingerprint");
         db.PatientOnboardingChallenges.Add(proof);
     }

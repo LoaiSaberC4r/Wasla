@@ -61,7 +61,7 @@ internal sealed class DrugCatalogManagerAccounts(IWaslaDataStore store, ICurrent
         return user?.UserType == UserType.DrugCatalogManager ? user : null;
     }
     public static DrugCatalogManagerResponse Map(ApplicationUser u)
-        => new(u.Id, u.UserName, u.Email, u.PhoneNumber, u.IsActive, u.IsFirstLogin, u.CreatedOnUtc);
+        => new(u.Id, u.UserName, u.Email!, u.PhoneNumber, u.IsActive, u.IsFirstLogin, u.CreatedOnUtc);
 }
 internal sealed class ListDrugCatalogManagersHandler(DrugCatalogManagerAccounts accounts, IDrugCatalogManagerReader reader)
     : IQueryHandler<ListDrugCatalogManagersQuery, ClinicalPage<DrugCatalogManagerResponse>>

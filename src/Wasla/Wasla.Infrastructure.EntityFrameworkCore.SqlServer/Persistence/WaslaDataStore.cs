@@ -37,14 +37,24 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
     public Task<ApplicationUser?> FindUserByIdAsync(Guid id, CancellationToken cancellationToken)
         => dbContext.ApplicationUsers.SingleOrDefaultAsync(user => user.Id == id, cancellationToken);
 
-    public Task<ApplicationUser?> FindUserByIdentifierAsync(string identifier, CancellationToken cancellationToken)
+    public async Task<ApplicationUser?> FindUserByIdentifierAsync(string identifier, CancellationToken cancellationToken)
     {
-        var normalizedEmail = identifier.Trim().ToLowerInvariant();
-        var normalizedUserName = identifier.Trim();
-        return dbContext.ApplicationUsers.SingleOrDefaultAsync(
-            user => user.Email == normalizedEmail || user.UserName == normalizedUserName,
-            cancellationToken);
+        var value = identifier.Trim();
+        var byEmail = await FindUserByEmailAsync(value.ToLowerInvariant(), cancellationToken);
+        var byUserName = await FindUserByUserNameAsync(value, cancellationToken);
+        return byEmail is not null && byUserName is not null && byEmail.Id != byUserName.Id
+            ? null : byEmail ?? byUserName;
     }
+
+    public Task<ApplicationUser?> FindUserByEmailAsync(string normalizedEmail, CancellationToken cancellationToken)
+        => dbContext.ApplicationUsers.SingleOrDefaultAsync(user => user.Email == normalizedEmail, cancellationToken);
+
+    public Task<ApplicationUser?> FindUserByUserNameAsync(string userName, CancellationToken cancellationToken)
+        => dbContext.ApplicationUsers.SingleOrDefaultAsync(user => user.UserName == userName, cancellationToken);
+
+    public Task<ApplicationUser?> FindPatientUserByVerifiedMobileAsync(string nationalMobile, CancellationToken cancellationToken)
+        => dbContext.ApplicationUsers.SingleOrDefaultAsync(user => user.VerifiedMobileNumber == nationalMobile &&
+            user.UserType == UserType.Patient && user.MobileVerifiedOnUtc != null, cancellationToken);
 
     public async Task<UserAccessSnapshot?> GetAccessSnapshotAsync(
         Guid applicationUserId,
@@ -354,7 +364,7 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
                 doctor.NameAr.Contains(search) ||
                 doctor.NameEn != null && doctor.NameEn.Contains(search) ||
                 doctor.ApplicationUser.UserName.Contains(search) ||
-                doctor.ApplicationUser.Email.Contains(search) ||
+                doctor.ApplicationUser.Email != null && doctor.ApplicationUser.Email.Contains(search) ||
                 doctor.ApplicationUser.PhoneNumber != null && (doctor.ApplicationUser.PhoneNumber.Contains(search) ||
                     phoneForms.Contains(doctor.ApplicationUser.PhoneNumber.Replace(" ", "").Replace(".", "").Replace("-", "").Replace("(", "").Replace(")", ""))));
         }
@@ -421,7 +431,7 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
                 admin.NameAr.Contains(search) ||
                 admin.NameEn != null && admin.NameEn.Contains(search) ||
                 admin.ApplicationUser.UserName.Contains(search) ||
-                admin.ApplicationUser.Email.Contains(search));
+                admin.ApplicationUser.Email != null && admin.ApplicationUser.Email.Contains(search));
         }
 
         var total = await query.LongCountAsync(cancellationToken);
@@ -663,7 +673,7 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
         {
             query = query.Where(item => item.Doctor.NameAr.Contains(normalizedSearch) ||
                                         item.Doctor.NameEn != null && item.Doctor.NameEn.Contains(normalizedSearch) ||
-                                        item.User.Email.Contains(normalizedSearch) || item.User.UserName.Contains(normalizedSearch));
+                                        item.User.Email != null && item.User.Email.Contains(normalizedSearch) || item.User.UserName.Contains(normalizedSearch));
         }
 
         var count = await query.LongCountAsync(cancellationToken);
@@ -674,7 +684,7 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
                 item.Doctor.Id,
                 item.Doctor.NameAr,
                 item.Doctor.NameEn,
-                item.User.Email,
+                item.User.Email!,
                 item.Request.Type,
                 item.Request.Status,
                 item.Request.CurrentRevisionNumber,
@@ -1399,24 +1409,31 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
         var actorIds = bookingActorApplicationUserIds.Distinct().ToArray();
         var recipients = new List<ReservationNotificationRecipientRecord>();
 
-        recipients.AddRange(await dbContext.Patients.AsNoTracking()
-            .Where(patient => targetPatientIds.Contains(patient.Id) && patient.Email != null)
-            .Select(patient => new ReservationNotificationRecipientRecord(patient.Id, null, patient.Email!))
+        var patientEmails = from patient in dbContext.Patients.AsNoTracking()
+            join link in dbContext.PatientAccountLinks.AsNoTracking() on patient.Id equals link.PatientId into links
+            from link in links.DefaultIfEmpty()
+            join user in dbContext.ApplicationUsers.AsNoTracking() on link.ApplicationUserId equals user.Id into users
+            from user in users.DefaultIfEmpty()
+            let email = user == null ? patient.Email : user.Email == null ? null :
+                user.EmailVerifiedOnUtc != null ? user.Email : patient.Email
+            where email != null
+            select new { PatientId = patient.Id, Email = email! };
+
+        recipients.AddRange(await patientEmails.Where(patient => targetPatientIds.Contains(patient.PatientId))
+            .Select(patient => new ReservationNotificationRecipientRecord(patient.PatientId, null, patient.Email))
             .ToArrayAsync(cancellationToken));
 
         recipients.AddRange(await (
                 from contact in dbContext.PatientContacts.AsNoTracking()
-                join responsible in dbContext.Patients.AsNoTracking()
-                    on contact.LinkedPatientId equals responsible.Id
+                join responsible in patientEmails on contact.LinkedPatientId equals responsible.PatientId
                 where targetPatientIds.Contains(contact.PatientId) &&
                       contact.IsPrimary &&
                       contact.LinkedPatientId != null &&
-                      responsible.Email != null &&
                       (contact.RelationshipType == PatientContactRelationshipType.Father ||
                        contact.RelationshipType == PatientContactRelationshipType.Mother ||
                        contact.RelationshipType == PatientContactRelationshipType.Guardian ||
                        contact.RelationshipType == PatientContactRelationshipType.LegalGuardian)
-                select new ReservationNotificationRecipientRecord(contact.PatientId, null, responsible.Email!))
+                select new ReservationNotificationRecipientRecord(contact.PatientId, null, responsible.Email))
             .ToArrayAsync(cancellationToken));
 
         var adultCutoff = today.AddYears(-18);
@@ -1428,24 +1445,23 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
                     on subjectMember.PatientId equals subjectPatient.Id
                 join responsibleMember in dbContext.FamilyMembers.AsNoTracking()
                     on subjectMember.FamilyId equals responsibleMember.FamilyId
-                join responsiblePatient in dbContext.Patients.AsNoTracking()
-                    on responsibleMember.PatientId equals responsiblePatient.Id
+                join responsiblePatient in patientEmails on responsibleMember.PatientId equals responsiblePatient.PatientId
                 where targetPatientIds.Contains(subjectMember.PatientId) &&
                       family.Status == FamilyStatus.Active &&
                       subjectMember.IsActive && responsibleMember.IsActive &&
                       subjectMember.Role == FamilyMemberRole.Child &&
                       subjectPatient.DateOfBirth > adultCutoff &&
-                      responsiblePatient.Email != null &&
                       (responsibleMember.Role == FamilyMemberRole.Father ||
                        responsibleMember.Role == FamilyMemberRole.Mother ||
                        responsibleMember.Role == FamilyMemberRole.LegalGuardian)
                 select new ReservationNotificationRecipientRecord(
-                    subjectMember.PatientId, null, responsiblePatient.Email!))
+                    subjectMember.PatientId, null, responsiblePatient.Email))
             .ToArrayAsync(cancellationToken));
 
         recipients.AddRange(await dbContext.ApplicationUsers.AsNoTracking()
             .Where(user => actorIds.Contains(user.Id) && user.IsActive)
-            .Select(user => new ReservationNotificationRecipientRecord(null, user.Id, user.Email))
+            .Where(user => user.Email != null)
+            .Select(user => new ReservationNotificationRecipientRecord(null, user.Id, user.Email!))
             .ToArrayAsync(cancellationToken));
 
         return recipients;

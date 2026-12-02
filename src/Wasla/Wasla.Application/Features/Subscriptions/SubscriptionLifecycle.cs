@@ -113,7 +113,7 @@ public sealed class SubscriptionLifecycle(ISubscriptionDataStore store, IWaslaDa
             _ => throw new InvalidOperationException("Unsupported subscription email event.")
         };
         var email = await factory.CreateAsync(model, ct);
-        await outbox.QueueAsync(new QueueEmailMessage(key, user.Email, email.Subject, email.HtmlBody, email.TextBody), ct);
+        await outbox.QueueAsync(new QueueEmailMessage(key, user.Email!, email.Subject, email.HtmlBody, email.TextBody), ct);
         var templateCode = eventType switch
         {
             "TrialStarted" => EmailTemplateKeys.TrialStarted,

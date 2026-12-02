@@ -4,11 +4,12 @@ using BuildingBlock.Application.Abstraction.Persistence;
 using Wasla.Application.Persistence;
 using Wasla.Domain.Patients;
 using Wasla.Domain.Common;
+using Wasla.Domain.Security;
 using FluentValidation;
 
 namespace Wasla.Application.Features.PatientOnboarding;
 
-public enum PatientIdentityMutation { Start, Verify, Register, Full, ConfirmReuse, ConfirmClaimIdentity, SubmitClaim, ResubmitClaim, Activate, Resend, Approve, Reject, Modify, ResolveDuplicate }
+public enum PatientIdentityMutation { Start, Verify, Register, Full, ConfirmReuse, ConfirmClaimIdentity, SubmitClaim, ResubmitClaim, Activate, Resend, Approve, Reject, Modify, ResolveDuplicate, StartActivation }
 public enum PatientIdentityRead { Matches, OwnClaim, Claims, ClaimDetails, ClaimEvidence, ClaimHistory, Duplicates, DuplicateDetails }
 // Product-specific CQRS envelope; all identity writes share the existing Wasla transaction behavior.
 public sealed record PatientIdentityCommand(PatientIdentityMutation Operation, PatientIdentityInput Input,
@@ -18,8 +19,11 @@ public sealed record PatientIdentityQuery(PatientIdentityRead Operation, Patient
 public sealed class PatientIdentityInput
 {
     public string? Email { get; set; }
+    public VerificationChannel? Channel { get; set; }
+    public string? Destination { get; set; }
     public PatientOnboardingPurpose Purpose { get; set; }
     public Guid? PatientReference { get; set; }
+    public Guid? ClaimRequestId { get; set; }
     public Guid RequestId { get; set; }
     public string? Otp { get; set; }
     public string? EmailVerificationToken { get; set; }
@@ -77,8 +81,10 @@ internal sealed class PatientIdentityCommandValidator : AbstractValidator<Patien
     {
         RuleFor(x => x.Input).NotNull();
         RuleFor(x => x.IdempotencyKey).Must(k => k is { Length: <= 100 } && Guid.TryParse(k, out _))
-            .When(x => x.Operation is not (PatientIdentityMutation.Start or PatientIdentityMutation.Verify or PatientIdentityMutation.Activate));
+            .When(x => x.Operation is not (PatientIdentityMutation.Start or PatientIdentityMutation.Verify or PatientIdentityMutation.Activate or PatientIdentityMutation.StartActivation));
         RuleFor(x => x.Input.Email).MaximumLength(200).EmailAddress().When(x => x.Input.Email is not null);
+        RuleFor(x => x.Input.Destination).MaximumLength(200);
+        RuleFor(x => x.Input.Channel).IsInEnum();
         RuleFor(x => x.Input.DoctorPracticeId).NotEmpty().When(x => x.Operation is PatientIdentityMutation.Full or PatientIdentityMutation.ConfirmReuse or PatientIdentityMutation.ConfirmClaimIdentity);
         RuleFor(x => x.Input.EvidenceTypes).Must(e => e is not null && e.Count is >= 1 and <= 5 && e.All(Enum.IsDefined)).When(x => x.Operation is PatientIdentityMutation.SubmitClaim or PatientIdentityMutation.ResubmitClaim);
         RuleFor(x => x.Input.Reason).NotEmpty().WithErrorCode("Patient.Invalid").WithMessage(Wasla.Domain.Resources.ErrorMessage.PatientIdentityInvalid)

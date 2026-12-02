@@ -8,12 +8,14 @@ using Microsoft.AspNetCore.RateLimiting;
 using Wasla.Application.Features.Auth;
 using Wasla.Application.Features.Registration;
 using Wasla.Domain.Common;
+using Wasla.Domain.Security;
 
 namespace Wasla.Api.Controllers;
 
 [ApiController]
 [ApiVersion("1.0")]
 [Route("api/v{version:apiVersion}/auth")]
+[ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 public sealed class AuthController(ISender sender) : ControllerBase
 {
     [HttpPost("login")]
@@ -82,7 +84,8 @@ public sealed class AuthController(ISender sender) : ControllerBase
             request.Gender,
             ToUpload(request.ProfileImage),
             ToUpload(request.PersonalIdFrontImage),
-            ToUpload(request.PersonalIdBackImage), request.EmailVerificationToken, Request.Headers["Idempotency-Key"].ToString()), cancellationToken);
+            ToUpload(request.PersonalIdBackImage), request.EmailVerificationToken, Request.Headers["Idempotency-Key"].ToString(),
+            request.VerificationToken, request.RegistrationChannel), cancellationToken);
         return result.IsSuccess
             ? StatusCode(StatusCodes.Status201Created, result.Value)
             : result.Errors.ToActionProblem(cancellationToken);
@@ -91,10 +94,16 @@ public sealed class AuthController(ISender sender) : ControllerBase
     [HttpPost("forgot-password/request-otp")]
     [AllowAnonymous]
     [EnableRateLimiting("password-reset-request")]
+    [ProducesResponseType<PasswordResetRequestResponse>(200)]
+    [ProducesResponseType<PasswordResetRequestResponse>(202)]
     public async Task<IActionResult> RequestOtp(
         RequestPasswordResetOtpCommand command,
         CancellationToken cancellationToken)
-        => (await sender.Send(command, cancellationToken)).ToIActionResult(cancellationToken);
+    {
+        var result = await sender.Send(command, cancellationToken);
+        return result.IsSuccess && (command.Channel.HasValue || command.Destination is not null)
+            ? Accepted(result.Value) : result.ToIActionResult(cancellationToken);
+    }
 
     [HttpPost("forgot-password/verify-otp")]
     [AllowAnonymous]
@@ -102,7 +111,11 @@ public sealed class AuthController(ISender sender) : ControllerBase
     public async Task<IActionResult> VerifyOtp(
         VerifyPasswordResetOtpCommand command,
         CancellationToken cancellationToken)
-        => (await sender.Send(command, cancellationToken)).ToIActionResult(cancellationToken);
+    {
+        var result = await sender.Send(command, cancellationToken);
+        return result.IsSuccess && result.Value.Rejection is { } error
+            ? new[] { error }.ToActionProblem(cancellationToken) : result.ToIActionResult(cancellationToken);
+    }
 
     [HttpPost("forgot-password/reset")]
     [AllowAnonymous]
@@ -140,8 +153,10 @@ public sealed class RegisterDoctorRequest
 public sealed class RegisterPatientRequest
 {
     public string? EmailVerificationToken { get; set; }
+    public string? VerificationToken { get; set; }
+    public VerificationChannel? RegistrationChannel { get; set; }
     public string UserName { get; set; } = string.Empty;
-    public string Email { get; set; } = string.Empty;
+    public string? Email { get; set; }
     public string PhoneNumber { get; set; } = string.Empty;
     public string Password { get; set; } = string.Empty;
     public string ConfirmPassword { get; set; } = string.Empty;

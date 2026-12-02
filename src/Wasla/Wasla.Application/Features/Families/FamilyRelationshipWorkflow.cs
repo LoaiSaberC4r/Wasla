@@ -670,6 +670,7 @@ public sealed class FamilyRelationshipWorkflowService(
 
     private async Task QueueNotificationAsync(FamilyRelationshipRequestRecord record, FamilyRelationshipRequestAction action, string? message, CancellationToken cancellationToken)
     {
+        if (record.Submitter.Email is not { } destination) return;
         // Reviewer free text may contain confidential identity/conflict information.
         // Status notifications never distribute that private review text.
         var name = new EmailName(record.Requester.NameAr, record.Requester.NameEn);
@@ -684,7 +685,7 @@ public sealed class FamilyRelationshipWorkflowService(
         var content = await emailFactory.CreateAsync(model, cancellationToken);
         await emailOutbox.QueueAsync(new QueueEmailMessage(
             $"family-relationship:{record.Request.Id}:revision-{record.Request.CurrentRevisionNumber}:{action}",
-            record.Submitter.Email, content.Subject, content.HtmlBody, content.TextBody), cancellationToken);
+            destination, content.Subject, content.HtmlBody, content.TextBody), cancellationToken);
     }
 }
 

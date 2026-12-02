@@ -124,6 +124,7 @@ public static class CommercialPermissionCatalog
             PermissionNames.PatientClaimsRequestModification,
             PermissionNames.PatientDuplicatesView,
             PermissionNames.PatientDuplicatesResolve,
+            .. PermissionNames.AccountRecoveryReviewDefaults,
             PermissionNames.NotificationsSettingsView,
             PermissionNames.NotificationsSettingsManage,
             PermissionNames.NotificationsDeliveriesView,

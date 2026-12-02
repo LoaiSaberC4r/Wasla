@@ -92,6 +92,13 @@ public sealed partial class WhatsAppConfiguration(IOptionsMonitor<WhatsAppOption
         uri.HostNameType == UriHostNameType.Dns && uri.UserInfo.Length == 0 && uri.AbsolutePath == "/" &&
         uri.Query.Length == 0 && uri.Fragment.Length == 0 ? new Uri(uri, "/api/sendText") : null;
 
+    public static bool SupportsAuthenticationTransport(WhatsAppOptions options) =>
+        string.Equals(options.Provider, "WAHA", StringComparison.OrdinalIgnoreCase) && Endpoint(options) is not null &&
+        options.ApiKey is { Length: >= 1 and <= 512 } && options.ApiKey != "REPLACE_WITH_ACTUAL_WAHA_API_KEY" &&
+        options.ApiKey.All(c => c is >= '!' and <= '~') && options.Session is { Length: >= 1 and <= 64 } &&
+        options.Session.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') && options.TimeoutSeconds is >= 1 and <= 60 &&
+        options.Readiness is { TimeoutSeconds: >= 1 and <= 60 };
+
     [LoggerMessage(EventId = 4714, Level = LogLevel.Warning, Message = "WhatsApp configuration is invalid or outside its activation window. Delivery is disabled.")]
     private static partial void Invalid(ILogger logger);
 }

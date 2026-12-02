@@ -353,7 +353,7 @@ internal sealed class UpdateMyPatientProfileCommandHandler(
         // Only an explicit change to this linked patient's own phone updates the account destination.
         var accountPhone = changedPhone || PhoneNumberPolicy.Equivalent(user.PhoneNumber, request.PhoneNumber)
             ? request.PhoneNumber : user.PhoneNumber;
-        var contact = user.UpdateContact(changedEmail ? PatientIdentityEmail.Normalize(request.Email)! : user.Email, accountPhone);
+        var contact = user.UpdateContactPhone(accountPhone);
         if (contact.IsFailure) return Result<PatientProfileResponse>.Fail(contact.Errors);
 
         string? newKey = null;

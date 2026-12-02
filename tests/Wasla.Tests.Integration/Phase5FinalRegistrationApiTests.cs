@@ -8,6 +8,7 @@ using Wasla.Domain.Security;
 using Wasla.Domain.Common;
 using static Wasla.Tests.Integration.Phase13ApiFixture;
 using BuildingBlock.Application.Abstraction.Encryption;
+using Wasla.Application.Security;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -95,15 +96,17 @@ internal static class Phase5IdentityApi
     internal static async Task<string> VerifyAsync(Phase13ApiFixture app, HttpClient client, string email, string purpose, Guid? patientReference = null)
     {
         using var start = await client.PostAsJsonAsync("/api/v1/patient-onboarding/start", new { email, purpose, patientReference }, TestContext.Current.CancellationToken); Assert.Equal(HttpStatusCode.Accepted, start.StatusCode);
-        var id = (await JsonAsync(start)).GetProperty("requestId").GetGuid(); string text = "";
-        await app.WithDbAsync(async db => text = (await db.EmailOutboxMessages.SingleAsync(m => m.IdempotencyKey == "patient-otp:" + id.ToString("N"))).TextBody!);
+        var id = (await JsonAsync(start)).GetProperty("requestId").GetGuid();
+        var text = await AuthenticationDeliveryTestMailbox.TextAsync(app.Services, id, TestContext.Current.CancellationToken);
         var otp = Regex.Match(text, @"Verification code: (\d+)", RegexOptions.CultureInvariant).Groups[1].Value;
         using var verified = await client.PostAsJsonAsync("/api/v1/patient-onboarding/verify-email", new { requestId = id, otp }, TestContext.Current.CancellationToken); Assert.Equal(HttpStatusCode.OK, verified.StatusCode);
         return (await JsonAsync(verified)).GetProperty("verificationToken").GetString()!;
     }
     internal static async Task<string> InvitationAsync(Phase13ApiFixture app, string email)
     {
-        string text = ""; await app.WithDbAsync(async db => text = (await db.EmailOutboxMessages.Where(m => m.RecipientEmail == email && m.IdempotencyKey.StartsWith("patient-full-invite:")).OrderByDescending(m => m.CreatedOnUtc).FirstAsync()).TextBody!);
+        string text = ""; await app.WithDbAsync(async db => text = AuthenticationDeliveryTestMailbox.Text(app.Services,
+            await db.AuthenticationDeliveries.Where(m => m.Destination == email && m.Purpose == AuthenticationDeliveryPurpose.ActivationInvitation)
+                .OrderByDescending(m => m.CreatedOnUtc).FirstAsync(TestContext.Current.CancellationToken)));
         var token = Regex.Match(text, @"(?m)^رمز التفعيل \| Activation Token\r?\n([A-Za-z0-9_-]+)\r?$", RegexOptions.CultureInvariant);
         Assert.True(token.Success, "The activation email must contain a labelled token.");
         return token.Groups[1].Value;

@@ -63,7 +63,7 @@ public sealed class Phase5FinalIdentityTransitionTests
     }
 
     [Fact]
-    public async Task Verified_email_change_is_atomic_and_conflict_preserves_both_original_emails()
+    public async Task Verified_profile_email_change_preserves_sign_in_email_and_rejects_conflicting_profiles()
     {
         await using var app = await Phase13ApiFixture.CreateAsync(); using var patient = await app.ClientAsync("patient");
         await app.WithDbAsync(async db => { var p = await db.Patients.SingleAsync(p => p.Id == app.PatientId); Assert.True(p.UpdateProfile(p.NameAr, p.NameEn, "01000000000", "patient@example.test").IsSuccess); db.Patients.Add(Patient.Create(Guid.NewGuid(), "حساب آخر تجريبي", null, new(1990, 1, 1), Gender.Male, "01000000001", "occupied@example.test", null, null, null, app.Today).Value); await db.SaveChangesAsync(); });
@@ -77,7 +77,7 @@ public sealed class Phase5FinalIdentityTransitionTests
             var proof = await Phase5IdentityApi.VerifyAsync(app, patient, destination, "EmailChange"); var profile = await GetAsync(patient, "/api/v1/patients/me");
             using var form = new MultipartFormDataContent(); foreach (var (key, value) in new Dictionary<string, string> { ["nameAr"] = profile.GetProperty("nameAr").GetString()!, ["phoneNumber"] = "01000000000", ["email"] = destination, ["rowVersion"] = profile.GetProperty("rowVersion").GetString()!, ["emailVerificationToken"] = proof }) form.Add(new StringContent(value), key);
             using var response = await patient.PutAsync("/api/v1/patients/me", form, TestContext.Current.CancellationToken); Assert.Equal(destination.StartsWith("occupied", StringComparison.Ordinal) ? HttpStatusCode.Conflict : HttpStatusCode.OK, response.StatusCode);
-            await app.WithDbAsync(async db => { var expected = destination.StartsWith("occupied", StringComparison.Ordinal) ? "patient@example.test" : destination; Assert.Equal(expected, (await db.Patients.SingleAsync(p => p.Id == app.PatientId)).Email); Assert.Equal(expected, (await db.ApplicationUsers.SingleAsync(u => u.UserName == "patient")).Email); });
+            await app.WithDbAsync(async db => { var expected = destination.StartsWith("occupied", StringComparison.Ordinal) ? "patient@example.test" : destination; Assert.Equal(expected, (await db.Patients.SingleAsync(p => p.Id == app.PatientId)).Email); Assert.Equal("patient@example.test", (await db.ApplicationUsers.SingleAsync(u => u.UserName == "patient")).Email); });
         }
     }
 }
