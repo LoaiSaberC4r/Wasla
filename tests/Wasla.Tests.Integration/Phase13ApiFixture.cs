@@ -27,7 +27,7 @@ namespace Wasla.Tests.Integration;
 
 internal sealed class Phase13ApiFixture : WebApplicationFactory<Program>
 {
-    private const string Password = "Phase13TestPass123!";
+    internal const string Password = "Phase13TestPass123!";
     private readonly SqliteConnection? _sqlite;
     private readonly string? _sqlConnection;
     private readonly Microsoft.EntityFrameworkCore.Diagnostics.IInterceptor? _commands;
@@ -49,9 +49,12 @@ internal sealed class Phase13ApiFixture : WebApplicationFactory<Program>
     public string EncounterUrl(Guid id) => $"/api/v1/doctors/me/practices/{PracticeId}/encounters/{id}";
 
     private readonly bool _realScanner;
-    private Phase13ApiFixture(string? sqlConnection, Microsoft.EntityFrameworkCore.Diagnostics.IInterceptor? commands = null, bool realScanner = false)
+    private readonly bool _mobileAuthentication;
+    private Phase13ApiFixture(string? sqlConnection, Microsoft.EntityFrameworkCore.Diagnostics.IInterceptor? commands = null, bool realScanner = false,
+        bool mobileAuthentication = false)
     {
         _realScanner = realScanner;
+        _mobileAuthentication = mobileAuthentication;
         _commands = commands;
         if (sqlConnection is null) _sqlite = new SqliteConnection("Data Source=:memory:");
         else
@@ -62,11 +65,12 @@ internal sealed class Phase13ApiFixture : WebApplicationFactory<Program>
         }
     }
 
-    public static async Task<Phase13ApiFixture> CreateAsync(bool sqlServer = false, Microsoft.EntityFrameworkCore.Diagnostics.IInterceptor? commands = null, bool realScanner = false)
+    public static async Task<Phase13ApiFixture> CreateAsync(bool sqlServer = false, Microsoft.EntityFrameworkCore.Diagnostics.IInterceptor? commands = null,
+        bool realScanner = false, bool mobileAuthentication = false)
     {
         var connection = sqlServer ? Environment.GetEnvironmentVariable("WASLA_SQLSERVER_CONNECTION_STRING") : null;
         if (sqlServer) Assert.SkipWhen(string.IsNullOrWhiteSpace(connection), "WASLA_SQLSERVER_CONNECTION_STRING is required.");
-        var fixture = new Phase13ApiFixture(connection, commands, realScanner);
+        var fixture = new Phase13ApiFixture(connection, commands, realScanner, mobileAuthentication);
         if (fixture._sqlite is not null) await fixture._sqlite.OpenAsync(TestContext.Current.CancellationToken);
         using var client = fixture.CreateClient();
         try { await fixture.InitializeAsync(); }
@@ -87,6 +91,8 @@ internal sealed class Phase13ApiFixture : WebApplicationFactory<Program>
             ["DatabaseInitialization:ApplyMigrationsOnStartup"] = "false",
             ["DatabaseInitialization:ApplySeedingOnStartup"] = "false",
             ["EmailOutbox:Enabled"] = "false",
+            ["PatientAuthentication:MobileEnabled"] = _mobileAuthentication.ToString(),
+            ["PatientAuthentication:WhatsAppDeliveryEnabled"] = _mobileAuthentication.ToString(),
             ["MalwareScanner:Enabled"] = _realScanner ? "true" : "false",
             ["MalwareScanner:Host"] = "127.0.0.1",
             ["MalwareScanner:Port"] = "3310",

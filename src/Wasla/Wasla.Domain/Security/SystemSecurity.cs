@@ -50,6 +50,16 @@ public static class PermissionNames
     public const string PatientDuplicatesView = "PatientDuplicates.View";
     public const string PatientDuplicatesResolve = "PatientDuplicates.Resolve";
 
+    public const string AccountRecoveryViewAll = "AccountRecovery.ViewAll";
+    public const string AccountRecoveryViewDetails = "AccountRecovery.ViewDetails";
+    public const string AccountRecoveryViewEvidence = "AccountRecovery.ViewEvidence";
+    public const string AccountRecoveryViewHistory = "AccountRecovery.ViewHistory";
+    public const string AccountRecoveryApprove = "AccountRecovery.Approve";
+    public const string AccountRecoveryReject = "AccountRecovery.Reject";
+    public const string AccountRecoveryRequestModification = "AccountRecovery.RequestModification";
+    public static readonly IReadOnlyList<string> AccountRecoveryReviewDefaults = [AccountRecoveryViewAll, AccountRecoveryViewDetails,
+        AccountRecoveryViewEvidence, AccountRecoveryViewHistory, AccountRecoveryApprove, AccountRecoveryReject, AccountRecoveryRequestModification];
+
     public const string FamilyMedicalAccessRequestsCreateOwn = "FamilyMedicalAccessRequests.CreateOwn";
     public const string FamilyMedicalAccessRequestsViewOwn = "FamilyMedicalAccessRequests.ViewOwn";
     public const string FamilyMedicalAccessRequestsWithdrawOwn = "FamilyMedicalAccessRequests.WithdrawOwn";
@@ -602,6 +612,7 @@ public static class PermissionNames
         .. MedicalDocumentPermissionNames.All,
         .. DependentDiagnosticPermissionNames.All,
         .. FamilyGovernancePermissionNames.All,
+        .. AccountRecoveryReviewDefaults,
     ];
 
     public static readonly IReadOnlySet<string> ReceptionAssignmentScoped = new HashSet<string>(

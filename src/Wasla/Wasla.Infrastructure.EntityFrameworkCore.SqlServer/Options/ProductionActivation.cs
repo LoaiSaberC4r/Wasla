@@ -5,7 +5,10 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Wasla.Application.Features.Families;
+using Wasla.Application.Features.Notifications;
+using Wasla.Application.Security;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Media;
+using Wasla.Infrastructure.WhatsApp;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Options;
 
@@ -28,6 +31,13 @@ public static class ProductionActivationValidation
         var scanner = configuration.GetSection("MalwareScanner").Get<ClamAvMalwareScannerOptions>() ?? new();
         if (scanner.Enabled && (!scanner.IsValid || scanner.MaxStreamBytes < configuration.GetValue<long>("HistoricalDocuments:MaxFileBytes")))
             errors.Add("MalwareScanner requires a loopback endpoint and sufficient stream limit.");
+        var authentication = configuration.GetSection(PatientAuthenticationOptions.SectionName).Get<PatientAuthenticationOptions>() ?? new();
+        if (authentication.MobileEnabled && authentication.WhatsAppDeliveryEnabled)
+        {
+            if (!scanner.Enabled || !scanner.IsValid) errors.Add("Mobile account recovery requires a configured malware scanner.");
+            var whatsapp = configuration.GetSection(WhatsAppOptions.SectionName).Get<WhatsAppOptions>() ?? new();
+            if (!WhatsAppConfiguration.SupportsAuthenticationTransport(whatsapp)) errors.Add("WhatsApp authentication delivery requires a valid WAHA transport.");
+        }
         var secret = configuration["MedicalRecord:OpaqueEntryKey"];
         if (string.IsNullOrWhiteSpace(secret) || Encoding.UTF8.GetByteCount(secret) < 32) errors.Add("MedicalRecord:OpaqueEntryKey requires at least 32 stable cryptographic bytes.");
         foreach (var key in new[] { "MedicalRecord:DataProtectionKeyRingPath", "MedicalRecord:DataProtectionCertificatePath", "MediaStorage:RootPath" })

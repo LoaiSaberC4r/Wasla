@@ -61,7 +61,8 @@ builder.Services.PostConfigure<LogRedactionOptions>(options => options.Sensitive
     "Amount", "PlannedAmount", "Allocations", "Plan", "Expense", "Settlement", "Reversal", "Summary", "Description", "DescriptionAr", "DescriptionEn",
     "TitleAr", "TitleEn", "ResolutionNotes", "ClosureNotes", "Outcome", "Annotation", "EvidenceJson", "PolicyJson", "AppliedFiltersJson", "RowVersion", "ReceiptSnapshotJson"]);
 builder.Services.PostConfigure<LogRedactionOptions>(options => options.SensitivePropertyNames = [.. options.SensitivePropertyNames,
-    "Otp", "EmailVerificationToken", "VerificationToken", "InvitationToken", "X-Onboarding-Token", "IdentityFront", "IdentityBack", "BirthCertificate", "GuardianRelationshipDocument", "ClaimantNormalizedEmail", "ApplicantNameAr", "VerificationNote", "OperatorPassword"]);
+    "Otp", "EmailVerificationToken", "VerificationToken", "InvitationToken", "X-Onboarding-Token", "IdentityFront", "IdentityBack", "BirthCertificate", "GuardianRelationshipDocument", "ClaimantNormalizedEmail", "ApplicantNameAr", "VerificationNote", "OperatorPassword",
+    "Identifier", "Destination", "VerifiedMobileNumber", "ReplacementMobile", "ApplicantName", "TrackingToken", "X-Recovery-Token", "ProtectedPayload", "OtpHash", "CredentialBinding", "RetiredAccountEmail"]);
 builder.Services.AddWaslaCors(builder.Configuration);
 builder.Services.PostConfigure<LogRedactionOptions>(options => options.SensitivePropertyNames = [.. options.SensitivePropertyNames,
     "CandidateReference", "InvitationReference", "ProtectedReference", "RedemptionKey", "RevocationKey", "Criteria", "CriteriaHash", "Intake", "PossibleMatches", "PrimaryContactNameAr", "PrimaryContactPhone", "ContactPhone",

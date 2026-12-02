@@ -5,6 +5,7 @@ using BuildingBlock.Application.Abstraction.Security;
 using BuildingBlock.Application.Time;
 using BuildingBlock.Domain.Results;
 using FluentValidation;
+using Microsoft.Extensions.Options;
 using Wasla.Application.Persistence;
 using Wasla.Application.Security;
 using Wasla.Domain.Common;
@@ -13,7 +14,9 @@ using Wasla.Domain.Security;
 
 namespace Wasla.Application.Features.Auth;
 
-public sealed record LoginCommand(string Identifier, string Password) : ICommand<LoginResponse>;
+public enum AuthenticationIdentifierType { Username = 1, Email = 2, Mobile = 3 }
+
+public sealed record LoginCommand(string Identifier, string Password, AuthenticationIdentifierType? IdentifierType = null) : ICommand<LoginResponse>;
 
 public sealed record LoginResponse(
     string AccessToken,
@@ -25,7 +28,7 @@ public sealed record MeQuery : IQuery<CurrentUserResponse>;
 public sealed record CurrentUserResponse(
     Guid ApplicationUserId,
     string UserName,
-    string Email,
+    string? Email,
     string? PhoneNumber,
     UserType UserType,
     IReadOnlyList<string> Roles,
@@ -33,10 +36,15 @@ public sealed record CurrentUserResponse(
     bool IsFirstLogin,
     Guid? DoctorId,
     Guid? PatientId,
-    Guid? ReceptionId)
+    Guid? ReceptionId,
+    string? VerifiedMobileNumber = null,
+    DateTime? EmailVerifiedOnUtc = null,
+    DateTime? MobileVerifiedOnUtc = null,
+    bool LegacyVerificationRequired = false)
 {
     public string? AccountStatus => UserType == UserType.Patient ? "Active" : null;
-    public bool? PatientIdentityEmailVerified => UserType == UserType.Patient ? true : null;
+    public bool? PatientIdentityEmailVerified => UserType == UserType.Patient ? EmailVerifiedOnUtc is not null : null;
+    public bool? PatientIdentityMobileVerified => UserType == UserType.Patient ? MobileVerifiedOnUtc is not null : null;
 }
 
 public sealed record ChangePasswordCommand(
@@ -51,6 +59,7 @@ internal sealed class LoginCommandValidator : AbstractValidator<LoginCommand>
     {
         RuleFor(command => command.Identifier).NotEmpty().MaximumLength(200);
         RuleFor(command => command.Password).NotEmpty().MaximumLength(4096);
+        RuleFor(command => command.IdentifierType).IsInEnum();
     }
 }
 
@@ -69,12 +78,13 @@ internal sealed class ChangePasswordCommandValidator : AbstractValidator<ChangeP
 internal sealed class LoginCommandHandler(
     IWaslaDataStore dataStore,
     IPasswordService passwordService,
-    IAccessTokenService tokenService)
+    IAccessTokenService tokenService,
+    IOptionsMonitor<PatientAuthenticationOptions> authenticationOptions)
     : ICommandHandler<LoginCommand, LoginResponse>
 {
     public async Task<Result<LoginResponse>> Handle(LoginCommand request, CancellationToken cancellationToken)
     {
-        var user = await dataStore.FindUserByIdentifierAsync(request.Identifier.Trim(), cancellationToken);
+        var user = await ResolveAsync(request.Identifier.Trim(), request.IdentifierType, cancellationToken);
         if (user is null || !await passwordService.VerifyAsync(request.Password, user.PasswordHash, cancellationToken))
         {
             return Result<LoginResponse>.Fail(AuthErrors.InvalidCredentials);
@@ -107,6 +117,21 @@ internal sealed class LoginCommandHandler(
             token.AccessToken,
             token.ExpiresOnUtc,
             user.IsFirstLogin));
+    }
+
+    private async Task<ApplicationUser?> ResolveAsync(string identifier, AuthenticationIdentifierType? type, CancellationToken ct)
+    {
+        var byName = (type is null or AuthenticationIdentifierType.Username) && identifier.Length <= 100
+            ? await dataStore.FindUserByUserNameAsync(identifier, ct) : null;
+        var byEmail = type is null or AuthenticationIdentifierType.Email
+            ? await dataStore.FindUserByEmailAsync(identifier.ToLowerInvariant(), ct) : null;
+        var byMobile = (type is null or AuthenticationIdentifierType.Mobile) && authenticationOptions.CurrentValue.MobileEnabled &&
+            PhoneNumberPolicy.Normalize(identifier) is { } phone
+            ? await dataStore.FindPatientUserByVerifiedMobileAsync(phone.National, ct) : null;
+        var matches = new[] { byName, byEmail, byMobile }.OfType<ApplicationUser>().DistinctBy(user => user.Id).ToArray();
+        if (matches.Length != 1 || type == AuthenticationIdentifierType.Email && byEmail is { CanLogInByEmail: false } ||
+            byName is null && byMobile is null && byEmail is { CanLogInByEmail: false }) return null;
+        return matches[0];
     }
 
     private static bool HasMatchingProfile(UserAccessSnapshot snapshot)
@@ -188,7 +213,11 @@ internal sealed class MeQueryHandler(
             user.IsFirstLogin,
             snapshot.DoctorId,
             snapshot.PatientId,
-            snapshot.ReceptionId));
+            snapshot.ReceptionId,
+            user.VerifiedMobileNumber,
+            user.EmailVerifiedOnUtc,
+            user.MobileVerifiedOnUtc,
+            user.LegacyPatientEmailLogin));
     }
 }
 
@@ -196,7 +225,8 @@ internal sealed class ChangePasswordCommandHandler(
     IWaslaDataStore dataStore,
     IPasswordService passwordService,
     IDateTimeProvider clock,
-    ICurrentUser currentUser)
+    ICurrentUser currentUser,
+    IPatientIdentityStore identities)
     : ICommandHandler<ChangePasswordCommand>
 {
     public async Task<Result> Handle(ChangePasswordCommand request, CancellationToken cancellationToken)
@@ -206,6 +236,7 @@ internal sealed class ChangePasswordCommandHandler(
             return Result.Fail(AuthErrors.AuthenticationRequired);
         }
 
+        await identities.LockAsync(cancellationToken);
         var user = await dataStore.FindUserByIdAsync(userId, cancellationToken);
         if (user is null)
         {
@@ -232,9 +263,12 @@ internal sealed class ChangePasswordCommandHandler(
             return Result.Fail(AuthErrors.PasswordInvalid);
         }
 
+        var now = clock.UtcNow;
         user.ChangePassword(
             await passwordService.HashAsync(request.NewPassword, cancellationToken),
-            clock.UtcNow);
+            now);
+        foreach (var challenge in await dataStore.ListActiveChallengesAsync(userId, cancellationToken))
+            _ = challenge.Invalidate(now);
         await dataStore.SaveChangesAsync(cancellationToken);
         return Result.Ok();
     }

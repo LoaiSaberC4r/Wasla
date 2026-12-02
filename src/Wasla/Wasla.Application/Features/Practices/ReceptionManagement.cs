@@ -236,8 +236,8 @@ internal sealed class CreateDoctorReceptionCommandHandler(
             return Result<ReceptionResponse>.Fail(ReceptionErrors.IdentityConflict);
         }
 
-        var byEmail = await dataStore.FindUserByIdentifierAsync(request.Email.Trim(), cancellationToken);
-        var byUserName = await dataStore.FindUserByIdentifierAsync(request.UserName.Trim(), cancellationToken);
+        var byEmail = await dataStore.FindUserByEmailAsync(request.Email.Trim().ToLowerInvariant(), cancellationToken);
+        var byUserName = await dataStore.FindUserByUserNameAsync(request.UserName.Trim(), cancellationToken);
         if (byEmail is not null && byUserName is not null && byEmail.Id != byUserName.Id)
         {
             return Result<ReceptionResponse>.Fail(ReceptionErrors.IdentityConflict);
@@ -302,7 +302,7 @@ internal sealed class CreateDoctorReceptionCommandHandler(
                 new(reception.Value.NameAr, reception.Value.NameEn), user.UserName), cancellationToken);
             await emailOutbox.QueueAsync(new QueueEmailMessage(
                 $"reception-account-created:{reception.Value.Id}",
-                user.Email,
+                user.Email!,
                 email.Subject,
                 email.HtmlBody,
                 email.TextBody), cancellationToken);
@@ -672,7 +672,7 @@ internal static class ReceptionMapper
             record.Reception.NameAr,
             record.Reception.NameEn,
             record.User.UserName,
-            record.User.Email,
+            record.User.Email!,
             record.User.PhoneNumber,
             mapped,
             RowVersionCodec.Encode(record.Reception.RowVersion), record.User.IsActive);

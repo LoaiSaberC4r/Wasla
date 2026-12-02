@@ -102,13 +102,15 @@ public sealed class Phase5FinalIdentityDomainTests
         var folder = new DirectoryInfo(AppContext.BaseDirectory); while (folder is not null && !File.Exists(Path.Combine(folder.FullName, "Wasla.sln"))) folder = folder.Parent;
         var old = File.ReadAllLines(Path.Combine(folder!.FullName, "tests", "Wasla.Tests.Unit", "Phase5ExistingPermissionIds.txt"));
         Assert.Equal(303, old.Length); Assert.Equal(old, PermissionNames.All.Take(old.Length));
-        // Preserve the prior additions and their identities, followed by this task's three approved permissions.
+        // Preserve every existing block in its original position.
         Assert.Equal(Phase5Permissions, PermissionNames.All.Skip(old.Length).Take(10));
         Assert.Equal(NotificationPermissions, PermissionNames.All.Skip(old.Length + 10).Take(8));
         Assert.Equal(PermissionNames.DoctorPatientDefaults, PermissionNames.All.Skip(old.Length + 10 + 8).Take(PermissionNames.DoctorPatientDefaults.Count));
         Assert.Equal(Wasla.Domain.Subscriptions.SubscriptionPermissionNames.All, PermissionNames.All.Skip(old.Length + 10 + 8 + PermissionNames.DoctorPatientDefaults.Count).Take(Wasla.Domain.Subscriptions.SubscriptionPermissionNames.All.Count));
         Assert.Equal(FamilySelfServicePermissionNames.All, PermissionNames.All.Skip(old.Length + 10 + 8 + 3 + Wasla.Domain.Subscriptions.SubscriptionPermissionNames.All.Count).Take(FamilySelfServicePermissionNames.All.Count));
-        Assert.Equal(old.Length + 10 + 8 + 3 + Wasla.Domain.Subscriptions.SubscriptionPermissionNames.All.Count + FamilySelfServicePermissionNames.All.Count + FamilyExtensionPermissionNames.All.Count + MedicalDocumentPermissionNames.All.Count + DependentDiagnosticPermissionNames.All.Count + FamilyGovernancePermissionNames.All.Count, PermissionNames.All.Count);
+        var beforeRecovery = old.Length + 10 + 8 + 3 + Wasla.Domain.Subscriptions.SubscriptionPermissionNames.All.Count + FamilySelfServicePermissionNames.All.Count +
+            FamilyExtensionPermissionNames.All.Count + MedicalDocumentPermissionNames.All.Count + DependentDiagnosticPermissionNames.All.Count + FamilyGovernancePermissionNames.All.Count;
+        Assert.Equal(PermissionNames.AccountRecoveryReviewDefaults, PermissionNames.All.Skip(beforeRecovery));
         var expected = old.Concat(Phase5Permissions).Concat(NotificationPermissions).ToArray();
         for (var i = 0; i < expected.Length; i++) Assert.Equal(Guid.Parse($"20000000-0000-0000-0000-{i + 1:D12}"), SystemPermissionIds.For(expected[i]));
         Assert.Equal(1, (int)PatientAccountLinkSource.SelfRegistration); Assert.Equal(2, (int)PatientAccountLinkSource.PatientClaim); Assert.Equal(3, (int)PatientAccountLinkSource.ReceptionFullRegistration);

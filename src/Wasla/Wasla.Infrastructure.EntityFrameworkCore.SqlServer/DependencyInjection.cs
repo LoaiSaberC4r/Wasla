@@ -2,6 +2,7 @@ using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Media;
 using Wasla.Application.Features.PatientOnboarding;
 using Microsoft.AspNetCore.DataProtection;
 using Wasla.Application.Email;
+using Wasla.Application.Security;
 using Wasla.Application.Features.Clinical;
 using Wasla.Application.Features.Families;
 using Wasla.Application.Features.Medications;
@@ -88,6 +89,12 @@ public static class DependencyInjection
             .ValidateOnStart();
 
         services.AddScoped<IEmailOutbox, EmailOutbox>();
+        services.AddHttpContextAccessor();
+        services.AddOptions<PatientAuthenticationOptions>().Bind(configuration.GetSection(PatientAuthenticationOptions.SectionName))
+            .Validate(o => o.IsValid(), "Invalid patient authentication options.").ValidateOnStart();
+        services.AddScoped<IAuthenticationMessageDelivery, AuthenticationOutbox>();
+        services.AddScoped<AuthenticationDeliveryProcessor>();
+        services.AddHostedService<AuthenticationDeliveryWorker>();
         services.AddOptions<Wasla.Application.Features.Notifications.NotificationOptions>().Bind(configuration.GetSection("Notifications"))
             .Validate(o => o.PollingIntervalSeconds is >= 1 and <= 3600 && o.BatchSize is >= 1 and <= 100 &&
                 o.ClaimLeaseSeconds is >= 120 and <= 3600 && o.MaxAttempts is >= 1 and <= 20, "Invalid notification worker limits.").ValidateOnStart();

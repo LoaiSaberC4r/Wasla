@@ -5,22 +5,53 @@ using Wasla.Domain.Security;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Configurations;
 
+internal sealed class PatientCredentialChangeConfiguration : IWriteEntityConfiguration<PatientCredentialChange>
+{
+    public void ConfigureAggregate(EntityTypeBuilder<PatientCredentialChange> builder)
+    {
+        builder.ToTable("PatientCredentialChanges");
+        builder.HasKey(x => x.Id);
+        builder.Property(x => x.Id).ValueGeneratedNever();
+        builder.Property(x => x.RowVersion).IsRowVersion();
+        builder.Property(x => x.TrustedDestination).HasMaxLength(200);
+        builder.Property(x => x.TargetDestination).HasMaxLength(200);
+        builder.Property(x => x.AccountBinding).HasMaxLength(128);
+        builder.Property(x => x.OtpHash).HasMaxLength(128);
+        builder.Property(x => x.CompletionKey).HasMaxLength(100);
+        builder.HasIndex(x => x.ChallengeId).IsUnique().HasFilter("[ChallengeId] IS NOT NULL");
+        builder.HasIndex(x => new { x.AccountId, x.Stage });
+        builder.HasOne<ApplicationUser>().WithMany().HasForeignKey(x => x.AccountId).OnDelete(DeleteBehavior.Restrict);
+    }
+}
+
 internal sealed class ApplicationUserConfiguration : IWriteEntityConfiguration<ApplicationUser>
 {
     public void ConfigureAggregate(EntityTypeBuilder<ApplicationUser> builder)
     {
-        builder.ToTable("ApplicationUsers");
+        builder.ToTable("ApplicationUsers", table =>
+        {
+            table.HasCheckConstraint("CK_ApplicationUsers_NonPatientEmail", "[UserType] = 4 OR [Email] IS NOT NULL");
+            table.HasCheckConstraint("CK_ApplicationUsers_EmailVerification", "[EmailVerifiedOnUtc] IS NULL OR [Email] IS NOT NULL");
+            table.HasCheckConstraint("CK_ApplicationUsers_MobileVerification", "([VerifiedMobileNumber] IS NULL AND [MobileVerifiedOnUtc] IS NULL) OR ([UserType] = 4 AND [VerifiedMobileNumber] IS NOT NULL AND [MobileVerifiedOnUtc] IS NOT NULL)");
+            table.HasCheckConstraint("CK_ApplicationUsers_LegacyPatientEmail", "[LegacyPatientEmailLogin] = 0 OR ([UserType] = 4 AND [Email] IS NOT NULL AND [EmailVerifiedOnUtc] IS NULL AND [VerifiedMobileNumber] IS NULL)");
+        });
         builder.HasKey(user => user.Id);
         builder.Property(user => user.UserName).HasMaxLength(100).IsRequired();
-        builder.Property(user => user.Email).HasMaxLength(200).IsRequired();
+        builder.Property(user => user.Email).HasMaxLength(200).IsConcurrencyToken();
+        builder.Property(user => user.EmailVerifiedOnUtc).IsConcurrencyToken();
         builder.Property(user => user.PhoneNumber).HasMaxLength(30);
-        builder.Property(user => user.PasswordHash).HasMaxLength(1000).IsRequired();
+        builder.Property(user => user.VerifiedMobileNumber).HasMaxLength(11).IsConcurrencyToken();
+        builder.Property(user => user.MobileVerifiedOnUtc).IsConcurrencyToken();
+        builder.Property(user => user.LegacyPatientEmailLogin).IsConcurrencyToken();
+        builder.Property(user => user.PasswordHash).HasMaxLength(1000).IsRequired().IsConcurrencyToken();
         builder.Property(user => user.UserType).HasConversion<int>().IsRequired();
-        builder.Property(user => user.IsActive).IsRequired();
-        builder.Property(user => user.IsFirstLogin).IsRequired();
-        builder.Property(user => user.PasswordChangedOnUtc).IsRequired();
+        builder.Property(user => user.IsActive).IsRequired().IsConcurrencyToken();
+        builder.Property(user => user.IsFirstLogin).IsRequired().IsConcurrencyToken();
+        builder.Property(user => user.PasswordChangedOnUtc).IsRequired().IsConcurrencyToken();
         builder.HasIndex(user => user.UserName).IsUnique().HasDatabaseName("UX_ApplicationUsers_UserName");
-        builder.HasIndex(user => user.Email).IsUnique().HasDatabaseName("UX_ApplicationUsers_Email");
+        builder.HasIndex(user => user.Email).IsUnique().HasFilter("[Email] IS NOT NULL").HasDatabaseName("UX_ApplicationUsers_Email");
+        builder.HasIndex(user => user.VerifiedMobileNumber).IsUnique().HasFilter("[VerifiedMobileNumber] IS NOT NULL")
+            .HasDatabaseName("UX_ApplicationUsers_VerifiedMobileNumber");
         builder.HasIndex(user => user.PhoneNumber).HasDatabaseName("IX_ApplicationUsers_PhoneNumber");
         builder.HasOne<ApplicationUser>()
             .WithMany()
@@ -135,6 +166,9 @@ internal sealed class PasswordResetChallengeConfiguration : IWriteEntityConfigur
         builder.ToTable("PasswordResetChallenges");
         builder.HasKey(challenge => challenge.Id);
         builder.Property(challenge => challenge.OtpHash).HasMaxLength(128).IsRequired();
+        builder.Property(challenge => challenge.Channel).HasDefaultValue(VerificationChannel.Email);
+        builder.Property(challenge => challenge.Destination).HasMaxLength(200);
+        builder.Property(challenge => challenge.CredentialBinding).HasMaxLength(128);
         builder.Property(challenge => challenge.ResetTokenHash).HasMaxLength(128);
         builder.Property(challenge => challenge.RowVersion).IsRowVersion().IsConcurrencyToken();
         builder.HasOne<ApplicationUser>()

@@ -7191,8 +7191,27 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.Property<Guid?>("ApplicationUserId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<int>("Channel")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(1);
+
                     b.Property<Guid?>("ClaimRequestId")
                         .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("CompletedAccountId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("CompletedPatientId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("CompletionFingerprint")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("CompletionKey")
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
 
                     b.Property<DateTime?>("ConsumedOnUtc")
                         .HasColumnType("datetime2");
@@ -7210,6 +7229,9 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
 
                     b.Property<int>("Purpose")
                         .HasColumnType("int");
+
+                    b.Property<bool>("RequiresOtp")
+                        .HasColumnType("bit");
 
                     b.Property<string>("ResendIdempotencyKey")
                         .HasMaxLength(100)
@@ -7242,6 +7264,11 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .IsUnique()
                         .HasFilter("[ClaimRequestId] IS NOT NULL AND [ConsumedOnUtc] IS NULL AND [RevokedOnUtc] IS NULL");
 
+                    b.HasIndex("NormalizedEmail")
+                        .IsUnique()
+                        .HasDatabaseName("UX_PatientActivationInvitations_OpenMobile")
+                        .HasFilter("[Channel] = 2 AND [ConsumedOnUtc] IS NULL AND [RevokedOnUtc] IS NULL");
+
                     b.HasIndex("ResendIdempotencyKey")
                         .IsUnique()
                         .HasFilter("[ResendIdempotencyKey] IS NOT NULL");
@@ -7249,7 +7276,7 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.HasIndex("TokenHash")
                         .IsUnique();
 
-                    b.HasIndex("NormalizedEmail", "CreatedOnUtc");
+                    b.HasIndex("Channel", "NormalizedEmail", "CreatedOnUtc");
 
                     b.ToTable("PatientActivationInvitations", (string)null);
                 });
@@ -7377,8 +7404,17 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .HasMaxLength(30)
                         .HasColumnType("nvarchar(30)");
 
+                    b.Property<string>("ApprovedIdentityBinding")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
                     b.Property<Guid?>("ApprovedTargetPatientId")
                         .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("ClaimantChannel")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(1);
 
                     b.Property<string>("ClaimantNormalizedEmail")
                         .IsRequired()
@@ -7433,6 +7469,9 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .HasMaxLength(256)
                         .HasColumnType("nvarchar(256)");
 
+                    b.Property<bool>("RequiresActivationOtp")
+                        .HasColumnType("bit");
+
                     b.Property<Guid?>("ReviewedByApplicationUserId")
                         .HasColumnType("uniqueidentifier");
 
@@ -7461,11 +7500,6 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
 
                     b.HasIndex("ApprovedTargetPatientId");
 
-                    b.HasIndex("ClaimantNormalizedEmail")
-                        .IsUnique()
-                        .HasDatabaseName("UX_PatientClaims_OpenEmail")
-                        .HasFilter("[TargetPatientId] IS NULL AND [Status] IN (1, 2, 3)");
-
                     b.HasIndex("LegalHoldSetByApplicationUserId");
 
                     b.HasIndex("LinkedApplicationUserId");
@@ -7479,14 +7513,19 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .HasDatabaseName("UX_PatientClaims_OpenTarget")
                         .HasFilter("[TargetPatientId] IS NOT NULL AND [Status] IN (1, 2, 3)");
 
-                    b.HasIndex("ClaimantNormalizedEmail", "IdempotencyKey")
-                        .IsUnique();
+                    b.HasIndex("ClaimantChannel", "ClaimantNormalizedEmail")
+                        .IsUnique()
+                        .HasDatabaseName("UX_PatientClaims_OpenSubject")
+                        .HasFilter("[TargetPatientId] IS NULL AND [Status] IN (1, 2, 3)");
 
                     b.HasIndex("IsUnderLegalHold", "ClosedOnUtc");
 
                     b.HasIndex("Status", "LastActivityOnUtc");
 
                     b.HasIndex("Status", "SubmittedOnUtc");
+
+                    b.HasIndex("ClaimantChannel", "ClaimantNormalizedEmail", "IdempotencyKey")
+                        .IsUnique();
 
                     b.ToTable("PatientClaimRequests", (string)null);
                 });
@@ -7829,6 +7868,11 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.Property<Guid>("Id")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<int>("ClaimantChannel")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(1);
+
                     b.Property<DateTime?>("ConsumedOnUtc")
                         .HasColumnType("datetime2");
 
@@ -7898,8 +7942,16 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.Property<int>("AttemptCount")
                         .HasColumnType("int");
 
+                    b.Property<int>("Channel")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(1);
+
                     b.Property<DateTime?>("ConsumedOnUtc")
                         .HasColumnType("datetime2");
+
+                    b.Property<bool>("ContextBoundOtp")
+                        .HasColumnType("bit");
 
                     b.Property<DateTime?>("ContinuationTokenExpiresOnUtc")
                         .HasColumnType("datetime2");
@@ -7970,8 +8022,8 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
 
                     b.HasIndex("OtpExpiresOnUtc");
 
-                    b.HasIndex("NormalizedEmail", "Purpose", "CreatedOnUtc")
-                        .IsDescending(false, false, true);
+                    b.HasIndex("Channel", "NormalizedEmail", "Purpose", "CreatedOnUtc")
+                        .IsDescending(false, false, false, true);
 
                     b.ToTable("PatientOnboardingChallenges", (string)null);
                 });
@@ -10774,6 +10826,221 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.ToTable("ReservationIdempotencyRecords", (string)null);
                 });
 
+            modelBuilder.Entity("Wasla.Domain.Security.AccountRecoveryEvidence", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("ContentType")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<string>("Fingerprint")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("PrivateMediaKey")
+                        .IsRequired()
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
+
+                    b.Property<Guid>("RequestId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("Revision")
+                        .HasColumnType("int");
+
+                    b.Property<long>("Size")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("Type")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("UploadedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("RequestId", "Revision", "Type")
+                        .IsUnique();
+
+                    b.ToTable("AccountRecoveryEvidence", (string)null);
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Security.AccountRecoveryHistory", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("ActorId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int?>("From")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("OccurredOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
+
+                    b.Property<Guid>("RequestId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("ReviewedEvidence")
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
+
+                    b.Property<int>("Revision")
+                        .HasColumnType("int");
+
+                    b.Property<int>("To")
+                        .HasColumnType("int");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ActorId");
+
+                    b.HasIndex("RequestId", "OccurredOnUtc", "Id");
+
+                    b.ToTable("AccountRecoveryHistory", (string)null);
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Security.AccountRecoveryRequest", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("AccountBinding")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<Guid?>("AccountId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("AccountLinkId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateOnly>("ApplicantDateOfBirth")
+                        .HasColumnType("date");
+
+                    b.Property<int>("ApplicantGender")
+                        .HasColumnType("int");
+
+                    b.Property<string>("ApplicantName")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<DateTime?>("ClosedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("CompletionFingerprint")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("CompletionKey")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<DateTime>("CreatedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("EvidenceRevision")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("ExpiresOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime>("LastActivityOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid?>("PatientId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("ReplacementMobile")
+                        .IsRequired()
+                        .HasMaxLength(11)
+                        .HasColumnType("nvarchar(11)");
+
+                    b.Property<string>("ResubmissionFingerprint")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("ResubmissionKey")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<string>("RetiredAccountEmail")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<string>("ReviewReason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
+
+                    b.Property<Guid?>("ReviewedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("ReviewedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<byte[]>("RowVersion")
+                        .IsConcurrencyToken()
+                        .IsRequired()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("rowversion");
+
+                    b.Property<Guid>("SourceChallengeId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
+                    b.Property<string>("SubmissionFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("SubmissionKey")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<string>("TrackingHash")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AccountId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_AccountRecoveryRequests_ApprovedAccount")
+                        .HasFilter("[AccountId] IS NOT NULL AND [Status] = 3");
+
+                    b.HasIndex("PatientId");
+
+                    b.HasIndex("ReviewedBy");
+
+                    b.HasIndex("SourceChallengeId")
+                        .IsUnique();
+
+                    b.HasIndex("AccountId", "Status");
+
+                    b.HasIndex("ReplacementMobile", "SubmissionKey")
+                        .IsUnique();
+
+                    b.HasIndex("Status", "CreatedOnUtc");
+
+                    b.HasIndex("Status", "ExpiresOnUtc");
+
+                    b.ToTable("AccountRecoveryRequests", (string)null);
+                });
+
             modelBuilder.Entity("Wasla.Domain.Security.ApplicationUser", b =>
                 {
                     b.Property<Guid>("Id")
@@ -10787,23 +11054,39 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .HasColumnType("datetime2");
 
                     b.Property<string>("Email")
-                        .IsRequired()
+                        .IsConcurrencyToken()
                         .HasMaxLength(200)
                         .HasColumnType("nvarchar(200)");
 
+                    b.Property<DateTime?>("EmailVerifiedOnUtc")
+                        .IsConcurrencyToken()
+                        .HasColumnType("datetime2");
+
                     b.Property<bool>("IsActive")
+                        .IsConcurrencyToken()
                         .HasColumnType("bit");
 
                     b.Property<bool>("IsFirstLogin")
+                        .IsConcurrencyToken()
                         .HasColumnType("bit");
+
+                    b.Property<bool>("LegacyPatientEmailLogin")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bit");
+
+                    b.Property<DateTime?>("MobileVerifiedOnUtc")
+                        .IsConcurrencyToken()
+                        .HasColumnType("datetime2");
 
                     b.Property<DateTime?>("ModifiedOnUtc")
                         .HasColumnType("datetime2");
 
                     b.Property<DateTime>("PasswordChangedOnUtc")
+                        .IsConcurrencyToken()
                         .HasColumnType("datetime2");
 
                     b.Property<string>("PasswordHash")
+                        .IsConcurrencyToken()
                         .IsRequired()
                         .HasMaxLength(1000)
                         .HasColumnType("nvarchar(1000)");
@@ -10823,13 +11106,19 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.Property<int>("UserType")
                         .HasColumnType("int");
 
+                    b.Property<string>("VerifiedMobileNumber")
+                        .IsConcurrencyToken()
+                        .HasMaxLength(11)
+                        .HasColumnType("nvarchar(11)");
+
                     b.HasKey("Id");
 
                     b.HasIndex("CreatedByApplicationUserId");
 
                     b.HasIndex("Email")
                         .IsUnique()
-                        .HasDatabaseName("UX_ApplicationUsers_Email");
+                        .HasDatabaseName("UX_ApplicationUsers_Email")
+                        .HasFilter("[Email] IS NOT NULL");
 
                     b.HasIndex("PhoneNumber")
                         .HasDatabaseName("IX_ApplicationUsers_PhoneNumber");
@@ -10838,7 +11127,21 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .IsUnique()
                         .HasDatabaseName("UX_ApplicationUsers_UserName");
 
-                    b.ToTable("ApplicationUsers", (string)null);
+                    b.HasIndex("VerifiedMobileNumber")
+                        .IsUnique()
+                        .HasDatabaseName("UX_ApplicationUsers_VerifiedMobileNumber")
+                        .HasFilter("[VerifiedMobileNumber] IS NOT NULL");
+
+                    b.ToTable("ApplicationUsers", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_ApplicationUsers_EmailVerification", "[EmailVerifiedOnUtc] IS NULL OR [Email] IS NOT NULL");
+
+                            t.HasCheckConstraint("CK_ApplicationUsers_LegacyPatientEmail", "[LegacyPatientEmailLogin] = 0 OR ([UserType] = 4 AND [Email] IS NOT NULL AND [EmailVerifiedOnUtc] IS NULL AND [VerifiedMobileNumber] IS NULL)");
+
+                            t.HasCheckConstraint("CK_ApplicationUsers_MobileVerification", "([VerifiedMobileNumber] IS NULL AND [MobileVerifiedOnUtc] IS NULL) OR ([UserType] = 4 AND [VerifiedMobileNumber] IS NOT NULL AND [MobileVerifiedOnUtc] IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_ApplicationUsers_NonPatientEmail", "[UserType] = 4 OR [Email] IS NOT NULL");
+                        });
                 });
 
             modelBuilder.Entity("Wasla.Domain.Security.PasswordResetChallenge", b =>
@@ -10850,11 +11153,24 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.Property<Guid>("ApplicationUserId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<int>("Channel")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(1);
+
                     b.Property<DateTime?>("ConsumedOnUtc")
                         .HasColumnType("datetime2");
 
                     b.Property<DateTime>("CreatedOnUtc")
                         .HasColumnType("datetime2");
+
+                    b.Property<string>("CredentialBinding")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<string>("Destination")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
 
                     b.Property<DateTime>("ExpiresOnUtc")
                         .HasColumnType("datetime2");
@@ -10900,6 +11216,80 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .HasDatabaseName("IX_PasswordResetChallenges_ApplicationUserId_CreatedOnUtc");
 
                     b.ToTable("PasswordResetChallenges", (string)null);
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Security.PatientCredentialChange", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("AccountBinding")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<Guid>("AccountId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("Attempts")
+                        .HasColumnType("int");
+
+                    b.Property<Guid?>("ChallengeId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("CompletionKey")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<DateTime>("CreatedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<bool>("EnrollLegacyEmail")
+                        .HasColumnType("bit");
+
+                    b.Property<DateTime>("ExpiresOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("OtpExpiresOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("OtpHash")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<byte[]>("RowVersion")
+                        .IsConcurrencyToken()
+                        .IsRequired()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("rowversion");
+
+                    b.Property<int>("Stage")
+                        .HasColumnType("int");
+
+                    b.Property<int>("TargetChannel")
+                        .HasColumnType("int");
+
+                    b.Property<string>("TargetDestination")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<int>("TrustedChannel")
+                        .HasColumnType("int");
+
+                    b.Property<string>("TrustedDestination")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ChallengeId")
+                        .IsUnique()
+                        .HasFilter("[ChallengeId] IS NOT NULL");
+
+                    b.HasIndex("AccountId", "Stage");
+
+                    b.ToTable("PatientCredentialChanges", (string)null);
                 });
 
             modelBuilder.Entity("Wasla.Domain.Security.Permission", b =>
@@ -12780,6 +13170,84 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .HasDatabaseName("UX_TicketIdempotency_ActorOperationKey");
 
                     b.ToTable("TicketIdempotencyRecords", (string)null);
+                });
+
+            modelBuilder.Entity("Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Email.AuthenticationDeliveryMessage", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("AccountId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("Attempts")
+                        .HasColumnType("int");
+
+                    b.Property<int>("Channel")
+                        .HasColumnType("int");
+
+                    b.Property<string>("ClientKey")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<DateTime>("CreatedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Destination")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<DateTime?>("DueOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime>("ExpiresOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid?>("LeaseId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("ProcessedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("ProtectedPayload")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("ProviderMessageId")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<int>("Purpose")
+                        .HasColumnType("int");
+
+                    b.Property<int>("ReadinessDeferrals")
+                        .HasColumnType("int");
+
+                    b.Property<Guid>("SourceId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("SubmissionStartedOnUtc")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AccountId", "CreatedOnUtc");
+
+                    b.HasIndex("ClientKey", "CreatedOnUtc");
+
+                    b.HasIndex("Status", "DueOnUtc");
+
+                    b.HasIndex("Channel", "Destination", "CreatedOnUtc");
+
+                    b.HasIndex("SourceId", "Purpose", "Channel")
+                        .IsUnique();
+
+                    b.ToTable("AuthenticationDeliveries", (string)null);
                 });
 
             modelBuilder.Entity("Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Email.EmailOutboxMessage", b =>
@@ -16106,6 +16574,53 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                         .OnDelete(DeleteBehavior.Restrict);
                 });
 
+            modelBuilder.Entity("Wasla.Domain.Security.AccountRecoveryEvidence", b =>
+                {
+                    b.HasOne("Wasla.Domain.Security.AccountRecoveryRequest", null)
+                        .WithMany()
+                        .HasForeignKey("RequestId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Security.AccountRecoveryHistory", b =>
+                {
+                    b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("ActorId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Wasla.Domain.Security.AccountRecoveryRequest", null)
+                        .WithMany()
+                        .HasForeignKey("RequestId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Security.AccountRecoveryRequest", b =>
+                {
+                    b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("AccountId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Wasla.Domain.Patients.Patient", null)
+                        .WithMany()
+                        .HasForeignKey("PatientId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("ReviewedBy")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Wasla.Domain.Patients.PatientOnboardingChallenge", null)
+                        .WithMany()
+                        .HasForeignKey("SourceChallengeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("Wasla.Domain.Security.ApplicationUser", b =>
                 {
                     b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
@@ -16119,6 +16634,15 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence.Migrati
                     b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
                         .WithMany()
                         .HasForeignKey("ApplicationUserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Wasla.Domain.Security.PatientCredentialChange", b =>
+                {
+                    b.HasOne("Wasla.Domain.Security.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("AccountId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });

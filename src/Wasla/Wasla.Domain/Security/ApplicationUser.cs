@@ -17,7 +17,7 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
     private ApplicationUser(
         Guid id,
         string userName,
-        string email,
+        string? email,
         string? phoneNumber,
         string passwordHash,
         UserType userType,
@@ -38,7 +38,11 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
     }
 
     public string UserName { get; private set; } = string.Empty;
-    public string Email { get; private set; } = string.Empty;
+    public string? Email { get; private set; }
+    public DateTime? EmailVerifiedOnUtc { get; private set; }
+    public string? VerifiedMobileNumber { get; private set; }
+    public DateTime? MobileVerifiedOnUtc { get; private set; }
+    public bool LegacyPatientEmailLogin { get; private set; }
     public string? PhoneNumber { get; private set; }
     public Guid? PhoneRevision { get; private set; }
     public string PasswordHash { get; private set; } = string.Empty;
@@ -50,11 +54,13 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
     public DateTime CreatedOnUtc { get; set; }
     public DateTime? ModifiedOnUtc { get; set; }
     public IReadOnlyCollection<UserRole> UserRoles => _userRoles.AsReadOnly();
+    public bool CanLogInByEmail => Email is not null &&
+        (UserType != UserType.Patient || EmailVerifiedOnUtc is not null || LegacyPatientEmailLogin);
 
     public static Result<ApplicationUser> Create(
         Guid id,
         string userName,
-        string email,
+        string? email,
         string? phoneNumber,
         string passwordHash,
         UserType userType,
@@ -63,12 +69,13 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
         Guid? createdByApplicationUserId = null)
     {
         var normalizedUserName = userName?.Trim() ?? string.Empty;
-        var normalizedEmail = email?.Trim().ToLowerInvariant() ?? string.Empty;
+        var normalizedEmail = string.IsNullOrWhiteSpace(email) ? null : email.Trim().ToLowerInvariant();
         if (!PhoneNumberPolicy.TryOptional(phoneNumber, out var normalizedPhone, allowLandline: !UsesMobile(userType)))
             return Result<ApplicationUser>.Fail(InvalidPhone());
         if (id == Guid.Empty ||
             normalizedUserName.Length is 0 or > 100 ||
-            normalizedEmail.Length is 0 or > 200 ||
+            (normalizedEmail is null && (userType != UserType.Patient || !isFirstLogin)) ||
+            normalizedEmail?.Length > 200 ||
             normalizedPhone?.Length > 30 ||
             string.IsNullOrWhiteSpace(passwordHash) ||
             passwordHash.Length > 1000 ||
@@ -79,7 +86,7 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
                 ErrorMessage.ApplicationUserNotFound));
         }
 
-        return Result<ApplicationUser>.Ok(new ApplicationUser(
+        var user = new ApplicationUser(
             id,
             normalizedUserName,
             normalizedEmail,
@@ -88,7 +95,85 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
             userType,
             isFirstLogin,
             RequireUtc(passwordChangedOnUtc),
-            createdByApplicationUserId));
+            createdByApplicationUserId);
+        if (userType == UserType.Patient)
+        {
+            user.IsActive = !isFirstLogin;
+        }
+        return Result<ApplicationUser>.Ok(user);
+    }
+
+    public static Result<ApplicationUser> CreateVerifiedPatient(Guid id, string userName, string destination,
+        VerificationChannel channel, string phoneNumber, string passwordHash, DateTime now)
+    {
+        var mobile = PhoneNumberPolicy.Normalize(phoneNumber);
+        if (mobile is null || channel == VerificationChannel.WhatsApp &&
+            mobile.National != PhoneNumberPolicy.Normalize(destination)?.National)
+            return Result<ApplicationUser>.Fail(InvalidPhone());
+        var result = Create(id, userName, channel == VerificationChannel.Email ? destination : null,
+            mobile.National, passwordHash, UserType.Patient, true, now);
+        if (result.IsFailure) return result;
+        var activation = result.Value.CompletePatientActivation(channel, destination, passwordHash, now);
+        return activation.IsSuccess ? result : Result<ApplicationUser>.Fail(activation.Errors);
+    }
+
+    public Result CompletePatientActivation(VerificationChannel channel, string destination, string passwordHash, DateTime now)
+    {
+        if (UserType != UserType.Patient || IsActive || !IsFirstLogin ||
+            channel == VerificationChannel.Email && Email != Patients.PatientIdentityEmail.Normalize(destination) ||
+            channel == VerificationChannel.WhatsApp && (Email is not null ||
+                PhoneNumberPolicy.Normalize(PhoneNumber)?.National != PhoneNumberPolicy.Normalize(destination)?.National))
+            return Result.Fail(InvalidCredential());
+        var established = EstablishPatientCredential(channel, destination, now);
+        if (established.IsFailure) return established;
+        ChangePassword(passwordHash, now);
+        Activate();
+        return Result.Ok();
+    }
+
+    public Result EstablishPatientCredential(VerificationChannel channel, string destination, DateTime verifiedOnUtc)
+    {
+        if (UserType != UserType.Patient) return Result.Fail(InvalidCredential());
+        switch (channel)
+        {
+            case VerificationChannel.Email when Patients.PatientIdentityEmail.Normalize(destination) is { } email &&
+                Patients.PatientIdentityEmail.IsValid(email):
+                if (LegacyPatientEmailLogin && Email != email) return Result.Fail(InvalidCredential());
+                Email = email;
+                EmailVerifiedOnUtc = RequireUtc(verifiedOnUtc);
+                break;
+            case VerificationChannel.WhatsApp when PhoneNumberPolicy.Normalize(destination) is { } mobile:
+                // Legacy patients must establish ownership of their existing email before ordinary mobile enrollment.
+                if (LegacyPatientEmailLogin) return Result.Fail(InvalidCredential());
+                VerifiedMobileNumber = mobile.National;
+                MobileVerifiedOnUtc = RequireUtc(verifiedOnUtc);
+                break;
+            default:
+                return Result.Fail(InvalidCredential());
+        }
+
+        LegacyPatientEmailLogin = false;
+        return Result.Ok();
+    }
+
+    public Result RemovePatientEmail()
+    {
+        if (UserType != UserType.Patient || MobileVerifiedOnUtc is null || VerifiedMobileNumber is null)
+            return Result.Fail(InvalidCredential());
+        Email = null;
+        EmailVerifiedOnUtc = null;
+        LegacyPatientEmailLogin = false;
+        return Result.Ok();
+    }
+
+    public Result ApplyPatientAccountRecovery(string mobile, string passwordHash, DateTime now)
+    {
+        if (UserType != UserType.Patient || !IsActive || IsFirstLogin || PhoneNumberPolicy.Normalize(mobile) is not { } verified)
+            return Result.Fail(InvalidCredential());
+        ChangePassword(passwordHash, now);
+        VerifiedMobileNumber = verified.National;
+        MobileVerifiedOnUtc = RequireUtc(now);
+        return RemovePatientEmail();
     }
 
     public void ChangePassword(string passwordHash, DateTime changedOnUtc)
@@ -104,18 +189,22 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
         IsFirstLogin = false;
     }
 
-    public Result UpdateContact(string email, string? phoneNumber)
+    public Result UpdateContact(string? email, string? phoneNumber)
     {
+        if (UserType == UserType.Patient) return UpdateContactPhone(phoneNumber);
         ArgumentException.ThrowIfNullOrWhiteSpace(email);
         var normalizedEmail = email.Trim().ToLowerInvariant();
+        if (normalizedEmail.Length > 200) throw new ArgumentOutOfRangeException(nameof(email));
+        var result = UpdateContactPhone(phoneNumber);
+        if (result.IsSuccess) Email = normalizedEmail;
+        return result;
+    }
+
+    public Result UpdateContactPhone(string? phoneNumber)
+    {
         if (!PhoneNumberPolicy.TryOptional(phoneNumber, out var normalizedPhone, allowLandline: !UsesMobile(UserType), existing: PhoneNumber))
             return Result.Fail(InvalidPhone());
-        if (normalizedEmail.Length > 200 || normalizedPhone?.Length > 30)
-        {
-            throw new ArgumentOutOfRangeException(nameof(email));
-        }
 
-        Email = normalizedEmail;
         if (!PhoneNumberPolicy.Equivalent(PhoneNumber, normalizedPhone)) PhoneRevision = Guid.NewGuid();
         PhoneNumber = normalizedPhone;
         return Result.Ok();
@@ -127,6 +216,7 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
 
     private static bool UsesMobile(UserType type) => type is UserType.Patient or UserType.Doctor or UserType.Reception;
     private static Error InvalidPhone() => Error.Validation("Identity.InvalidMobileNumber", "Enter a valid Egyptian mobile number.");
+    private static Error InvalidCredential() => Error.Conflict("Identity.InvalidCredentialState", "The account cannot use this authentication method.");
 
     private static DateTime RequireUtc(DateTime value)
         => value.Kind == DateTimeKind.Utc ? value : value.ToUniversalTime();

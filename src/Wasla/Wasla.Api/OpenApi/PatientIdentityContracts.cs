@@ -1,4 +1,5 @@
 using Wasla.Domain.Common;
+using Wasla.Domain.Security;
 namespace Wasla.Api.OpenApi;
 
 // Documentation DTOs mirror the public projections; persistence entities are never exposed.
@@ -14,9 +15,11 @@ public sealed record PatientClaimApprovedResponse(Guid ClaimRequestId, string St
 public sealed record PatientClaimDecisionResponse(Guid ClaimRequestId, string Status, DateTime? ClosedOnUtc, string RowVersion, bool CanResubmit);
 public sealed record PatientRegistrationCandidate(Guid PatientId, string NameAr, DateOnly DateOfBirth, Gender Gender, string? EmailMasked, string? PhoneMasked, bool IsLinkedAccount);
 public sealed record PatientRegistrationMatchesResponse(string MatchOutcome, IReadOnlyList<PatientRegistrationCandidate> Candidates, bool CanCreateBasic, bool CanCreateFull, bool RequiresClaimForAccount);
-public sealed record PatientClaimListItem(Guid Id, string Status, string? ClaimantEmailMasked, DateTime SubmittedOnUtc, DateTime LastActivityOnUtc, int EvidenceCount, string RowVersion);
+public sealed record PatientClaimListItem(Guid Id, string Status, string? ClaimantEmailMasked, DateTime SubmittedOnUtc, DateTime LastActivityOnUtc,
+    int EvidenceCount, string RowVersion, VerificationChannel ClaimantChannel, string? ClaimantDestinationMasked);
 public sealed record PatientIdentityPage<T>(IReadOnlyList<T> Items, long TotalCount, int PageNumber, int PageSize);
-public sealed record PatientClaimantView(string NameAr, DateOnly DateOfBirth, Gender Gender, string Email, string? PhoneMasked);
+public sealed record PatientClaimantView(string NameAr, DateOnly DateOfBirth, Gender Gender, string? Email, string? PhoneMasked,
+    VerificationChannel Channel, string? DestinationMasked);
 public sealed record PatientClaimCandidateView(Guid PatientId, string NameAr, DateOnly DateOfBirth, Gender Gender, string? EmailMasked);
 public sealed record PatientClaimEvidenceView(Guid EvidenceId, string Type, int RevisionNumber, DateTime UploadedOnUtc);
 public sealed record PatientClaimHistoryItem(Guid EventId, int RevisionNumber, string Action, string? FromStatus, string ToStatus, Guid? ActorId, DateTime OccurredOnUtc, string? Reason);

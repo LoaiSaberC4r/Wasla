@@ -195,7 +195,7 @@ public sealed partial class SubscriptionDataStore(WaslaDbContext db) : ISubscrip
         if (f.Status.HasValue) query = query.Where(s => s.Status == f.Status);
         if (f.ProductCode is not null) query = query.Where(s => db.CommercialProducts.Any(p => p.Id == s.ProductId && p.Code == f.ProductCode));
         if (f.PlanCode is not null) query = query.Where(s => db.CommercialPlans.Any(p => p.Id == s.PlanId && p.Code == f.PlanCode));
-        if (!string.IsNullOrWhiteSpace(f.Search)) query = query.Where(s => db.Doctors.Any(d => d.Id == s.DoctorId && (d.NameAr.Contains(f.Search) || d.NameEn != null && d.NameEn.Contains(f.Search) || db.ApplicationUsers.Any(u => u.Id == d.ApplicationUserId && u.Email.Contains(f.Search)))));
+        if (!string.IsNullOrWhiteSpace(f.Search)) query = query.Where(s => db.Doctors.Any(d => d.Id == s.DoctorId && (d.NameAr.Contains(f.Search) || d.NameEn != null && d.NameEn.Contains(f.Search) || db.ApplicationUsers.Any(u => u.Id == d.ApplicationUserId && u.Email != null && u.Email.Contains(f.Search)))));
         if (f.CreatedFromUtc.HasValue) query = query.Where(s => s.CreatedOnUtc >= f.CreatedFromUtc);
         if (f.CreatedToUtc.HasValue) query = query.Where(s => s.CreatedOnUtc < f.CreatedToUtc);
         if (f.EndsFromUtc.HasValue) query = query.Where(s => s.EndsAtUtc >= f.EndsFromUtc);

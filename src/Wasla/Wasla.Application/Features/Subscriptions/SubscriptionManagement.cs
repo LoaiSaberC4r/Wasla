@@ -155,7 +155,7 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
         admin ? await store.PaymentsAsync(s.Id, ct) : null, admin ? await store.HistoryAsync(s.Id, ct) : null,
         Convert.ToBase64String(s.RowVersion), (await store.PeriodsAsync(s.DoctorId, ct)).SingleOrDefault(p => p.SubscriptionContractId == s.SubscriptionContractId && p.Status == SubscriptionStatus.Pending),
         (await store.PeriodsAsync(s.DoctorId, ct)).SingleOrDefault(p => p.SubscriptionContractId == s.SubscriptionContractId && p.Status == SubscriptionStatus.Scheduled),
-        new(doctor.Id, doctor.NameAr, doctor.NameEn, user.Email, doctor.ApprovalStatus),
+        new(doctor.Id, doctor.NameAr, doctor.NameEn, user.Email!, doctor.ApprovalStatus),
         addOns.Select(p => AddOnPeriodView(p, now)).ToArray(), await store.AddOnCreditsAsync(addOns.Select(p => p.Id).ToArray(), ct));
     }
 

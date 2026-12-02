@@ -15,11 +15,8 @@ public sealed class Phase5FinalMaintenanceTests
             var proof = new PatientOnboardingChallenge(Guid.NewGuid(), PatientOnboardingPurpose.Claim, "operator@example.test", null, null, "synthetic-hash", now, now.AddMinutes(10), 5); db.PatientOnboardingChallenges.Add(proof);
             db.PatientClaimRequests.Add(new(id, null, "operator@example.test", null, "هوية تجريبية", new(1990, 1, 1), Gender.Male, null, proof.Id, Guid.NewGuid().ToString(), "fingerprint", now)); await db.SaveChangesAsync();
         });
-        var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Wasla.sln"))) directory = directory.Parent;
-        Assert.NotNull(directory);
-        var tool = Path.Combine(directory.FullName, "tools", "Wasla.PatientIdentityMaintenance", "bin", "Release", "net10.0", "Wasla.PatientIdentityMaintenance.dll");
-        Assert.True(File.Exists(tool), "Build the solution including its maintenance tool in Release before native CLI acceptance.");
+        var tool = Path.Combine(AppContext.BaseDirectory, "Wasla.PatientIdentityMaintenance.dll");
+        Assert.True(File.Exists(tool), $"The patient identity maintenance CLI is missing from the integration test output at '{tool}'.");
         foreach (var action in new[] { "hold", "release" })
         {
             var start = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };

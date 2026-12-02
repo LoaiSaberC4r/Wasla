@@ -180,6 +180,7 @@ internal sealed class WaslaSecuritySeeder(
                 PermissionNames.PatientClaimsRequestModification,
                 PermissionNames.PatientDuplicatesView,
                 PermissionNames.PatientDuplicatesResolve,
+                .. PermissionNames.AccountRecoveryReviewDefaults,
 
                 PermissionNames.DoctorsViewAll,
                 PermissionNames.DoctorsViewDetails,

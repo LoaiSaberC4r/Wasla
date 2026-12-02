@@ -15,17 +15,26 @@ public sealed class PasswordResetChallenge : AggregateRoot<Guid>
         Guid applicationUserId,
         string otpHash,
         DateTime createdOnUtc,
-        DateTime expiresOnUtc)
+        DateTime expiresOnUtc,
+        VerificationChannel channel = VerificationChannel.Email,
+        string? destination = null,
+        string? credentialBinding = null)
         : base(id)
     {
         ApplicationUserId = applicationUserId;
         OtpHash = otpHash;
         CreatedOnUtc = createdOnUtc;
         ExpiresOnUtc = expiresOnUtc;
+        Channel = channel;
+        Destination = destination;
+        CredentialBinding = credentialBinding;
     }
 
     public Guid ApplicationUserId { get; private set; }
     public string OtpHash { get; private set; } = string.Empty;
+    public VerificationChannel Channel { get; private set; } = VerificationChannel.Email;
+    public string? Destination { get; private set; }
+    public string? CredentialBinding { get; private set; }
     public DateTime CreatedOnUtc { get; private set; }
     public DateTime ExpiresOnUtc { get; private set; }
     public int FailedAttemptCount { get; private set; }
@@ -44,12 +53,16 @@ public sealed class PasswordResetChallenge : AggregateRoot<Guid>
         Guid applicationUserId,
         string otpHash,
         DateTime createdOnUtc,
-        DateTime expiresOnUtc)
+        DateTime expiresOnUtc,
+        VerificationChannel channel = VerificationChannel.Email,
+        string? destination = null,
+        string? credentialBinding = null)
     {
         var created = RequireUtc(createdOnUtc);
         var expires = RequireUtc(expiresOnUtc);
         if (id == Guid.Empty || applicationUserId == Guid.Empty ||
-            string.IsNullOrWhiteSpace(otpHash) || otpHash.Length > 128 || expires <= created)
+            string.IsNullOrWhiteSpace(otpHash) || otpHash.Length > 128 || expires <= created || !Enum.IsDefined(channel) ||
+            (destination is null) != (credentialBinding is null) || channel == VerificationChannel.WhatsApp && destination is null)
         {
             return Result<PasswordResetChallenge>.Fail(PasswordResetErrors.ConfigurationInvalid);
         }
@@ -59,7 +72,7 @@ public sealed class PasswordResetChallenge : AggregateRoot<Guid>
             applicationUserId,
             otpHash,
             created,
-            expires));
+            expires, channel, destination, credentialBinding));
     }
 
     public bool IsExpired(DateTime nowUtc) => ExpiresOnUtc <= RequireUtc(nowUtc);

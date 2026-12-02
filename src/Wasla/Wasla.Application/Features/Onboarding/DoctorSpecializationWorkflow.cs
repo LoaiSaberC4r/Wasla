@@ -389,7 +389,7 @@ internal sealed class GetDoctorSpecializationRequestDetailsQueryHandler(IWaslaDa
             owner.Doctor.Id,
             owner.Doctor.NameAr,
             owner.Doctor.NameEn,
-            owner.User.Email,
+            owner.User.Email!,
             effective.Select(MapEffective).ToArray(),
             revisions.Select(MapRevision).ToArray(),
             history.Select(MapHistory).ToArray()));
@@ -532,7 +532,7 @@ internal sealed class RequestDoctorSpecializationModificationCommandHandler(
             new(owner.Doctor.NameAr, owner.Doctor.NameEn), message, owner.Request.CurrentRevisionNumber), cancellationToken);
         await emailOutbox.QueueAsync(new QueueEmailMessage(
             $"doctor-specialization-modification:{owner.Request.Id}:revision-{owner.Request.CurrentRevisionNumber}",
-            owner.User.Email,
+            owner.User.Email!,
             email.Subject,
             email.HtmlBody,
             email.TextBody), cancellationToken);

@@ -40,10 +40,9 @@ public sealed partial class PatientIdentityWorkflow
         }
         if (query.Operation == PatientIdentityRead.OwnClaim)
         {
-            var proof = string.IsNullOrWhiteSpace(query.Token) ? null : await store.ContinuationAsync(ContinuationHash(query.Token), cancellationToken);
+            var proof = await ProofAsync(query.Token, PatientOnboardingAction.Claim, false, cancellationToken);
             var claim = query.Id is { } id ? await store.ClaimAsync(id, cancellationToken) : null;
-            if (proof is null || proof.Purpose == PatientOnboardingPurpose.EmailChange || proof.InvalidatedOnUtc is not null || proof.VerifiedOnUtc is null || proof.ContinuationTokenExpiresOnUtc <= Now ||
-                claim is null || proof.NormalizedEmail != claim.ClaimantNormalizedEmail) return Result<object>.Fail(PatientIdentityErrors.NotFound);
+            if (proof is null || claim is null || !MatchesClaimSubject(proof, claim)) return Result<object>.Fail(PatientIdentityErrors.NotFound);
             return Ok(new { claimRequestId = claim.Id, status = claim.Status.ToString(), claim.SubmittedOnUtc, claim.LastActivityOnUtc,
                 reasonForApplicant = claim.Status is PatientClaimStatus.ModificationRequested or PatientClaimStatus.Rejected ? claim.DecisionReason : null,
                 canResubmit = claim.Status == PatientClaimStatus.ModificationRequested && Now < claim.LastActivityOnUtc.AddDays(Options.ClaimInactivityExpiryDays),
@@ -55,7 +54,8 @@ public sealed partial class PatientIdentityWorkflow
         {
             var page = await store.ClaimsAsync(p.Status, p.FromUtc, p.ToUtc, PatientIdentityEmail.Normalize(p.Email), p.PageNumber, p.PageSize, cancellationToken);
             var items = new List<object>();
-            foreach (var c in page.Items) items.Add(new { id = c.Id, status = c.Status.ToString(), claimantEmailMasked = PatientIdentityEmail.Mask(c.ClaimantNormalizedEmail), c.SubmittedOnUtc, c.LastActivityOnUtc,
+            foreach (var c in page.Items) items.Add(new { id = c.Id, status = c.Status.ToString(), claimantEmailMasked = c.ClaimantChannel == VerificationChannel.Email ? PatientIdentityEmail.Mask(c.ClaimantNormalizedEmail) : null,
+                c.ClaimantChannel, claimantDestinationMasked = MaskDestination(c.ClaimantChannel, c.ClaimantNormalizedEmail), c.SubmittedOnUtc, c.LastActivityOnUtc,
                 evidenceCount = (await store.EvidenceAsync(c.Id, cancellationToken)).Count, rowVersion = Convert.ToBase64String(c.RowVersion) });
             return Ok(new { items, totalCount = page.Total, p.PageNumber, p.PageSize });
         }
@@ -78,10 +78,14 @@ public sealed partial class PatientIdentityWorkflow
             }
             IReadOnlyList<Patient> candidates;
             if (c.TargetPatientId is { } target) { var patient = await data.FindPatientByIdAsync(target, cancellationToken); candidates = patient is null ? [] : [patient]; }
-            else candidates = (await store.MatchAsync(new(c.ClaimantNormalizedEmail, c.ApplicantPhoneNumber, c.ApplicantNameAr, c.ApplicantDateOfBirth, c.ApplicantGender, OnlyUnlinked: true), 1, 20, true, cancellationToken)).Items;
+            else candidates = (await store.MatchAsync(new(c.ClaimantChannel == VerificationChannel.Email ? c.ClaimantNormalizedEmail : null,
+                c.ApplicantPhoneNumber, c.ApplicantNameAr, c.ApplicantDateOfBirth, c.ApplicantGender, OnlyUnlinked: true,
+                SecondaryPhoneNumber: c.ClaimantChannel == VerificationChannel.WhatsApp ? c.ClaimantNormalizedEmail : null), 1, 20, true, cancellationToken)).Items;
             var access = await data.GetAccessSnapshotAsync(Actor, cancellationToken); var pending = c.Status == PatientClaimStatus.PendingReview && Now < c.LastActivityOnUtc.AddDays(Options.ClaimInactivityExpiryDays);
             return Ok(new { claimRequestId = c.Id, status = c.Status.ToString(), claimant = new { nameAr = c.ApplicantNameAr, dateOfBirth = c.ApplicantDateOfBirth, gender = c.ApplicantGender,
-                email = c.ClaimantNormalizedEmail, phoneMasked = PatientIdentityEmail.MaskPhone(c.ApplicantPhoneNumber) }, c.PatientReference,
+                email = c.ClaimantChannel == VerificationChannel.Email ? c.ClaimantNormalizedEmail : null,
+                phoneMasked = PatientIdentityEmail.MaskPhone(c.ApplicantPhoneNumber), channel = c.ClaimantChannel,
+                destinationMasked = MaskDestination(c.ClaimantChannel, c.ClaimantNormalizedEmail) }, c.PatientReference,
                 candidatePatients = candidates.Select(x => new { patientId = x.Id, x.NameAr, x.DateOfBirth, x.Gender, emailMasked = PatientIdentityEmail.Mask(x.Email) }),
                 evidence = evidence.Where(e => e.PurgedOnUtc is null).Select(e => new { evidenceId = e.Id, type = e.EvidenceType.ToString(), e.RevisionNumber, e.UploadedOnUtc }),
                 historySummary = safeHistory, c.SubmittedOnUtc, c.LastActivityOnUtc, rowVersion = Convert.ToBase64String(c.RowVersion),

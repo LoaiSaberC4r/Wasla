@@ -31,7 +31,8 @@ internal sealed class PatientOnboardingChallengeConfiguration : IWriteEntityConf
         PatientIdentityConfiguration.Common(b, "PatientOnboardingChallenges");
         b.Property(x => x.MutationResponseJson).HasMaxLength(4000);
         b.HasIndex(x => x.ContinuationTokenHash).IsUnique().HasFilter("[ContinuationTokenHash] IS NOT NULL");
-        b.HasIndex(x => new { x.NormalizedEmail, x.Purpose, x.CreatedOnUtc }).IsDescending(false, false, true);
+        b.Property(x => x.Channel).HasDefaultValue(Wasla.Domain.Security.VerificationChannel.Email);
+        b.HasIndex(x => new { x.Channel, x.NormalizedEmail, x.Purpose, x.CreatedOnUtc }).IsDescending(false, false, false, true);
         b.HasIndex(x => x.OtpExpiresOnUtc);
         b.HasOne<ApplicationUser>().WithMany().HasForeignKey(x => x.ApplicationUserId).OnDelete(DeleteBehavior.Restrict);
     }
@@ -43,9 +44,11 @@ internal sealed class PatientClaimRequestConfiguration : IWriteEntityConfigurati
         PatientIdentityConfiguration.Common(b, "PatientClaimRequests"); b.Ignore(x => x.IsTerminal);
         b.HasIndex(x => x.TargetPatientId).IsUnique().HasDatabaseName("UX_PatientClaims_OpenTarget")
             .HasFilter("[TargetPatientId] IS NOT NULL AND [Status] IN (1, 2, 3)");
-        b.HasIndex(x => x.ClaimantNormalizedEmail).IsUnique().HasDatabaseName("UX_PatientClaims_OpenEmail")
+        b.Property(x => x.ClaimantChannel).HasDefaultValue(VerificationChannel.Email);
+        b.Property(x => x.ApprovedIdentityBinding).HasMaxLength(128);
+        b.HasIndex(x => new { x.ClaimantChannel, x.ClaimantNormalizedEmail }).IsUnique().HasDatabaseName("UX_PatientClaims_OpenSubject")
             .HasFilter("[TargetPatientId] IS NULL AND [Status] IN (1, 2, 3)");
-        b.HasIndex(x => new { x.ClaimantNormalizedEmail, x.IdempotencyKey }).IsUnique();
+        b.HasIndex(x => new { x.ClaimantChannel, x.ClaimantNormalizedEmail, x.IdempotencyKey }).IsUnique();
         b.HasIndex(x => new { x.Status, x.SubmittedOnUtc }); b.HasIndex(x => new { x.Status, x.LastActivityOnUtc });
         b.HasIndex(x => new { x.IsUnderLegalHold, x.ClosedOnUtc });
         b.HasOne<Patient>().WithMany().HasForeignKey(x => x.TargetPatientId).OnDelete(DeleteBehavior.Restrict);
@@ -86,7 +89,10 @@ internal sealed class PatientActivationInvitationConfiguration : IWriteEntityCon
         b.HasIndex(x => x.ResendIdempotencyKey).IsUnique().HasFilter("[ResendIdempotencyKey] IS NOT NULL");
         b.HasIndex(x => x.ClaimRequestId).IsUnique().HasFilter("[ClaimRequestId] IS NOT NULL AND [ConsumedOnUtc] IS NULL AND [RevokedOnUtc] IS NULL");
         b.HasIndex(x => x.ApplicationUserId).IsUnique().HasFilter("[ApplicationUserId] IS NOT NULL AND [ConsumedOnUtc] IS NULL AND [RevokedOnUtc] IS NULL");
-        b.HasIndex(x => new { x.NormalizedEmail, x.CreatedOnUtc });
+        b.Property(x => x.Channel).HasDefaultValue(VerificationChannel.Email);
+        b.HasIndex(x => new { x.Channel, x.NormalizedEmail, x.CreatedOnUtc });
+        b.HasIndex(x => x.NormalizedEmail).IsUnique().HasDatabaseName("UX_PatientActivationInvitations_OpenMobile")
+            .HasFilter("[Channel] = 2 AND [ConsumedOnUtc] IS NULL AND [RevokedOnUtc] IS NULL");
         b.HasOne<PatientClaimRequest>().WithMany().HasForeignKey(x => x.ClaimRequestId).OnDelete(DeleteBehavior.Restrict);
         b.HasOne<ApplicationUser>().WithMany().HasForeignKey(x => x.ApplicationUserId).OnDelete(DeleteBehavior.Restrict);
     }
@@ -109,6 +115,7 @@ internal sealed class PatientIdentityAttestationConfiguration : IWriteEntityConf
     public void ConfigureAggregate(EntityTypeBuilder<PatientIdentityAttestation> b)
     {
         PatientIdentityConfiguration.Common(b, "PatientIdentityAttestations");
+        b.Property(x => x.ClaimantChannel).HasDefaultValue(VerificationChannel.Email);
         b.HasIndex(x => new { x.DoctorPracticeId, x.PatientId, x.ReceptionApplicationUserId, x.ExpiresOnUtc });
         b.HasOne<Patient>().WithMany().HasForeignKey(x => x.PatientId).OnDelete(DeleteBehavior.Restrict);
         b.HasOne<DoctorPractice>().WithMany().HasForeignKey(x => x.DoctorPracticeId).OnDelete(DeleteBehavior.Restrict);

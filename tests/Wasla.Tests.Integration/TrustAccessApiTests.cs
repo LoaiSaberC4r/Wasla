@@ -281,10 +281,8 @@ public sealed class TrustAccessApiTests
             var challenge = await db.PasswordResetChallenges.SingleAsync(
                 item => item.Id == requestId,
                 testToken);
-            var outbox = await db.EmailOutboxMessages.SingleAsync(
-                item => item.IdempotencyKey == $"password-reset-otp:{requestId}",
-                testToken);
-            otp = Regex.Match(outbox.TextBody!, @"Verification code: (\d{6})", RegexOptions.CultureInvariant).Groups[1].Value;
+            var outbox = await db.AuthenticationDeliveries.SingleAsync(item => item.SourceId == requestId, testToken);
+            otp = Regex.Match(AuthenticationDeliveryTestMailbox.Text(factory.Services, outbox), @"Verification code: (\d{6})", RegexOptions.CultureInvariant).Groups[1].Value;
             Assert.NotEmpty(otp);
             Assert.DoesNotContain(otp, challenge.OtpHash, StringComparison.Ordinal);
         }
@@ -464,9 +462,8 @@ public sealed class TrustAccessApiTests
         using var start = await client.PostAsJsonAsync("/api/v1/patient-onboarding/start", new { email, purpose }, ct);
         Assert.Equal(HttpStatusCode.Accepted, start.StatusCode);
         var id = (await ReadJsonAsync(start, ct)).GetProperty("requestId").GetGuid();
-        await using var scope = factory.Services.CreateAsyncScope(); var db = scope.ServiceProvider.GetRequiredService<WaslaDbContext>();
-        var message = await db.EmailOutboxMessages.SingleAsync(m => m.IdempotencyKey == "patient-otp:" + id.ToString("N"), ct);
-        var otp = Regex.Match(message.TextBody!, @"Verification code: (\d+)", RegexOptions.CultureInvariant).Groups[1].Value;
+        var text = await AuthenticationDeliveryTestMailbox.TextAsync(factory.Services, id, ct);
+        var otp = Regex.Match(text, @"Verification code: (\d+)", RegexOptions.CultureInvariant).Groups[1].Value;
         using var verified = await client.PostAsJsonAsync("/api/v1/patient-onboarding/verify-email", new { requestId = id, otp }, ct);
         Assert.Equal(HttpStatusCode.OK, verified.StatusCode);
         form.Add(new StringContent((await ReadJsonAsync(verified, ct)).GetProperty("verificationToken").GetString()!), "emailVerificationToken");
