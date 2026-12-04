@@ -46,21 +46,13 @@ public sealed class SubscriptionApiTests
     public async Task Pending_payment_activation_is_exact_cash_only_idempotent_and_preserves_snapshot(bool sql)
     {
         await using var app = await Phase13ApiFixture.CreateAsync(sql); var id = await SubscriptionTestData.ReplaceAsync(app, activate: false);
-        var whatsapp = await WhatsAppReservationPilotTests.ConfigurePilotAsync(app);
-        whatsapp.Pilot.ExpandedActivatedAtUtc = app.Clock.UtcNow;
-        var doctorBinding = new WhatsAppPilotEntry
-        {
-            ApplicationUserId = app.DoctorUserId, DoctorId = app.DoctorId, PhoneNumber = "01512345678",
-            OwnershipVerified = true, ConsentGranted = true
-        };
+        await WhatsAppAvailabilityTests.ConfigureWhatsAppAsync(app);
         await app.WithDbAsync(async db =>
         {
             var user = await db.ApplicationUsers.SingleAsync(u => u.Id == app.DoctorUserId, TestContext.Current.CancellationToken);
-            Assert.True(user.UpdateContact(user.Email, doctorBinding.PhoneNumber).IsSuccess);
-            doctorBinding.PhoneRevision = user.PhoneRevision;
+            Assert.True(user.UpdateContactPhone("01512345678").IsSuccess);
             await db.SaveChangesAsync(TestContext.Current.CancellationToken);
         });
-        whatsapp.Pilot.Allowlist = [doctorBinding];
         using var admin = await app.ClientAsync("root"); using var doctor = await app.ClientAsync("doctor");
         var pending = await GetAsync(admin, "/api/v1/admin/subscriptions/" + id); var row = pending.GetProperty("rowVersion").GetString();
         await using (var scope = app.Services.CreateAsyncScope())

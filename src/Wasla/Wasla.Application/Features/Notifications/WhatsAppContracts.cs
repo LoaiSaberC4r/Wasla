@@ -50,29 +50,13 @@ public sealed class WhatsAppOptions
     public int TimeoutSeconds { get; set; } = 20;
     public WhatsAppReadinessOptions Readiness { get; set; } = new();
     public WhatsAppPrivacyOptions Privacy { get; set; } = new();
-    public WhatsAppPilotOptions Pilot { get; set; } = new();
+    public WhatsAppActivationOptions Activation { get; set; } = new();
     public WhatsAppOutboxOptions Outbox { get; set; } = new();
 }
 
-public sealed class WhatsAppPilotOptions
+public sealed class WhatsAppActivationOptions
 {
-    public bool Enabled { get; set; }
     public DateTime? ActivatedAtUtc { get; set; }
-    public DateTime? ExpandedActivatedAtUtc { get; set; }
-    public WhatsAppPilotEntry[] Allowlist { get; set; } = [];
-}
-
-public sealed class WhatsAppPilotEntry
-{
-    public Guid ApplicationUserId { get; set; }
-    public Guid PatientId { get; set; }
-    public Guid DoctorId { get; set; }
-    public Guid ReceptionId { get; set; }
-    public string PhoneNumber { get; set; } = "";
-    public bool OwnershipVerified { get; set; }
-    public bool ConsentGranted { get; set; }
-    public bool ClinicalConsentGranted { get; set; }
-    public Guid? PhoneRevision { get; set; }
 }
 
 public sealed class WhatsAppReadinessOptions

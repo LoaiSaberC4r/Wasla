@@ -9,6 +9,10 @@ before startup; relative configuration alone does not establish host readiness.
 
 ## Scanner
 
+ClamAV is optional. The approved Production settings leave `MalwareScanner:Enabled`, `MediaStorage:RequireMalwareScanner` and `HistoricalDocuments:RequireRealScanner` set to `false`. Authentication and supported uploads work with this configuration. File validation and private storage still apply. Disabled scanning does not independently degrade health.
+
+For deployments explicitly enabling ClamAV, use the following provisioning and verification steps.
+
 For a host supporting Docker, run
 `docker compose -f deploy/family-production/clamav.compose.yml -p wasla-family-scanner up -d`.
 The image and digest are pinned; freshclam updates its durable signature volume.
@@ -108,11 +112,12 @@ contents and the corresponding database backup; relative paths transfer no files
 
 See [Microsoft's Data Protection guidance](https://learn.microsoft.com/en-us/aspnet/core/security/data-protection/configuration/overview?view=aspnetcore-10.0).
 Production startup verifies policy, flags, provisioned writable Media and KeyRing directories,
-certificate private key, protected-key roundtrip, scanner reachability and SMTP
+certificate private key, protected-key roundtrip, SMTP
 authentication. Startup and `/health` create, flush and immediately remove unique
 non-sensitive temporary files in Media and KeyRing. Missing directories are not
 created by these probes. `/health` also requires a readable certificate file and
-reports storage/scanner/configuration failure without physical paths or secret values.
+reports storage and configuration failures without physical paths or secret values.
+Startup and health probe scanner reachability when explicitly enabled.
 
 CI runs `bash tools/verify-app-data-publish-exclusion.sh` after the Release build.
 This publishes into an isolated temporary directory, rejects any App_Data or
@@ -137,6 +142,20 @@ confirmation or provider delivery logs are needed for the latter. Production mus
 keep the outbox, notification and reconciliation workers continuously running;
 monitor failed deliveries, attempt counts/leases, private-media discrepancy
 reports and scanner health. Clinical recipient eligibility remains self-only.
+
+## WhatsApp
+
+Keep the approved WAHA HTTPS transport, session and credential in runtime configuration.
+Preserve both enabled `PatientAuthentication` flags for OTP delivery. Supply the
+existing private `PasswordReset:HmacSecret` in runtime configuration if the local
+value is absent from the publish inputs. It must satisfy startup validation.
+
+To activate operational delivery, explicitly set `WhatsApp:Enabled=true`,
+`WhatsApp:Outbox:Enabled=true` and `WhatsApp:Activation:ActivatedAtUtc` to the
+actual rollout instant in UTC with a trailing `Z`. Keep the activation timestamp
+across restarts. Both Notifications switches must be enabled. Clinical WhatsApp
+also requires `WhatsApp:Privacy:ClinicalReleaseApproved=true`. See the
+[General Availability configuration and verification guide](../../docs/phase17/WHATSAPP-FULL-INTEGRATION.md).
 
 ## Deployment and rollback
 

@@ -34,7 +34,6 @@ public static class ProductionActivationValidation
         var authentication = configuration.GetSection(PatientAuthenticationOptions.SectionName).Get<PatientAuthenticationOptions>() ?? new();
         if (authentication.MobileEnabled && authentication.WhatsAppDeliveryEnabled)
         {
-            if (!scanner.Enabled || !scanner.IsValid) errors.Add("Mobile account recovery requires a configured malware scanner.");
             var whatsapp = configuration.GetSection(WhatsAppOptions.SectionName).Get<WhatsAppOptions>() ?? new();
             if (!WhatsAppConfiguration.SupportsAuthenticationTransport(whatsapp)) errors.Add("WhatsApp authentication delivery requires a valid WAHA transport.");
         }
@@ -101,7 +100,7 @@ internal sealed class PrivateDependencyHealthCheck(IHostEnvironment environment,
             return HealthCheckResult.Unhealthy("Private storage or certificate access is unavailable.");
         }
         if (!configuration.GetValue<bool>("MalwareScanner:Enabled"))
-            return HealthCheckResult.Degraded("Malware scanning is temporarily disabled.");
+            return HealthCheckResult.Healthy();
         return await scanner.PingAsync(cancellationToken) ? HealthCheckResult.Healthy() : HealthCheckResult.Unhealthy("Private media scanner unavailable.");
     }
 }

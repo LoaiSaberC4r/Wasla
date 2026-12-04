@@ -25,7 +25,7 @@ using static Wasla.Tests.Integration.Phase17NotificationFixture;
 
 namespace Wasla.Tests.Integration;
 
-public sealed class WhatsAppReservationPilotTests
+public sealed class WhatsAppAvailabilityTests
 {
     private const string Phone = "+201012345678";
     private const string Deliveries = "/api/v1/admin/notification-deliveries";
@@ -38,7 +38,7 @@ public sealed class WhatsAppReservationPilotTests
     public async Task Starting_provider_defers_without_a_submission_marker_then_sends_to_the_Egyptian_account()
     {
         await using var app = await Phase13ApiFixture.CreateAsync(sqlServer: true);
-        var options = await ConfigurePilotAsync(app);
+        var options = await ConfigureWhatsAppAsync(app);
         await ReservationAsync(app);
         await DispatchAsync(app);
         var sender = new FakeSender { Readiness = WhatsAppReadinessState.Starting };
@@ -69,13 +69,13 @@ public sealed class WhatsAppReservationPilotTests
     public async Task Revalidates_phone_revision_after_readiness_deferral()
     {
         await using var app = await Phase13ApiFixture.CreateAsync(sqlServer: true);
-        var options = await ConfigurePilotAsync(app);
+        var options = await ConfigureWhatsAppAsync(app);
         await ReservationAsync(app);
         await DispatchAsync(app);
         var sender = new FakeSender { Readiness = WhatsAppReadinessState.Unavailable };
         await WorkAsync(app, sender);
 
-        options.Pilot.Allowlist = [await ChangeContactAsync(app, "01112345678")];
+        await ChangeContactAsync(app, "01112345678");
         app.Clock.UtcNow = app.Clock.UtcNow.AddSeconds(options.Readiness.InitialRetryDelaySeconds);
         sender.Readiness = WhatsAppReadinessState.Working;
         await WorkAsync(app, sender);
@@ -92,19 +92,25 @@ public sealed class WhatsAppReservationPilotTests
     public async Task Pilot_upgrade_preserves_unknown_work_and_supports_legacy_formatted_phones()
     {
         await using var app = await Phase13ApiFixture.CreateAsync(sqlServer: true);
-        var options = await ConfigurePilotAsync(app);
+        await ConfigureWhatsAppAsync(app);
         await ReservationAsync(app);
         await DispatchAsync(app);
         var sender = new FakeSender { Respond = (_, _) => Task.FromResult(new WhatsAppSubmission(WhatsAppSubmissionStatus.Unknown, "WhatsApp.Timeout")) };
         await WorkAsync(app, sender);
         var before = Assert.Single(await MessagesAsync(app));
-        var entry = Assert.Single(options.Pilot.Allowlist);
+        var userId = await PatientUserIdAsync(app);
+        Guid? expectedRevision = null;
         await app.WithDbAsync(async db =>
         {
+            var account = db.ApplicationUsers.Where(u => u.Id == userId);
+            expectedRevision = await account.Select(u => u.PhoneRevision).SingleAsync(Ct);
+            // Recreate a reservation-pilot account in this disposable database. The historical
+            // migration correctly refuses a downgrade that would discard mobile credentials.
+            await account.ExecuteUpdateAsync(s => s.SetProperty(u => u.VerifiedMobileNumber, (string?)null)
+                .SetProperty(u => u.MobileVerifiedOnUtc, (DateTime?)null), Ct);
             var migrations = db.GetService<IMigrator>();
             await migrations.MigrateAsync("20261201153532_WhatsAppReservationPilot", Ct);
-            await db.ApplicationUsers.Where(u => u.Id == entry.ApplicationUserId)
-                .ExecuteUpdateAsync(s => s.SetProperty(u => u.PhoneNumber, "+20 (10) 1234-5678"), Ct);
+            await account.ExecuteUpdateAsync(s => s.SetProperty(u => u.PhoneNumber, "+20 (10) 1234-5678"), Ct);
             await db.Patients.Where(p => p.Id == app.PatientId)
                 .ExecuteUpdateAsync(s => s.SetProperty(p => p.PhoneNumber, "0020 10 1234 5678"), Ct);
             await migrations.MigrateAsync(cancellationToken: Ct);
@@ -120,49 +126,52 @@ public sealed class WhatsAppReservationPilotTests
         var store = scope.ServiceProvider.GetRequiredService<IPatientIdentityStore>();
         var match = await store.MatchAsync(new(null, "01012345678", null, null), 1, 20, false, Ct);
         Assert.Equal(app.PatientId, Assert.Single(match.Items).Id);
-        var normalized = await ChangeContactAsync(app, "01012345678");
-        Assert.Equal(entry.PhoneRevision, normalized.PhoneRevision);
+        await app.WithDbAsync(async db =>
+        {
+            var user = await db.ApplicationUsers.SingleAsync(u => u.Id == userId, Ct);
+            Assert.Equal(expectedRevision, user.PhoneRevision);
+            Assert.True(user.UpdateContactPhone("01012345678").IsSuccess);
+            Assert.Equal(expectedRevision, user.PhoneRevision);
+            await db.SaveChangesAsync(Ct);
+        });
     }
 
     [Fact]
     public async Task Expanded_capture_admits_pending_doctor_and_first_login_reception_with_exact_bindings()
     {
         await using var app = await Phase13ApiFixture.CreateAsync();
-        var options = await ConfigurePilotAsync(app);
-        options.Pilot.ExpandedActivatedAtUtc = app.Clock.UtcNow;
-        var doctor = new WhatsAppPilotEntry { OwnershipVerified = true, ConsentGranted = true, PhoneNumber = "01112345678" };
-        var reception = new WhatsAppPilotEntry { OwnershipVerified = true, ConsentGranted = true, PhoneNumber = "01212345678" };
+        await ConfigureWhatsAppAsync(app);
         await app.WithDbAsync(async db =>
         {
             var now = app.Clock.UtcNow;
             var password = await db.ApplicationUsers.Where(u => u.Id == app.DoctorUserId).Select(u => u.PasswordHash).SingleAsync(Ct);
-            var user = ApplicationUser.Create(Guid.NewGuid(), "pending-whatsapp-doctor", "pending-whatsapp-doctor@example.test", doctor.PhoneNumber,
+            var user = ApplicationUser.Create(Guid.NewGuid(), "pending-whatsapp-doctor", "pending-whatsapp-doctor@example.test", "01112345678",
                 password, UserType.Doctor, false, now).Value;
             var profile = Doctor.Create(Guid.NewGuid(), user.Id, "طبيب", "Doctor", new DateOnly(1985, 1, 1), Gender.Male,
                 null, "front", "back", "card", null, app.Today).Value;
             db.AddRange(user, profile, new DoctorStatusHistory(Guid.NewGuid(), profile.Id, null, DoctorApprovalStatus.Pending, null, null, now));
-            doctor.ApplicationUserId = user.Id;
-            doctor.DoctorId = profile.Id;
-
             await db.SaveChangesAsync(Ct);
         });
         using var doctorClient = await app.ClientAsync("doctor");
         using var created = await PostAsync(doctorClient, "/api/v1/doctors/me/receptions", new
         {
-            userName = "new-whatsapp-reception", email = "new-whatsapp-reception@example.test", phoneNumber = reception.PhoneNumber,
+            userName = "new-whatsapp-reception", email = "new-whatsapp-reception@example.test", phoneNumber = "01212345678",
             temporaryPassword = "SyntheticLogin123!", nameAr = "الاستقبال"
         });
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
-        var createdAccount = await JsonAsync(created);
-        reception.ApplicationUserId = createdAccount.GetProperty("applicationUserId").GetGuid();
-        reception.ReceptionId = createdAccount.GetProperty("id").GetGuid();
-        options.Pilot.Allowlist = [doctor, reception];
         await DispatchAsync(app);
         await DispatchAsync(app);
         var rows = await MessagesAsync(app);
         Assert.Equal(2, rows.Length);
         Assert.Contains(rows, row => row.TemplateCode == EmailTemplateKeys.DoctorRegistrationReceived && row.PhoneNumber == "+201112345678");
         Assert.Contains(rows, row => row.TemplateCode == EmailTemplateKeys.ReceptionAccountCreated && row.PhoneNumber == "+201212345678");
+        var createdAccount = await JsonAsync(created);
+        await app.WithDbAsync(async db =>
+        {
+            var receptionUser = createdAccount.GetProperty("applicationUserId").GetGuid();
+            var delivery = await db.NotificationDeliveries.SingleAsync(d => d.TemplateCode == EmailTemplateKeys.ReceptionAccountCreated, Ct);
+            Assert.Equal(receptionUser, delivery.RecipientApplicationUserId);
+        });
         var sender = new FakeSender();
         await WorkAsync(app, sender);
         Assert.Equal(2, sender.Messages.Count);
@@ -179,12 +188,13 @@ public sealed class WhatsAppReservationPilotTests
     public async Task Reservation_lifecycle_reuses_durable_events_and_concurrent_workers_send_each_delivery_once()
     {
         await using var app = await Phase13ApiFixture.CreateAsync(sqlServer: true);
-        var pilot = await ConfigurePilotAsync(app);
+        await ConfigureWhatsAppAsync(app);
+        var patientUserId = await PatientUserIdAsync(app);
         await app.WithDbAsync(async db =>
         {
             var patientRecord = await db.Patients.SingleAsync(p => p.Id == app.PatientId, Ct);
             Assert.True(patientRecord.UpdateProfile(patientRecord.NameAr, patientRecord.NameEn, patientRecord.PhoneNumber, "patient@example.test").IsSuccess);
-            await TrustEmailAsync(db, pilot.Pilot.Allowlist[0].ApplicationUserId, app.Clock.UtcNow);
+            await TrustEmailAsync(db, patientUserId, app.Clock.UtcNow);
             await db.SaveChangesAsync(Ct);
         });
         using var patient = await app.ClientAsync("patient");
@@ -263,39 +273,47 @@ public sealed class WhatsAppReservationPilotTests
     }
 
     [Theory]
-    [InlineData("unlisted", false)]
+    [InlineData("invalid-phone", false)]
     [InlineData("binding", false)]
     [InlineData("unverified", false)]
-    [InlineData("no-consent", false)]
+    [InlineData("shared", false)]
     [InlineData("historical", false)]
     [InlineData("invalid-config", false)]
     [InlineData("disabled", false)]
     [InlineData("phone-mismatch", false)]
-    [InlineData("approved", true)]
-    public async Task Pilot_admission_limits_delivery_to_current_approved_identities(string change, bool admitted)
+    [InlineData("verified", true)]
+    public async Task Dispatch_requires_a_current_unambiguous_account_and_verified_mobile(string change, bool admitted)
     {
         await using var app = await Phase13ApiFixture.CreateAsync();
-        var options = await ConfigurePilotAsync(app);
+        var options = await ConfigureWhatsAppAsync(app, verifyMobile: change != "unverified");
         var id = await ReservationAsync(app, trusted: true);
-        var entry = options.Pilot.Allowlist[0];
         switch (change)
         {
-            case "unlisted": options.Pilot.Allowlist = []; break;
-            case "binding": entry.PatientId = app.OtherPatientId; break;
-            case "unverified": entry.OwnershipVerified = false; break;
-            case "no-consent": entry.ConsentGranted = false; break;
+            case "invalid-phone":
+                var account = await PatientUserIdAsync(app);
+                await app.WithDbAsync(db => db.ApplicationUsers.Where(u => u.Id == account)
+                    .ExecuteUpdateAsync(s => s.SetProperty(u => u.PhoneNumber, "invalid number"), Ct));
+                break;
+            case "binding":
+                await app.WithDbAsync(db => db.PatientAccountLinks.Where(l => l.PatientId == app.PatientId).ExecuteDeleteAsync(Ct));
+                break;
+            case "shared":
+                await app.WithDbAsync(db => db.ApplicationUsers.Where(u => u.UserName == "reception")
+                    .ExecuteUpdateAsync(s => s.SetProperty(u => u.PhoneNumber, "0020 (10) 1234-5678"), Ct));
+                break;
             case "historical":
                 app.Clock.UtcNow = app.Clock.UtcNow.AddSeconds(2);
-                options.Pilot.ActivatedAtUtc = app.Clock.UtcNow;
+                options.Activation.ActivatedAtUtc = app.Clock.UtcNow;
                 break;
             case "invalid-config": options.BaseUrl = "http://insecure.example.test"; break;
             case "disabled": options.Enabled = false; break;
-            case "phone-mismatch": entry.PhoneNumber = "+201012345679"; break;
+            case "phone-mismatch": await ChangeContactAsync(app, "+201012345679"); break;
         }
         await DispatchAsync(app);
         Assert.Equal(admitted ? 1 : 0, (await MessagesAsync(app)).Length);
-        await app.WithDbAsync(async db => Assert.True(await db.NotificationDeliveries.AnyAsync(d =>
-            d.Channel == NotificationChannel.InApp && db.NotificationEvents.Any(e => e.SourceId == id && e.Id == d.NotificationEventId), Ct)));
+        if (change != "binding")
+            await app.WithDbAsync(async db => Assert.True(await db.NotificationDeliveries.AnyAsync(d =>
+                d.Channel == NotificationChannel.InApp && db.NotificationEvents.Any(e => e.SourceId == id && e.Id == d.NotificationEventId), Ct)));
         if (change != "historical") return;
 
         app.Clock.UtcNow = app.Clock.UtcNow.AddHours(2);
@@ -305,7 +323,8 @@ public sealed class WhatsAppReservationPilotTests
     }
 
     [Theory]
-    [InlineData("consent")]
+    [InlineData("verified-mobile")]
+    [InlineData("verified-mobile-reverted")]
     [InlineData("phone")]
     [InlineData("phone-reverted")]
     [InlineData("deactivation")]
@@ -315,22 +334,27 @@ public sealed class WhatsAppReservationPilotTests
     public async Task Send_time_suppression_uses_current_eligibility(string change)
     {
         await using var app = await Phase13ApiFixture.CreateAsync();
-        var options = await ConfigurePilotAsync(app);
+        var options = await ConfigureWhatsAppAsync(app);
         var id = await ReservationAsync(app);
         await DispatchAsync(app);
         var queued = Assert.Single(await MessagesAsync(app));
         switch (change)
         {
-            case "consent": options.Pilot.Allowlist[0].ConsentGranted = false; break;
+            case "verified-mobile": await ChangeVerifiedMobileAsync(app, "+201012345679"); break;
+            case "verified-mobile-reverted":
+                await ChangeVerifiedMobileAsync(app, "+201012345679");
+                await ChangeVerifiedMobileAsync(app, Phone);
+                break;
             case "phone": await ChangeContactAsync(app, "+201012345679"); break;
             case "phone-reverted":
                 await ChangeContactAsync(app, "+201012345679");
                 await ChangeContactAsync(app, Phone);
                 break;
             case "deactivation":
+                var userId = await PatientUserIdAsync(app);
                 await app.WithDbAsync(async db =>
                 {
-                    var user = await db.ApplicationUsers.SingleAsync(u => u.Id == options.Pilot.Allowlist[0].ApplicationUserId, Ct);
+                    var user = await db.ApplicationUsers.SingleAsync(u => u.Id == userId, Ct);
                     user.Deactivate();
                     await db.SaveChangesAsync(Ct);
                 });
@@ -339,7 +363,7 @@ public sealed class WhatsAppReservationPilotTests
             case "disabled": options.Enabled = false; break;
             case "reactivated":
                 app.Clock.UtcNow = app.Clock.UtcNow.AddSeconds(1);
-                options.Pilot.ActivatedAtUtc = app.Clock.UtcNow;
+                options.Activation.ActivatedAtUtc = app.Clock.UtcNow;
                 break;
         }
         var sender = new FakeSender();
@@ -356,7 +380,7 @@ public sealed class WhatsAppReservationPilotTests
     public async Task Reminder_is_suppressed_after_expiration_or_a_new_appointment_revision(bool rescheduled)
     {
         await using var app = await Phase13ApiFixture.CreateAsync();
-        await ConfigurePilotAsync(app);
+        await ConfigureWhatsAppAsync(app);
         var id = await ReservationAsync(app);
         await DispatchAsync(app);
         await WorkAsync(app, new FakeSender());
@@ -376,7 +400,7 @@ public sealed class WhatsAppReservationPilotTests
     {
         await using var family = await Phase16FamilyFixture.CreateAsync(adultRole: FamilyMemberRole.LegalGuardian);
         var app = family.App;
-        await ConfigurePilotAsync(app);
+        await ConfigureWhatsAppAsync(app);
         await ReservationAsync(app, patientId: family.ChildId);
         await DispatchAsync(app);
         Assert.Single(await MessagesAsync(app));
@@ -399,7 +423,7 @@ public sealed class WhatsAppReservationPilotTests
     {
         var interceptor = new RejectWhatsAppSave();
         await using var app = await Phase13ApiFixture.CreateAsync(sqlServer: true, commands: interceptor);
-        await ConfigurePilotAsync(app);
+        await ConfigureWhatsAppAsync(app);
         var id = await ReservationAsync(app);
         interceptor.Reject = true;
         await DispatchAsync(app);
@@ -421,7 +445,7 @@ public sealed class WhatsAppReservationPilotTests
     public async Task Lease_recovery_distinguishes_pre_submission_from_interrupted_external_work()
     {
         await using var app = await Phase13ApiFixture.CreateAsync(sqlServer: true);
-        var options = await ConfigurePilotAsync(app);
+        var options = await ConfigureWhatsAppAsync(app);
         await ReservationAsync(app);
         await DispatchAsync(app);
         await app.WithDbAsync(async db => await db.WhatsAppOutboxMessages.ExecuteUpdateAsync(s => s
@@ -457,7 +481,7 @@ public sealed class WhatsAppReservationPilotTests
     public async Task Reservation_mutation_can_commit_while_waiting_for_the_provider_response()
     {
         await using var app = await Phase13ApiFixture.CreateAsync(sqlServer: true);
-        await ConfigurePilotAsync(app);
+        await ConfigureWhatsAppAsync(app);
         var id = await ReservationAsync(app);
         await DispatchAsync(app);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -487,11 +511,39 @@ public sealed class WhatsAppReservationPilotTests
     }
 
     [Fact]
+    public async Task Administrative_retry_rejects_a_replaced_verified_mobile_even_after_it_changes_back()
+    {
+        await using var app = await Phase13ApiFixture.CreateAsync();
+        await ConfigureWhatsAppAsync(app);
+        await ReservationAsync(app);
+        await DispatchAsync(app);
+        var sender = new FakeSender
+        {
+            Respond = (_, _) => Task.FromResult(new WhatsAppSubmission(WhatsAppSubmissionStatus.PermanentRejection, "WhatsApp.Rejected"))
+        };
+        await WorkAsync(app, sender);
+        Assert.Equal(WhatsAppOutboxStatus.Failed, Assert.Single(await MessagesAsync(app)).Status);
+
+        await ChangeVerifiedMobileAsync(app, "01112345678");
+        await ChangeVerifiedMobileAsync(app, Phone);
+        using var admin = await app.ClientAsync("root");
+        var list = await GetAsync(admin, Deliveries + "?channel=WhatsApp&status=Failed");
+        var delivery = Assert.Single(list.GetProperty("items").EnumerateArray());
+        var id = delivery.GetProperty("id").GetGuid();
+        using var retry = await PostAsync(admin, $"{Deliveries}/{id}/retry",
+            new { reason = "Synthetic retry investigation", rowVersion = delivery.GetProperty("rowVersion").GetString() });
+        Assert.Equal(HttpStatusCode.Conflict, retry.StatusCode);
+        Assert.Equal(WhatsAppOutboxStatus.Failed, Assert.Single(await MessagesAsync(app)).Status);
+        await app.WithDbAsync(async db => Assert.True(await db.NotificationAudits.AnyAsync(a =>
+            a.DeliveryId == id && a.Action == "DeliveryRetryDenied" && a.OutcomeCode == "WhatsApp.RecipientIneligible", Ct)));
+    }
+
+    [Fact]
     [Trait("Category", "SQLServerConcurrency")]
     public async Task Retry_is_bounded_audited_versioned_and_never_retries_unknown_outcomes()
     {
         await using var app = await Phase14MedicationApiTests.CreateAsync(sql: true);
-        var options = await ConfigurePilotAsync(app);
+        var options = await ConfigureWhatsAppAsync(app);
         options.Outbox.MaxAttempts = 2;
         await ReservationAsync(app);
         await DispatchAsync(app);
@@ -553,33 +605,47 @@ public sealed class WhatsAppReservationPilotTests
         });
     }
 
-    internal static async Task<WhatsAppOptions> ConfigurePilotAsync(Phase13ApiFixture app)
+    internal static async Task<WhatsAppOptions> ConfigureWhatsAppAsync(Phase13ApiFixture app, bool verifyMobile = true)
     {
-        var entry = await ChangeContactAsync(app, Phone);
+        await ChangeContactAsync(app, Phone);
+        if (verifyMobile) await ChangeVerifiedMobileAsync(app, Phone);
         var options = app.Services.GetRequiredService<IOptionsMonitor<WhatsAppOptions>>().CurrentValue;
         options.Enabled = true;
         options.Provider = "WAHA";
         options.ApiKey = "synthetic-test-key";
         options.BaseUrl = "https://waha.example.test";
-        options.Pilot.Enabled = true;
-        options.Pilot.ActivatedAtUtc = app.Clock.UtcNow.AddSeconds(-1);
-        options.Pilot.Allowlist = [entry];
+        options.Activation.ActivatedAtUtc = app.Clock.UtcNow.AddSeconds(-1);
         app.Services.GetRequiredService<IOptions<NotificationOptions>>().Value.OwnReservationEmails = false;
         return options;
     }
 
-    private static async Task<WhatsAppPilotEntry> ChangeContactAsync(Phase13ApiFixture app, string phone)
+    private static async Task<Guid> PatientUserIdAsync(Phase13ApiFixture app)
     {
-        var entry = new WhatsAppPilotEntry { PatientId = app.PatientId, PhoneNumber = phone, OwnershipVerified = true, ConsentGranted = true };
+        await using var scope = app.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<WaslaDbContext>();
+        return await db.PatientAccountLinks.Where(l => l.PatientId == app.PatientId).Select(l => l.ApplicationUserId).SingleAsync(Ct);
+    }
+
+    private static async Task ChangeContactAsync(Phase13ApiFixture app, string phone)
+    {
+        var userId = await PatientUserIdAsync(app);
         await app.WithDbAsync(async db =>
         {
-            entry.ApplicationUserId = (await db.PatientAccountLinks.SingleAsync(l => l.PatientId == app.PatientId, Ct)).ApplicationUserId;
-            var user = await db.ApplicationUsers.SingleAsync(u => u.Id == entry.ApplicationUserId, Ct);
-            Assert.True(user.UpdateContact(user.Email, phone).IsSuccess);
+            var user = await db.ApplicationUsers.SingleAsync(u => u.Id == userId, Ct);
+            Assert.True(user.UpdateContactPhone(phone).IsSuccess);
             await db.SaveChangesAsync(Ct);
-            entry.PhoneRevision = user.PhoneRevision;
         });
-        return entry;
+    }
+
+    private static async Task ChangeVerifiedMobileAsync(Phase13ApiFixture app, string phone)
+    {
+        var userId = await PatientUserIdAsync(app);
+        await app.WithDbAsync(async db =>
+        {
+            var user = await db.ApplicationUsers.SingleAsync(u => u.Id == userId, Ct);
+            Assert.True(user.EstablishPatientCredential(VerificationChannel.WhatsApp, phone, app.Clock.UtcNow).IsSuccess);
+            await db.SaveChangesAsync(Ct);
+        });
     }
 
     private static Task MutateAsync(Phase13ApiFixture app, Guid id, Action<Reservation> mutate) => app.WithDbAsync(async db =>
@@ -605,7 +671,7 @@ public sealed class WhatsAppReservationPilotTests
         return await scope.ServiceProvider.GetRequiredService<WaslaDbContext>().WhatsAppOutboxMessages.AsNoTracking().ToArrayAsync(Ct);
     }
 
-    private static async Task<int> WorkAsync(Phase13ApiFixture app, FakeSender sender, CancellationToken? cancellationToken = null)
+    internal static async Task<int> WorkAsync(Phase13ApiFixture app, FakeSender sender, CancellationToken? cancellationToken = null)
     {
         await using var scope = app.Services.CreateAsyncScope();
         var services = scope.ServiceProvider;
@@ -616,7 +682,7 @@ public sealed class WhatsAppReservationPilotTests
         return await processor.ProcessBatchAsync(cancellationToken ?? Ct);
     }
 
-    private sealed class FakeSender
+    internal sealed class FakeSender
     {
         public WhatsAppReadinessState Readiness { get; set; } = WhatsAppReadinessState.Working;
         public ConcurrentQueue<WhatsAppMessage> Messages { get; } = new();

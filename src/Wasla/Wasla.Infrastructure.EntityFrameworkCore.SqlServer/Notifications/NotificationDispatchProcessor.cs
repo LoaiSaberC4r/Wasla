@@ -148,28 +148,28 @@ public sealed partial class NotificationDispatchProcessor(WaslaDbContext db, Not
 
     private async Task<bool> TryQueueWhatsAppAsync(NotificationEvent source, NotificationIntent intent, CancellationToken ct)
     {
-        if (!NotificationPolicy.WhatsAppAllowed(source.EventType)) return false;
-        WhatsAppOptions? pilot;
-        try { pilot = whatsAppConfiguration.Active(clock.UtcNow); }
+        if (!whatsAppGuard.NotificationsEnabled || !NotificationPolicy.WhatsAppAllowed(source.EventType)) return false;
+        WhatsAppOptions? whatsapp;
+        try { whatsapp = whatsAppConfiguration.Active(clock.UtcNow); }
         catch (Exception ex) when (ex is IOException or TypeLoadException or TypeInitializationException or InvalidOperationException)
         {
             var failureType = ex.GetType().Name;
             Outcome(logger, "WhatsAppUnavailable", failureType);
             return false;
         }
-        if (pilot is null || !WhatsAppDeliveryGuard.SourceAllowed(source, pilot) ||
+        if (whatsapp is null || !WhatsAppDeliveryGuard.SourceAllowed(source, whatsapp) ||
             await whatsAppGuard.SourceDenialAsync(source, intent, ct) is not null) return false;
         var recipients = await whatsAppGuard.RecipientsAsync(source, ct);
         if (recipients.Count == 0) return false;
         var reactivated = source.EventType == "Doctor.Approved" &&
             (await whatsAppGuard.CurrentDoctorHistoryAsync(source, ct))?.FromStatus == Wasla.Domain.Common.DoctorApprovalStatus.Suspended;
-        // Retain the pilot's persisted reservation template codes. The catalog maps their customer-facing identities.
+        // Retain persisted reservation template codes. The catalog maps their customer-facing identities.
         var template = source.SourceType == "Reservation" ? source.EventType : WhatsAppTemplateCatalog.ForEvent(source.EventType, reactivated);
         var data = await WhatsAppDataAsync(source, ct);
         var queued = false;
         foreach (var recipient in recipients)
         {
-            if (await whatsAppGuard.DestinationAsync(source, pilot, recipient, ct) is not { } destination) continue;
+            if (await whatsAppGuard.DestinationAsync(source, recipient, ct) is not { } destination) continue;
             var now = clock.UtcNow;
             var delivery = new NotificationDelivery(source, intent, NotificationChannel.WhatsApp, recipient.LogicalKey, recipient.UserId,
                 recipient.PatientId == Guid.Empty ? null : recipient.PatientId, now, template);
