@@ -79,9 +79,10 @@ public sealed class WhatsAppConfigurationTests
         using var provider = new ServiceCollection().AddWaslaInfrastructure(config).BuildServiceProvider();
         var monitor = provider.GetRequiredService<IOptionsMonitor<WhatsAppOptions>>();
         var gate = provider.GetRequiredService<WhatsAppConfiguration>();
-        var now = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc);
-        Assert.False(monitor.CurrentValue.Enabled);
-        Assert.Null(monitor.CurrentValue.Activation.ActivatedAtUtc);
+        var current = monitor.CurrentValue;
+        Assert.True(current.Enabled);
+        var activatedAtUtc = Assert.IsType<DateTime>(current.Activation.ActivatedAtUtc);
+        Assert.Equal(DateTimeKind.Utc, activatedAtUtc.Kind);
         Assert.Equal("WAHA", monitor.CurrentValue.Provider);
         Assert.Equal("https://waha-wasla-waha.staxa.app", monitor.CurrentValue.BaseUrl);
         Assert.True(string.Equals(config["WhatsApp:ApiKey"], monitor.CurrentValue.ApiKey, StringComparison.Ordinal),
@@ -91,8 +92,11 @@ public sealed class WhatsAppConfigurationTests
         Assert.Equal("default", monitor.CurrentValue.Session);
         Assert.Equal(20, monitor.CurrentValue.TimeoutSeconds);
         Assert.Equal(120, monitor.CurrentValue.Outbox.ClaimLeaseSeconds);
-        Assert.Null(gate.Active(now));
+        Assert.Null(gate.Active(activatedAtUtc.AddTicks(-1)));
+        Assert.Same(current, gate.Active(activatedAtUtc));
+        Assert.Same(current, gate.Active(activatedAtUtc.AddTicks(1)));
 
+        var reloadTime = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc);
         var overrides = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["WhatsApp:Enabled"] = "true", ["WhatsApp:Provider"] = "WAHA",
@@ -101,17 +105,17 @@ public sealed class WhatsAppConfigurationTests
         }).Build();
         using var reloadable = new ServiceCollection().AddWaslaInfrastructure(overrides).BuildServiceProvider();
         var reloadableGate = reloadable.GetRequiredService<WhatsAppConfiguration>();
-        var initial = Assert.IsType<WhatsAppOptions>(reloadableGate.Active(now));
+        var initial = Assert.IsType<WhatsAppOptions>(reloadableGate.Active(reloadTime));
         Assert.Equal(DateTimeKind.Utc, initial.Activation.ActivatedAtUtc!.Value.Kind);
         overrides["WhatsApp:Outbox:BatchSize"] = "malformed";
         overrides.Reload();
-        Assert.Null(reloadableGate.Active(now));
+        Assert.Null(reloadableGate.Active(reloadTime));
         overrides["WhatsApp:Outbox:BatchSize"] = "10";
         overrides.Reload();
-        Assert.NotNull(reloadableGate.Active(now));
+        Assert.NotNull(reloadableGate.Active(reloadTime));
         overrides["WhatsApp:Activation:ActivatedAtUtc"] = "2026-12-01T00:00:00";
         overrides.Reload();
-        Assert.Null(reloadableGate.Active(now));
+        Assert.Null(reloadableGate.Active(reloadTime));
         var reloaded = reloadable.GetRequiredService<IOptionsMonitor<WhatsAppOptions>>().CurrentValue;
         Assert.True(WhatsAppConfiguration.SupportsAuthenticationTransport(reloaded));
     }
