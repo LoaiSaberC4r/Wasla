@@ -24,7 +24,7 @@ The acceptance identifiers in the table refer to the approved task brief. Automa
 | D12 Compatibility and migration | `20261202142415_DualChannelPatientAuthentication` expands the schema, types historical email workflow rows, and protects valid older account and patient IDs. | AC-15–16, AC-31–34. Populated native rehearsal, model snapshot and filtered-index checks. Representative production inventory is a release task. |
 | D13 Legacy enrollment | `PatientCredentialManagement.cs` confirms the existing email and password before setting the first real verification timestamp. | AC-14–16. Legacy login, reset ineligibility until proof and existing-address verification test. |
 | D14 Limits and provider behavior | `AuthenticationOutbox.cs`, `AuthenticationDeliveryProcessor.cs`, and `PatientIdentityWorkflow.cs` implement durable quotas, expiry, attempt accounting, scoped resend and conservative dispatch. | AC-08–10, AC-27. Canonical quota, cooldown, stale proof and Unknown tests. |
-| D15 Operational compatibility | `NotificationEligibility.cs`, `FamilyRelationshipWorkflow.cs`, and the reservation recipient lookup tolerate absent email. Eligible linked accounts use the current verified email when present. Existing operational WhatsApp guards still evaluate consent and bindings. | AC-28–31. Nullable-email API and notification routing regression checks. Synthetic mobile claim coverage retains the historical profile address without using it as the account address. |
+| D15 Operational compatibility | `NotificationEligibility.cs`, `FamilyRelationshipWorkflow.cs`, and the reservation recipient lookup tolerate absent email. Eligible linked accounts use the current verified email when present. WhatsApp notifications require a verified mobile that matches the current account contact number. | AC-28–31. Nullable-email API and notification routing regression checks. Synthetic mobile claim coverage retains the historical profile address without using it as the account address. |
 
 ## Architecture and security
 
@@ -61,7 +61,7 @@ For rollout planning, obtain a protected backup and inventory account categories
 
 ## Configuration
 
-Both `PatientAuthentication:MobileEnabled` and `PatientAuthentication:WhatsAppDeliveryEnabled` default to `false`. Enable them only after compatible clients and release checks are in place. `MobileEnabled` controls eligible mobile sign-in and workflows. `WhatsAppDeliveryEnabled` separately controls authentication delivery. Existing WAHA transport settings provide the validated HTTPS URL, session and API key. Operational activation, allowlists and consent are independent.
+The approved appsettings enable `PatientAuthentication:MobileEnabled` and `PatientAuthentication:WhatsAppDeliveryEnabled`. The first controls eligible mobile sign-in and workflows. The second separately controls authentication delivery. WAHA transport settings provide the validated HTTPS URL, session and API key. Authentication OTPs operate independently of [WhatsApp notification activation and clinical release](../phase17/WHATSAPP-FULL-INTEGRATION.md).
 
 | Setting under `PatientAuthentication` | Default |
 | --- | --- |
@@ -146,7 +146,7 @@ A broad run without the native SQL Server variable reached the same session limi
 
 ### Release readiness
 
-The feature ships with mobile authentication and WhatsApp authentication delivery disabled. Production readiness requires a representative data migration, approved recovery evidence governance, a verified scanner, authorized WAHA session and device receipt checks, rotated secrets, operational monitoring and frontend integration. Existing JWT lifetime behavior is the approved limitation. See the [frontend API handoff](API-HANDOFF.md).
+Production verification includes a representative migration rehearsal for the authentication schema, authorized WAHA session and device receipt checks, recovery evidence governance, operational monitoring and frontend integration. ClamAV is optional and disabled in Production appsettings. Recovery uploads still use the existing file validation and private storage controls. Those checks do not detect malware. Existing JWT lifetime behavior is the approved limitation. See the [frontend API handoff](API-HANDOFF.md).
 
 ## Final assessment
 

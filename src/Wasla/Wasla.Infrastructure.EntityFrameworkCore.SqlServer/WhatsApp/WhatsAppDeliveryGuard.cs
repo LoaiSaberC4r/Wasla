@@ -1,5 +1,6 @@
 using BuildingBlock.Application.Time;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Wasla.Application.Email;
 using Wasla.Application.Features.Notifications;
 using Wasla.Domain.Common;
@@ -15,13 +16,16 @@ using Wasla.Infrastructure.WhatsApp;
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.WhatsApp;
 
 public sealed class WhatsAppDeliveryGuard(WaslaDbContext db, NotificationEligibility eligibility,
-    WhatsAppConfiguration configuration, IDateTimeProvider clock, SubscriptionEmailGuard subscriptionGuard)
+    WhatsAppConfiguration configuration, IDateTimeProvider clock, SubscriptionEmailGuard subscriptionGuard,
+    IOptionsMonitor<NotificationOptions> notifications)
 {
+    internal bool NotificationsEnabled => notifications.CurrentValue is { Enabled: true, DispatchEnabled: true };
+
     internal static bool SourceAllowed(NotificationEvent source, WhatsAppOptions options)
     {
-        var activation = source.SourceType == "Reservation" ? options.Pilot.ActivatedAtUtc : options.Pilot.ExpandedActivatedAtUtc;
-        return NotificationPolicy.WhatsAppAllowed(source.EventType) && activation is { Kind: DateTimeKind.Utc } utc &&
-            utc >= options.Pilot.ActivatedAtUtc && source.OccurredAtUtc >= utc && source.CreatedAtUtc >= utc &&
+        return NotificationPolicy.WhatsAppAllowed(source.EventType) &&
+            options.Activation.ActivatedAtUtc is { Kind: DateTimeKind.Utc } utc &&
+            source.OccurredAtUtc >= utc && source.CreatedAtUtc >= utc &&
             (!NotificationPolicy.Clinical(source.EventType) || options.Privacy.ClinicalReleaseApproved);
     }
 
@@ -34,32 +38,60 @@ public sealed class WhatsAppDeliveryGuard(WaslaDbContext db, NotificationEligibi
     }
 
     internal async Task<(string Phone, Guid? Revision)?> DestinationAsync(NotificationEvent source,
-        WhatsAppOptions options, NotificationRecipient recipient, CancellationToken ct)
+        NotificationRecipient recipient, CancellationToken ct)
     {
-        var approved = options.Pilot.Allowlist.SingleOrDefault(entry => entry.ApplicationUserId == recipient.UserId &&
-            entry.OwnershipVerified && entry.ConsentGranted);
-        if (approved is null) return null;
+        if (recipient.UserId is not { } userId) return null;
 
-        var account = await db.ApplicationUsers.AsNoTracking().SingleOrDefaultAsync(user => user.Id == approved.ApplicationUserId, ct);
-        if (account is null || account.PhoneRevision != approved.PhoneRevision) return null;
+        var account = await db.ApplicationUsers.AsNoTracking().SingleOrDefaultAsync(user => user.Id == userId, ct);
+        if (account is null) return null;
+        var legacy = source.SourceType == "Reservation" && account.UserType == UserType.Patient;
+        var phone = WhatsAppPhoneNumber.Destination(account.PhoneNumber, legacy);
+        if (phone is null) return null;
+
+        var clinical = NotificationPolicy.Clinical(source.EventType);
         var eligible = account.UserType switch
         {
-            UserType.Patient => account.IsActive && !account.IsFirstLogin && approved.PatientId != Guid.Empty &&
-                approved.PatientId == recipient.PatientId && (source.SourceType is "Reservation" or "FamilyRelationship" or "PatientClaim" ||
-                NotificationPolicy.Clinical(source.EventType) && approved.ClinicalConsentGranted && source.PatientId == recipient.PatientId) &&
-                await db.PatientAccountLinks.AnyAsync(l => l.ApplicationUserId == account.Id && l.PatientId == approved.PatientId, ct),
-            UserType.Doctor => approved.DoctorId != Guid.Empty && approved.DoctorId == source.DoctorId &&
+            UserType.Patient => account.IsActive && !account.IsFirstLogin && recipient.PatientId != Guid.Empty &&
+                account.MobileVerifiedOnUtc.HasValue && phone == WhatsAppPhoneNumber.Destination(account.VerifiedMobileNumber, legacy) &&
+                (clinical ? source.PatientId == recipient.PatientId :
+                    source.SourceType is "Reservation" or "FamilyRelationship" or "PatientClaim") &&
+                await db.PatientAccountLinks.AnyAsync(l => l.ApplicationUserId == account.Id && l.PatientId == recipient.PatientId, ct),
+            UserType.Doctor => !clinical && source.DoctorId.HasValue && source.TargetApplicationUserId == account.Id &&
                 source.SourceType is "Doctor" or "DoctorSpecialization" or "Subscription" &&
                 (account.IsActive || source.SourceType == "Doctor" && source.EventType is "Doctor.Rejected" or "Doctor.Suspended") &&
-                !account.IsFirstLogin && await db.Doctors.AnyAsync(d => d.Id == approved.DoctorId && d.ApplicationUserId == account.Id, ct),
-            UserType.Reception => source.SourceType == "Reception" && account.IsActive && approved.ReceptionId == source.SourceId &&
-                await db.Receptions.AnyAsync(r => r.Id == approved.ReceptionId && r.ApplicationUserId == account.Id, ct),
+                !account.IsFirstLogin && await db.Doctors.AnyAsync(d => d.Id == source.DoctorId && d.ApplicationUserId == account.Id, ct),
+            UserType.Reception => !clinical && source.SourceType == "Reception" && account.IsActive &&
+                source.TargetApplicationUserId == account.Id &&
+                await db.Receptions.AnyAsync(r => r.Id == source.SourceId && r.ApplicationUserId == account.Id, ct),
             _ => false
         };
-        if (!eligible) return null;
-        var legacy = source.SourceType == "Reservation" && approved.PatientId != Guid.Empty;
-        var phone = WhatsAppPhoneNumber.Destination(account.PhoneNumber, legacy);
-        return phone is not null && phone == WhatsAppPhoneNumber.Destination(approved.PhoneNumber, legacy) ? (phone, account.PhoneRevision) : null;
+        return eligible && !await DestinationSharedAsync(account.Id, phone, ct) ? (phone, account.PhoneRevision) : null;
+    }
+
+    private async Task<bool> DestinationSharedAsync(Guid userId, string phone, CancellationToken ct)
+    {
+        var representations = PhoneNumberPolicy.EgyptianRepresentations(phone);
+        if (representations.Length == 0) representations = [phone, "00" + phone[1..]];
+
+        // SQL narrows candidates using the characters PhoneNumberPolicy permits. Revalidate the original
+        // numbers so malformed strings that happen to strip to the same digits do not block delivery.
+        var candidates = await (from user in db.ApplicationUsers.AsNoTracking()
+            where user.Id != userId && user.PhoneNumber != null
+            let digits = user.PhoneNumber!.Replace(" ", "").Replace("-", "").Replace(".", "").Replace("(", "").Replace(")", "")
+            where representations.Contains(digits)
+            where user.UserType == UserType.Patient && user.IsActive && !user.IsFirstLogin &&
+                  user.MobileVerifiedOnUtc != null && db.PatientAccountLinks.Any(l => l.ApplicationUserId == user.Id) ||
+                  user.UserType == UserType.Doctor && !user.IsFirstLogin && db.Doctors.Any(d => d.ApplicationUserId == user.Id &&
+                      (user.IsActive || d.ApprovalStatus == DoctorApprovalStatus.Rejected || d.ApprovalStatus == DoctorApprovalStatus.Suspended)) ||
+                  user.UserType == UserType.Reception && user.IsActive && db.Receptions.Any(r => r.ApplicationUserId == user.Id)
+            select new { user.PhoneNumber, user.UserType, user.VerifiedMobileNumber }).ToArrayAsync(ct);
+
+        return candidates.Any(candidate =>
+        {
+            var patient = candidate.UserType == UserType.Patient;
+            return WhatsAppPhoneNumber.Destination(candidate.PhoneNumber, patient) == phone &&
+                (!patient || WhatsAppPhoneNumber.Destination(candidate.VerifiedMobileNumber, allowLegacyInternational: true) == phone);
+        });
     }
 
     internal async Task<string?> SourceDenialAsync(NotificationEvent source, NotificationIntent intent, CancellationToken ct)
@@ -145,7 +177,7 @@ public sealed class WhatsAppDeliveryGuard(WaslaDbContext db, NotificationEligibi
     internal async Task<string?> DenialAsync(NotificationDelivery delivery, NotificationEvent source, WhatsAppOutboxMessage message,
         WhatsAppOptions? options, CancellationToken ct)
     {
-        if (options is null || configuration.Active(clock.UtcNow) != options) return "WhatsApp.DisabledOrConfigurationChanged";
+        if (!NotificationsEnabled || options is null || configuration.Active(clock.UtcNow) != options) return "WhatsApp.DisabledOrConfigurationChanged";
         if (delivery.Channel != NotificationChannel.WhatsApp || delivery.Status != NotificationDeliveryStatus.Queued ||
             !SourceAllowed(source, options)) return "WhatsApp.SourceIneligible";
         if (delivery.TemplateCode != message.TemplateCode || delivery.TemplateVersion != message.TemplateVersion ||
@@ -159,7 +191,7 @@ public sealed class WhatsAppDeliveryGuard(WaslaDbContext db, NotificationEligibi
 
         var recipient = (await RecipientsAsync(source, ct)).SingleOrDefault(r => r.LogicalKey == delivery.RecipientLogicalKey &&
             r.UserId == delivery.RecipientApplicationUserId && (r.PatientId == Guid.Empty ? (Guid?)null : r.PatientId) == delivery.RecipientPatientId);
-        if (recipient is null || await DestinationAsync(source, options, recipient, ct) is not { } destination ||
+        if (recipient is null || await DestinationAsync(source, recipient, ct) is not { } destination ||
             destination.Phone != message.PhoneNumber || destination.Revision != message.PhoneRevision)
             return "WhatsApp.RecipientIneligible";
         return null;

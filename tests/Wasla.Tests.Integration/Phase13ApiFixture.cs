@@ -88,6 +88,8 @@ internal sealed class Phase13ApiFixture : WebApplicationFactory<Program>
             ["Serilog:MinimumLevel:Default"] = "Warning",
             ["PasswordReset:HmacSecret"] = "phase13-test-hmac-secret-at-least-thirty-two-characters",
             ["EmailBranding:FooterImageUrl"] = "https://example.test/footer.png",
+            // Identity tests read the fallback token from their isolated mailbox.
+            ["EmailBranding:PatientActivationUrl"] = "",
             ["DatabaseInitialization:ApplyMigrationsOnStartup"] = "false",
             ["DatabaseInitialization:ApplySeedingOnStartup"] = "false",
             ["EmailOutbox:Enabled"] = "false",

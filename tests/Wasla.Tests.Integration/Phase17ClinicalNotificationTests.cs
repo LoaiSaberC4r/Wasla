@@ -7,6 +7,7 @@ using Wasla.Application.Email;
 using Wasla.Application.Features.Notifications;
 using Wasla.Domain.Notifications;
 using Wasla.Domain.Clinical;
+using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.WhatsApp;
 using static Wasla.Tests.Integration.Phase13ApiFixture;
 using static Wasla.Tests.Integration.Phase15DiagnosticApiTests;
 using static Wasla.Tests.Integration.Phase17NotificationFixture;
@@ -22,6 +23,8 @@ public sealed class Phase17ClinicalNotificationTests
         using var doctor = await app.ClientAsync("doctor"); using var reception = await app.ClientAsync("reception");
         var gates = app.Services.GetRequiredService<IOptions<NotificationPrivacyOptions>>().Value;
         gates.ClinicalEmailReleaseApproved = true; gates.ClinicalInAppReleaseApproved = true;
+        var whatsapp = await WhatsAppAvailabilityTests.ConfigureWhatsAppAsync(app);
+        whatsapp.Privacy.ClinicalReleaseApproved = true;
         Guid parentUser = default;
         await app.WithDbAsync(async db =>
         {
@@ -53,10 +56,7 @@ public sealed class Phase17ClinicalNotificationTests
         using var reception = await app.ClientAsync("reception"); using var patient = await app.ClientAsync("patient");
         var gates = app.Services.GetRequiredService<IOptions<NotificationPrivacyOptions>>().Value;
         gates.ClinicalInAppReleaseApproved = true;
-        var whatsapp = await WhatsAppReservationPilotTests.ConfigurePilotAsync(app);
-        whatsapp.Pilot.ExpandedActivatedAtUtc = app.Clock.UtcNow;
-        var approvedPatient = Assert.Single(whatsapp.Pilot.Allowlist);
-        approvedPatient.ClinicalConsentGranted = true;
+        var whatsapp = await WhatsAppAvailabilityTests.ConfigureWhatsAppAsync(app);
         await app.WithDbAsync(async db => { var link = await db.PatientAccountLinks.SingleAsync(l => l.PatientId == app.PatientId); await TrustEmailAsync(db, link.ApplicationUserId, app.Clock.UtcNow); await db.SaveChangesAsync(); });
         var ticket = await app.StartAsync(doctor, await app.WalkInAsync(reception)); var encounter = ticket.GetProperty("medicalEncounterId").GetGuid();
         var request = await AddAsync(app, doctor, encounter, kind, "PRIVATE_TEST_NAME"); var requestId = request.GetProperty("requestId").GetGuid();
@@ -72,7 +72,6 @@ public sealed class Phase17ClinicalNotificationTests
             Assert.False(await db.NotificationDeliveries.AnyAsync(d => d.NotificationEventId == e.Id && d.Channel == NotificationChannel.WhatsApp));
         });
         whatsapp.Privacy.ClinicalReleaseApproved = true;
-        approvedPatient.ClinicalConsentGranted = false;
         var preferences = await GetAsync(patient, "/api/v1/notifications/me/preferences");
         using (var updated = await patient.PutAsJsonAsync("/api/v1/notifications/me/preferences", new { preferredLanguage = "ar", preferences = new[] { new { category = "ClinicalAvailability", channel = "Email", enabled = true } }, rowVersion = preferences.GetProperty("rowVersion").GetString() }, TestContext.Current.CancellationToken)) Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
         var itemIds = request.GetProperty("items").EnumerateArray().Select(i => i.GetProperty("itemId").GetGuid()).ToArray();
@@ -97,10 +96,11 @@ public sealed class Phase17ClinicalNotificationTests
             var e = await db.NotificationEvents.SingleAsync(e => e.EventType == (kind == "lab" ? "Lab.OfficialResultAvailable" : "Radiology.OfficialResultAvailable"));
             Assert.True(await db.NotificationDeliveries.AnyAsync(d => d.NotificationEventId == e.Id && d.SafeFailureCode == "Clinical.EmailReleaseRequired"));
             Assert.All(await db.NotificationDeliveries.Where(d => d.NotificationEventId == e.Id).ToArrayAsync(), d => Assert.Equal(app.PatientId, d.RecipientPatientId));
-            Assert.False(await db.NotificationDeliveries.AnyAsync(d => d.NotificationEventId == e.Id && d.Channel == NotificationChannel.WhatsApp));
+            var delivery = Assert.Single(await db.NotificationDeliveries.Where(d => d.NotificationEventId == e.Id &&
+                d.Channel == NotificationChannel.WhatsApp).ToArrayAsync());
+            Assert.Equal(app.PatientId, delivery.RecipientPatientId);
         });
         gates.ClinicalEmailReleaseApproved = true;
-        approvedPatient.ClinicalConsentGranted = true;
         var result = official.GetProperty("result"); var resultId = result.GetProperty("resultId").GetGuid();
         var corrected = await OkAsync(await UploadAsync(doctor, Url(kind, $"-results/{resultId}/corrections"), kind, itemIds, result.GetProperty("rowVersion").GetString(), "PRIVATE_CORRECTION_REASON"));
         await DispatchAsync(app);
@@ -115,7 +115,7 @@ public sealed class Phase17ClinicalNotificationTests
             Assert.All(messages, m => { Assert.DoesNotContain("PRIVATE_", m.HtmlBody, StringComparison.Ordinal); Assert.DoesNotContain("Attachments", m.HtmlBody, StringComparison.Ordinal); });
             Assert.All(await db.UserNotifications.Where(n => n.Category == NotificationCategory.ClinicalAvailability).ToArrayAsync(), n => { Assert.Equal("MedicalRecord", n.TargetResourceType); Assert.Null(n.TargetResourceKey); });
             var whatsappRows = await db.WhatsAppOutboxMessages.Where(m => m.TemplateCode == EmailTemplateKeys.MedicalUpdateAvailable).ToArrayAsync();
-            Assert.Equal(2, whatsappRows.Length);
+            Assert.Equal(3, whatsappRows.Length);
             Assert.All(whatsappRows, m =>
             {
                 Assert.Equal("+201012345678", m.PhoneNumber);
@@ -135,10 +135,8 @@ public sealed class Phase17ClinicalNotificationTests
         using var manager = await app.ClientAsync("catalog-manager"); using var doctor = await app.ClientAsync("doctor"); using var reception = await app.ClientAsync("reception");
         using var patient = await app.ClientAsync("patient"); using var other = await app.ClientAsync("other-patient");
         app.Services.GetRequiredService<IOptions<NotificationPrivacyOptions>>().Value.ClinicalInAppReleaseApproved = true;
-        var whatsapp = await WhatsAppReservationPilotTests.ConfigurePilotAsync(app);
-        whatsapp.Pilot.ExpandedActivatedAtUtc = app.Clock.UtcNow;
+        var whatsapp = await WhatsAppAvailabilityTests.ConfigureWhatsAppAsync(app);
         whatsapp.Privacy.ClinicalReleaseApproved = true;
-        Assert.Single(whatsapp.Pilot.Allowlist).ClinicalConsentGranted = true;
         var drug = await Phase14MedicationApiTests.CatalogDrugAsync(manager);
         var ticket = await app.StartAsync(doctor, await app.WalkInAsync(reception)); var encounterId = ticket.GetProperty("medicalEncounterId").GetGuid();
         var prescription = await Phase14MedicationApiTests.AddAsync(doctor, app.EncounterUrl(encounterId) + "/prescription/items", Phase14MedicationApiTests.CompleteItem(drugId: drug.GetProperty("drugCatalogId").GetGuid()));
@@ -163,6 +161,16 @@ public sealed class Phase17ClinicalNotificationTests
         Assert.DoesNotContain("PRIVATE_CLINICAL_NOTES", inbox.GetRawText(), StringComparison.Ordinal);
         Assert.DoesNotContain(id.ToString(), inbox.GetRawText(), StringComparison.OrdinalIgnoreCase);
         using var denied = await other.GetAsync($"/api/v1/prescriptions/mine/{id}", TestContext.Current.CancellationToken); Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+        whatsapp.Privacy.ClinicalReleaseApproved = false;
+        var sender = new WhatsAppAvailabilityTests.FakeSender();
+        await WhatsAppAvailabilityTests.WorkAsync(app, sender);
+        Assert.Empty(sender.Messages);
+        await app.WithDbAsync(async db =>
+        {
+            var message = await db.WhatsAppOutboxMessages.SingleAsync(m => m.TemplateCode == EmailTemplateKeys.MedicalUpdateAvailable);
+            Assert.Equal(WhatsAppOutboxStatus.Suppressed, message.Status);
+            Assert.Equal("WhatsApp.SourceIneligible", message.FailureCode);
+        });
         app.Services.GetRequiredService<IOptions<NotificationPrivacyOptions>>().Value.ClinicalInAppReleaseApproved = false;
         Assert.Empty((await GetAsync(patient, "/api/v1/notifications/mine")).GetProperty("items").EnumerateArray());
     }

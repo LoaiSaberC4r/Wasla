@@ -8,7 +8,7 @@ using Wasla.Infrastructure.WhatsApp;
 
 namespace Wasla.Tests.Architecture;
 
-public sealed class WhatsAppPilotArchitectureTests
+public sealed class WhatsAppArchitectureTests
 {
     [Fact]
     public void Provider_and_submission_dependencies_stay_outside_domain_application_dispatch_and_http_routes()

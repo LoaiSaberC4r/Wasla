@@ -11,7 +11,7 @@ using Wasla.Infrastructure.WhatsApp;
 
 namespace Wasla.Tests.Unit;
 
-public sealed class WhatsAppPilotTests
+public sealed class WhatsAppConfigurationTests
 {
     [Theory]
     [InlineData("+1 (202) 555-0100", "+12025550100")]
@@ -81,50 +81,52 @@ public sealed class WhatsAppPilotTests
         var gate = provider.GetRequiredService<WhatsAppConfiguration>();
         var now = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc);
         Assert.False(monitor.CurrentValue.Enabled);
-        Assert.False(monitor.CurrentValue.Pilot.Enabled);
+        Assert.Null(monitor.CurrentValue.Activation.ActivatedAtUtc);
         Assert.Equal("WAHA", monitor.CurrentValue.Provider);
         Assert.Equal("https://waha-wasla-waha.staxa.app", monitor.CurrentValue.BaseUrl);
-        Assert.Equal("REPLACE_WITH_ACTUAL_WAHA_API_KEY", monitor.CurrentValue.ApiKey);
+        Assert.True(string.Equals(config["WhatsApp:ApiKey"], monitor.CurrentValue.ApiKey, StringComparison.Ordinal),
+            "The configured WAHA credential must bind.");
+        Assert.True(WhatsAppConfiguration.SupportsAuthenticationTransport(monitor.CurrentValue),
+            "Checked-in transport settings must support the enabled authentication channel.");
         Assert.Equal("default", monitor.CurrentValue.Session);
         Assert.Equal(20, monitor.CurrentValue.TimeoutSeconds);
         Assert.Equal(120, monitor.CurrentValue.Outbox.ClaimLeaseSeconds);
-        Assert.Empty(monitor.CurrentValue.Pilot.Allowlist);
         Assert.Null(gate.Active(now));
 
         var overrides = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["WhatsApp:Enabled"] = "true", ["WhatsApp:Pilot:Enabled"] = "true", ["WhatsApp:Provider"] = "WAHA",
+            ["WhatsApp:Enabled"] = "true", ["WhatsApp:Provider"] = "WAHA",
             ["WhatsApp:ApiKey"] = "synthetic-test-key", ["WhatsApp:BaseUrl"] = "https://waha.example.test",
-            ["WhatsApp:Session"] = "default", ["WhatsApp:Pilot:ActivatedAtUtc"] = "2026-12-01T00:00:00Z"
+            ["WhatsApp:Session"] = "default", ["WhatsApp:Activation:ActivatedAtUtc"] = "2026-12-01T00:00:00Z"
         }).Build();
         using var reloadable = new ServiceCollection().AddWaslaInfrastructure(overrides).BuildServiceProvider();
         var reloadableGate = reloadable.GetRequiredService<WhatsAppConfiguration>();
-        Assert.NotNull(reloadableGate.Active(now));
+        var initial = Assert.IsType<WhatsAppOptions>(reloadableGate.Active(now));
+        Assert.Equal(DateTimeKind.Utc, initial.Activation.ActivatedAtUtc!.Value.Kind);
         overrides["WhatsApp:Outbox:BatchSize"] = "malformed";
         overrides.Reload();
         Assert.Null(reloadableGate.Active(now));
         overrides["WhatsApp:Outbox:BatchSize"] = "10";
         overrides.Reload();
         Assert.NotNull(reloadableGate.Active(now));
+        overrides["WhatsApp:Activation:ActivatedAtUtc"] = "2026-12-01T00:00:00";
+        overrides.Reload();
+        Assert.Null(reloadableGate.Active(now));
+        var reloaded = reloadable.GetRequiredService<IOptionsMonitor<WhatsAppOptions>>().CurrentValue;
+        Assert.True(WhatsAppConfiguration.SupportsAuthenticationTransport(reloaded));
     }
 
     [Fact]
-    public void Rejects_conflicting_mappings_and_invalid_options()
+    public void Rejects_missing_future_or_non_UTC_activation_and_invalid_transport_options()
     {
         var options = ValidOptions();
-        var now = options.Pilot.ActivatedAtUtc!.Value;
+        var now = options.Activation.ActivatedAtUtc!.Value;
         Assert.True(WhatsAppConfiguration.Valid(options, now));
-        var first = new WhatsAppPilotEntry { ApplicationUserId = Guid.NewGuid(), PatientId = Guid.NewGuid(), PhoneNumber = "+12025550100" };
-        var second = new WhatsAppPilotEntry { ApplicationUserId = Guid.NewGuid(), PatientId = Guid.NewGuid(), PhoneNumber = "+1 (202) 555-0100" };
-        options.Pilot.Allowlist = [first, second];
+        options.Activation.ActivatedAtUtc = null;
         Assert.False(WhatsAppConfiguration.Valid(options, now));
-        second.PhoneNumber = "+12025550101";
-        second.PatientId = first.PatientId;
+        options.Activation.ActivatedAtUtc = DateTime.SpecifyKind(now, DateTimeKind.Unspecified);
         Assert.False(WhatsAppConfiguration.Valid(options, now));
-        second.PatientId = Guid.NewGuid();
-        second.ApplicationUserId = first.ApplicationUserId;
-        Assert.False(WhatsAppConfiguration.Valid(options, now));
-        options.Pilot.Allowlist = [first];
+        options.Activation.ActivatedAtUtc = now;
         Assert.False(WhatsAppConfiguration.Valid(options, now.AddSeconds(-1)));
         options.Provider = "Other";
         Assert.False(WhatsAppConfiguration.Valid(options, now));
@@ -140,7 +142,7 @@ public sealed class WhatsAppPilotTests
         options.ApiKey = null!;
         Assert.False(WhatsAppConfiguration.Valid(options, now));
         options = ValidOptions();
-        options.Pilot.Allowlist = [null!];
+        options.Activation = null!;
         Assert.False(WhatsAppConfiguration.Valid(options, now));
     }
 
@@ -194,7 +196,7 @@ public sealed class WhatsAppPilotTests
     private static WhatsAppOptions ValidOptions() => new()
     {
         Enabled = true, Provider = "WAHA", BaseUrl = "https://waha.example.test", ApiKey = "synthetic-test-key", Session = "default",
-        Pilot = new() { Enabled = true, ActivatedAtUtc = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc) }
+        Activation = new() { ActivatedAtUtc = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc) }
     };
 
     private static string AppSettingsPath()

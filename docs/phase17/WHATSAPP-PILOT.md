@@ -1,6 +1,6 @@
 # WhatsApp reservation notification pilot
 
-This page records the original reservation pilot. The expanded workflow, shared phone policy and current operator procedures are in the [transactional WhatsApp integration guide](WHATSAPP-FULL-INTEGRATION.md).
+This page records the former Controlled Pilot. For current activation, recipient rules and operator procedures, see [WhatsApp General Availability](WHATSAPP-FULL-INTEGRATION.md).
 
 ## Repository
 

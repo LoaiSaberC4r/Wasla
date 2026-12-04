@@ -14,8 +14,7 @@ public sealed class Phase5FinalClaimsApiTests
     public async Task Verified_basic_claim_review_and_activation_preserve_original_patient(bool sql)
     {
         await using var app = await Phase13ApiFixture.CreateAsync(sql); using var staff = await app.ClientAsync("reception"); using var applicant = app.CreateClient();
-        var whatsapp = await WhatsAppReservationPilotTests.ConfigurePilotAsync(app);
-        whatsapp.Pilot.ExpandedActivatedAtUtc = app.Clock.UtcNow;
+        await WhatsAppAvailabilityTests.ConfigureWhatsAppAsync(app);
         await app.WithDbAsync(async db =>
         {
             var root = await db.ApplicationUsers.SingleAsync(u => u.UserName == "root");
@@ -83,8 +82,8 @@ public sealed class Phase5FinalClaimsApiTests
         await app.WithDbAsync(async db =>
         {
             var user = await db.ApplicationUsers.SingleAsync(u => u.Id == claimedUser);
-            whatsapp.Pilot.Allowlist = [new WhatsAppPilotEntry { ApplicationUserId = user.Id, PatientId = patient,
-                PhoneNumber = user.PhoneNumber!, PhoneRevision = user.PhoneRevision, OwnershipVerified = true, ConsentGranted = true }];
+            Assert.True(user.EstablishPatientCredential(VerificationChannel.WhatsApp, user.PhoneNumber!, app.Clock.UtcNow).IsSuccess);
+            await db.SaveChangesAsync();
         });
         await Phase17NotificationFixture.DispatchAsync(app);
         await app.WithDbAsync(async db =>

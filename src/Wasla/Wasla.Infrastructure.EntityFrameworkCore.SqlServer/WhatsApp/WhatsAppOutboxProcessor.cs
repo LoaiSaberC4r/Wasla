@@ -17,7 +17,7 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
     public async Task<int> ProcessBatchAsync(CancellationToken ct = default)
     {
         var options = configuration.Active(clock.UtcNow);
-        if (options is null) return 0;
+        if (options is null || !guard.NotificationsEnabled) return 0;
         var now = clock.UtcNow;
         var ids = await Available(now).OrderBy(m => m.NextAttemptAtUtc).ThenBy(m => m.Id)
             .Select(m => m.Id).Take(options.Outbox.BatchSize).ToArrayAsync(ct);
@@ -25,7 +25,7 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
         foreach (var id in ids)
         {
             ct.ThrowIfCancellationRequested();
-            if (configuration.Active(clock.UtcNow) != options) break;
+            if (!guard.NotificationsEnabled || configuration.Active(clock.UtcNow) != options) break;
             try
             {
                 if (await ProcessAsync(id, options, ct)) handled++;
@@ -108,7 +108,11 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
 
         Task<WhatsAppSubmission> submission;
         var sendElapsed = new Stopwatch();
-        // Keep the source locked through admission and request initiation, with no transaction spanning HTTP.
+        // Take the patient identity lock before the source lock, in the same order as identity writers.
+        // Keep both through request initiation, with no transaction spanning HTTP.
+        await using (source.PatientId.HasValue
+            ? await NotificationSourceLock.SessionAsync(db, PatientIdentityStore.LockResource, ct)
+            : null)
         await using (await NotificationSourceLock.SessionAsync(db, NotificationSourceLock.Resource(source), ct))
         {
             var admission = await AdmitAsync(owned, source, options, ct);
@@ -120,7 +124,7 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
                 return true;
             }
             sendElapsed.Start();
-            submission = configuration.Active(clock.UtcNow) == options
+            submission = guard.NotificationsEnabled && configuration.Active(clock.UtcNow) == options
                 ? sender.SendAsync(new(message.PhoneNumber!, message.MessageText!), options, ct)
                 : Task.FromResult(new WhatsAppSubmission(WhatsAppSubmissionStatus.Suppressed, "WhatsApp.DisabledOrConfigurationChanged"));
         }

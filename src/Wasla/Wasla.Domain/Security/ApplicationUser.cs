@@ -145,8 +145,7 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
             case VerificationChannel.WhatsApp when PhoneNumberPolicy.Normalize(destination) is { } mobile:
                 // Legacy patients must establish ownership of their existing email before ordinary mobile enrollment.
                 if (LegacyPatientEmailLogin) return Result.Fail(InvalidCredential());
-                VerifiedMobileNumber = mobile.National;
-                MobileVerifiedOnUtc = RequireUtc(verifiedOnUtc);
+                SetVerifiedMobile(mobile, verifiedOnUtc);
                 break;
             default:
                 return Result.Fail(InvalidCredential());
@@ -171,9 +170,16 @@ public sealed class ApplicationUser : AggregateRoot<Guid>, IAuditableEntity
         if (UserType != UserType.Patient || !IsActive || IsFirstLogin || PhoneNumberPolicy.Normalize(mobile) is not { } verified)
             return Result.Fail(InvalidCredential());
         ChangePassword(passwordHash, now);
-        VerifiedMobileNumber = verified.National;
-        MobileVerifiedOnUtc = RequireUtc(now);
+        SetVerifiedMobile(verified, now);
         return RemovePatientEmail();
+    }
+
+    private void SetVerifiedMobile(NormalizedPhone mobile, DateTime verifiedOnUtc)
+    {
+        VerifiedMobileNumber = mobile.National;
+        MobileVerifiedOnUtc = RequireUtc(verifiedOnUtc);
+        // WhatsApp deliveries snapshot the revision of both the contact and verified mobile bindings.
+        PhoneRevision = Guid.NewGuid();
     }
 
     public void ChangePassword(string passwordHash, DateTime changedOnUtc)
