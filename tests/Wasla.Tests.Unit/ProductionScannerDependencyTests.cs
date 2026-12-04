@@ -41,12 +41,11 @@ public sealed class ProductionScannerDependencyTests : IDisposable
     }
 
     [Fact]
-    public async Task Disabled_scanner_reports_degraded_without_accessing_the_scanner()
+    public async Task Disabled_scanner_reports_healthy_without_accessing_the_scanner()
     {
         var check = new PrivateDependencyHealthCheck(Environment(), Configuration(), new ClamAvMalwareScanner(new UnusedScannerOptions()));
         var result = await check.CheckHealthAsync(new(), TestContext.Current.CancellationToken);
-        Assert.Equal(HealthStatus.Degraded, result.Status);
-        Assert.Equal("Malware scanning is temporarily disabled.", result.Description);
+        Assert.Equal(HealthStatus.Healthy, result.Status);
     }
 
     [Theory]
@@ -124,6 +123,10 @@ public sealed class ProductionScannerDependencyTests : IDisposable
             ["MalwareScanner:Enabled"] = enabled.ToString(),
             ["MalwareScanner:Port"] = port.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["MalwareScanner:TimeoutSeconds"] = "1",
+            ["PatientAuthentication:MobileEnabled"] = "true", ["PatientAuthentication:WhatsAppDeliveryEnabled"] = "true",
+            ["WhatsApp:Provider"] = "WAHA", ["WhatsApp:BaseUrl"] = "https://waha.example.test",
+            ["WhatsApp:ApiKey"] = "synthetic-test-key", ["WhatsApp:Session"] = "default",
+            ["WhatsApp:TimeoutSeconds"] = "10", ["WhatsApp:Readiness:TimeoutSeconds"] = "10",
             ["Smtp:Host"] = "127.0.0.1", ["Smtp:UserName"] = "synthetic", ["Smtp:Password"] = "synthetic",
             ["Smtp:FromEmail"] = "synthetic@example.test"
         });

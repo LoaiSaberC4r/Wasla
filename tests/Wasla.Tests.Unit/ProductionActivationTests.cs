@@ -167,6 +167,23 @@ public sealed class ProductionActivationTests
             ["MalwareScanner:TimeoutSeconds"] = "0", ["MalwareScanner:MaxStreamBytes"] = "0"
         }), ContentRoot));
     [Theory]
+    [InlineData("https://waha.example.test", true)]
+    [InlineData("http://waha.example.test", false)]
+    public void Production_mobile_authentication_validates_WAHA_independently_of_disabled_scanning(string baseUrl, bool valid)
+    {
+        var configuration = Configuration(new()
+        {
+            ["PatientAuthentication:MobileEnabled"] = "true", ["PatientAuthentication:WhatsAppDeliveryEnabled"] = "true",
+            ["MalwareScanner:Enabled"] = "false",
+            ["WhatsApp:Provider"] = "WAHA", ["WhatsApp:BaseUrl"] = baseUrl,
+            ["WhatsApp:ApiKey"] = "synthetic-test-key", ["WhatsApp:Session"] = "default",
+            ["WhatsApp:TimeoutSeconds"] = "10", ["WhatsApp:Readiness:TimeoutSeconds"] = "10"
+        });
+        var errors = ProductionActivationValidation.Errors(configuration, ContentRoot);
+        if (valid) Assert.Empty(errors);
+        else Assert.Equal("WhatsApp authentication delivery requires a valid WAHA transport.", Assert.Single(errors));
+    }
+    [Theory]
     [InlineData(false)] [InlineData(true)]
     public void Enabled_scanner_accepts_valid_configuration_with_optional_or_required_upload_scans(bool required)
         => Assert.Empty(ProductionActivationValidation.Errors(Configuration(new()
