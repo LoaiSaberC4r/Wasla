@@ -16,8 +16,14 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
     internal const int ProjectionCoverageDays = 60;
     internal const int RefreshBatchSize = 100;
 
-    public async Task RefreshPracticesAsync(
+    public Task RefreshPracticesAsync(
         IReadOnlyCollection<Guid> practiceIds,
+        CancellationToken cancellationToken) =>
+        RefreshPracticesAsync(practiceIds, refreshDoctors: true, cancellationToken);
+
+    private async Task RefreshPracticesAsync(
+        IReadOnlyCollection<Guid> practiceIds,
+        bool refreshDoctors,
         CancellationToken cancellationToken)
     {
         var ids = practiceIds.Distinct().ToArray();
@@ -62,14 +68,17 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
         var projected = new List<PublicPracticeAvailabilitySlot>();
         foreach (var practice in practices)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var window = windows[practice.Id];
+            var practicePeriods = periodLookup[practice.Id].ToArray();
+            var practiceExceptions = exceptionLookup[practice.Id].ToLookup(item => item.Date);
             for (var offset = 0; offset < ProjectionCoverageDays; offset++)
             {
                 var date = window.Today.AddDays(offset);
                 var generated = DoctorPracticeAvailabilityCalculator.CalculateAvailableSlotStarts(
                     date,
-                    periodLookup[practice.Id].ToArray(),
-                    exceptionLookup[practice.Id].ToArray());
+                    practicePeriods,
+                    practiceExceptions[date].ToArray());
                 var dayOccupancy = occupancy.GetValueOrDefault(
                     (practice.Id, date), PracticeOccupancySnapshot.Empty);
                 var effectiveCapacity = practice.MaximumDailyPatients.HasValue
@@ -80,19 +89,19 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
                     continue;
                 }
 
+                var localVisibility = date.AddDays(-(PublicDiscoveryPolicy.PublicBookingHorizonDays - 1))
+                    .ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified);
+                var visibleFromUtc = ToUtc(localVisibility, window.TimeZone);
                 foreach (var time in generated.Where(item => !dayOccupancy.OccupiedSlots.Contains(item)))
                 {
                     var localSlot = date.ToDateTime(time, DateTimeKind.Unspecified);
-                    var localVisibility = date
-                        .AddDays(-(PublicDiscoveryPolicy.PublicBookingHorizonDays - 1))
-                        .ToDateTime(TimeOnly.MinValue, DateTimeKind.Unspecified);
                     projected.Add(new PublicPracticeAvailabilitySlot(
                         practice.DoctorId,
                         practice.Id,
                         date,
                         time,
                         ToUtc(localSlot, window.TimeZone),
-                        ToUtc(localVisibility, window.TimeZone),
+                        visibleFromUtc,
                         nowUtc));
                 }
             }
@@ -101,30 +110,75 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
         await using var transaction = dbContext.Database.CurrentTransaction is null
             ? await dbContext.Database.BeginTransactionAsync(cancellationToken) : null;
         if (dbContext.ChangeTracker.HasChanges()) await dbContext.SaveChangesAsync(cancellationToken);
-        await dbContext.PublicPracticeAvailabilitySlots
-            .Where(item => ids.Contains(item.DoctorPracticeId))
-            .ExecuteDeleteAsync(cancellationToken);
+        // Serialize reconciliation of overlapping projection keys, including gaps for new slots.
+        var slots = dbContext.PublicPracticeAvailabilitySlots;
+        var currentQuery = dbContext.Database.IsSqlServer() ?
+            slots.FromSqlRaw("SELECT * FROM [PublicPracticeAvailabilitySlots] WITH (UPDLOCK, HOLDLOCK)") : slots;
+        var current = await currentQuery.AsNoTracking().Where(item => ids.Contains(item.DoctorPracticeId))
+            .ToDictionaryAsync(item => (item.DoctorPracticeId, item.LocalDate, item.LocalTime), cancellationToken);
+        var inserted = new List<PublicPracticeAvailabilitySlot>();
+        var removed = new List<PublicPracticeAvailabilitySlot>();
+        foreach (var slot in projected)
+        {
+            if (current.Remove((slot.DoctorPracticeId, slot.LocalDate, slot.LocalTime), out var previous))
+            {
+                if (previous.DoctorId == slot.DoctorId && previous.SlotStartUtc == slot.SlotStartUtc &&
+                    previous.VisibleFromUtc == slot.VisibleFromUtc && previous.IsAvailable == slot.IsAvailable)
+                    continue;
+                removed.Add(previous);
+            }
+            inserted.Add(slot);
+        }
+        removed.AddRange(current.Values);
+        await DeleteSlotsAsync(removed, cancellationToken);
+
         // Disposable read-model rows have no clinical/audit behavior. Insert in
-        // parameterized bounded batches instead of tracking millions of slots
-        // through every aggregate SaveChanges guard during a full refresh.
-        foreach (var batch in projected.Chunk(100))
+        // parameterized bounded batches instead of tracking them as aggregates.
+        foreach (var batch in inserted.Chunk(100))
         {
             var values = new List<object>(batch.Length * 8); var rows = new List<string>(batch.Length);
             foreach (var slot in batch)
             {
-                var start = values.Count;
+                rows.Add(ParameterRow(values.Count, 8));
                 values.AddRange([slot.DoctorId, slot.DoctorPracticeId, slot.LocalDate, slot.LocalTime,
                     slot.SlotStartUtc, slot.VisibleFromUtc, slot.IsAvailable, slot.RefreshedOnUtc]);
-                rows.Add("(" + string.Join(",", Enumerable.Range(start, 8).Select(index => "{" + index.ToString(System.Globalization.CultureInfo.InvariantCulture) + "}")) + ")");
             }
             var sql = "INSERT INTO [PublicPracticeAvailabilitySlots] ([DoctorId],[DoctorPracticeId],[LocalDate],[LocalTime],[SlotStartUtc],[VisibleFromUtc],[IsAvailable],[RefreshedOnUtc]) VALUES " + string.Join(",", rows);
             await dbContext.Database.ExecuteSqlRawAsync(sql, values, cancellationToken);
         }
 
-        await RefreshDoctorsAsync(
-            practices.Select(item => item.DoctorId).Distinct().ToArray(),
-            cancellationToken);
+        if (refreshDoctors)
+            await RefreshDoctorsAsync(practices.Select(item => item.DoctorId).Distinct().ToArray(), cancellationToken);
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+    }
+
+    private async Task DeleteSlotsAsync(List<PublicPracticeAvailabilitySlot> removed, CancellationToken ct)
+    {
+        if (!dbContext.Database.IsSqlServer())
+        {
+            foreach (var day in removed.GroupBy(slot => (slot.DoctorPracticeId, slot.LocalDate)))
+            {
+                var times = day.Select(slot => slot.LocalTime).ToArray();
+                await dbContext.PublicPracticeAvailabilitySlots.Where(slot => slot.DoctorPracticeId == day.Key.DoctorPracticeId &&
+                    slot.LocalDate == day.Key.LocalDate && times.Contains(slot.LocalTime)).ExecuteDeleteAsync(ct);
+            }
+            return;
+        }
+
+        foreach (var batch in removed.Chunk(100))
+        {
+            var values = new List<object>(batch.Length * 3);
+            var rows = new List<string>(batch.Length);
+            foreach (var slot in batch)
+            {
+                rows.Add(ParameterRow(values.Count, 3));
+                values.AddRange([slot.DoctorPracticeId, slot.LocalDate, slot.LocalTime]);
+            }
+            var sql = "DELETE slot FROM [PublicPracticeAvailabilitySlots] AS slot JOIN (VALUES " + string.Join(",", rows) +
+                ") AS removed([PracticeId],[LocalDate],[LocalTime]) ON slot.[DoctorPracticeId] = removed.[PracticeId]" +
+                " AND slot.[LocalDate] = removed.[LocalDate] AND slot.[LocalTime] = removed.[LocalTime]";
+            await dbContext.Database.ExecuteSqlRawAsync(sql, values, ct);
+        }
     }
 
     public async Task RefreshDoctorsAsync(
@@ -170,14 +224,19 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
             .ToArrayAsync(cancellationToken);
         foreach (var batch in practiceIds.Chunk(RefreshBatchSize))
         {
-            await RefreshPracticesAsync(batch, cancellationToken);
+            await RefreshPracticesAsync(batch, refreshDoctors: false, cancellationToken);
         }
 
         var doctorIds = await dbContext.Doctors.AsNoTracking()
             .Select(item => item.Id)
             .ToArrayAsync(cancellationToken);
-        await RefreshDoctorsAsync(doctorIds, cancellationToken);
+        foreach (var batch in doctorIds.Chunk(RefreshBatchSize))
+            await RefreshDoctorsAsync(batch, cancellationToken);
     }
+
+    private static string ParameterRow(int start, int count) =>
+        "(" + string.Join(",", Enumerable.Range(start, count).Select(index =>
+            "{" + index.ToString(System.Globalization.CultureInfo.InvariantCulture) + "}")) + ")";
 
     private static ProjectionWindow LocalWindow(string timeZoneId, DateTime nowUtc)
     {

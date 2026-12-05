@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using Microsoft.Extensions.Logging.Abstractions;
 using PuppeteerSharp;
 using PuppeteerSharp.Media;
 using Wasla.Application.Features.Reporting;
@@ -129,11 +130,68 @@ public sealed class ChromiumPdfRendererTests
     }
 
     [Fact]
+    public async Task Shared_runtime_launches_once_for_distinct_contexts_and_replaces_disconnected_browser()
+    {
+        var launches = 0;
+        var contexts = 0;
+        var contextDisposals = 0;
+        var browserDisposals = 0;
+        var connected = true;
+        Task<IBrowser> Launch(LaunchOptions _)
+        {
+            launches++;
+            connected = true;
+            return Task.FromResult(PdfInterfaceStub.Create<IBrowser>((method, _) => method.Name switch
+            {
+                "get_IsConnected" => connected,
+                "CreateBrowserContextAsync" => CreateContext(),
+                "DisposeAsync" => DisposeBrowser(),
+                _ => throw new NotSupportedException(method.Name)
+            }));
+        }
+        Task<IBrowserContext> CreateContext()
+        {
+            contexts++;
+            return Task.FromResult(PdfInterfaceStub.Create<IBrowserContext>((method, _) =>
+                method.Name == "DisposeAsync" ? DisposeContext() : throw new NotSupportedException(method.Name)));
+        }
+        ValueTask DisposeContext() { ++contextDisposals; return ValueTask.CompletedTask; }
+        ValueTask DisposeBrowser() { ++browserDisposals; return ValueTask.CompletedTask; }
+
+        await using (var runtime = new ChromiumBrowserRuntime(NullLogger<ChromiumBrowserRuntime>.Instance, 5, Launch))
+        {
+            var first = await runtime.OpenRenderScopeAsync(new LaunchOptions());
+            var second = await runtime.OpenRenderScopeAsync(new LaunchOptions());
+            await first.DisposeAsync();
+            await second.DisposeAsync();
+            Assert.Equal(1, launches);
+            Assert.Equal(2, contexts);
+            Assert.Equal(2, contextDisposals);
+            Assert.Equal(0, browserDisposals);
+
+            connected = false;
+            await using var restarted = await runtime.OpenRenderScopeAsync(new LaunchOptions());
+            Assert.Equal(2, launches);
+            Assert.Equal(3, contexts);
+            Assert.Equal(1, browserDisposals);
+        }
+
+        Assert.Equal(3, contextDisposals);
+        Assert.Equal(2, browserDisposals);
+    }
+
+    [Fact]
     public async Task Excel_does_not_require_templates_or_browser_and_health_only_becomes_ready_after_render()
     {
         var runtime = new Runtime(); using var pdf = PdfTestSupport.Chromium(runtime);
         var missing = PdfTestSupport.Report(pdf, Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
-        using var workbook = new ClosedXML.Excel.XLWorkbook(new MemoryStream(missing.RenderExcel(new(Phase18ReportExportTests.Model(), true, false, "QA", "QA"))));
+        var presentation = new ReportPresentation(Phase18ReportExportTests.Model(), true, false, "QA", "QA");
+        using var content = missing.RenderExcelStream(presentation, TestContext.Current.CancellationToken);
+        Assert.Equal(0, content.Position);
+        using var workbook = new ClosedXML.Excel.XLWorkbook(content);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() => missing.RenderExcelStream(presentation, cancelled.Token));
         Assert.Equal(7, workbook.Worksheets.Count); Assert.Empty(runtime.Events); Assert.Equal("NotMeasured", missing.Health.Status);
         var failure = await missing.RenderPdfAsync(new(Phase18ReportExportTests.Model(), true, false, "QA", "QA"), TestContext.Current.CancellationToken);
         Assert.Equal("Report.HtmlRenderFailed", failure.Errors.First().Code); Assert.Empty(runtime.Events);

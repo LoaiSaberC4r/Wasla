@@ -14,6 +14,8 @@ internal sealed class ReservationExpirationBackgroundService(
     ILogger<ReservationExpirationBackgroundService> logger)
     : BackgroundService
 {
+    private const int BatchSize = 100;
+    private CandidateCursor? _cursor;
     private static readonly TimeSpan PollingInterval = TimeSpan.FromMinutes(5);
     private static readonly Action<ILogger, string, Exception?> BatchFailed =
         LoggerMessage.Define<string>(
@@ -50,98 +52,104 @@ internal sealed class ReservationExpirationBackgroundService(
         var projectionOutbox = scope.ServiceProvider
             .GetRequiredService<IReservationProjectionInvalidationOutbox>();
         var nowUtc = EnsureUtc(clock.UtcNow);
-        var candidates = await dbContext.Reservations
-            .Include(item => item.History)
-            .Where(item => item.Status == ReservationStatus.Active && item.ScheduledStartUtc < nowUtc)
-            .OrderBy(item => item.ScheduledStartUtc)
-            .Take(100)
+        var after = _cursor;
+        var candidatesQuery = dbContext.Reservations
+            .Include(item => item.History).AsSplitQuery()
+            .Where(item => item.Status == ReservationStatus.Active && item.ScheduledStartUtc < nowUtc &&
+                dbContext.DoctorPracticeConfigurations.Any(config => config.DoctorPracticeId == item.DoctorPracticeId) &&
+                !dbContext.PracticeOperationalDays.Any(day => day.DoctorPracticeId == item.DoctorPracticeId &&
+                    day.BusinessDate == item.BusinessDate && (!day.EvidenceVerified || day.EndsAtUtc > nowUtc)));
+        if (after is not null)
+            candidatesQuery = candidatesQuery.Where(item => item.ScheduledStartUtc > after.ScheduledStartUtc ||
+                item.ScheduledStartUtc == after.ScheduledStartUtc && item.Id.CompareTo(after.Id) > 0);
+        var candidates = await candidatesQuery
+            .OrderBy(item => item.ScheduledStartUtc).ThenBy(item => item.Id)
+            .Take(BatchSize)
             .ToArrayAsync(cancellationToken);
         if (candidates.Length == 0)
         {
+            _cursor = null;
             return;
         }
 
         var practiceIds = candidates.Select(item => item.DoctorPracticeId).Distinct().ToArray();
-        var configurations = await dbContext.DoctorPracticeConfigurations.AsNoTracking()
-            .Where(item => practiceIds.Contains(item.DoctorPracticeId))
-            .ToDictionaryAsync(item => item.DoctorPracticeId, cancellationToken);
-        var periods = (await dbContext.DoctorPracticeSchedulePeriods.AsNoTracking()
-                .Where(item => practiceIds.Contains(item.DoctorPracticeId))
-                .ToArrayAsync(cancellationToken))
-            .ToLookup(item => item.DoctorPracticeId);
         var dates = candidates.Select(item => item.BusinessDate).Distinct().ToArray();
-        var exceptions = (await dbContext.DoctorPracticeScheduleExceptions.AsNoTracking()
-                .Where(item => practiceIds.Contains(item.DoctorPracticeId) && dates.Contains(item.Date))
-                .ToArrayAsync(cancellationToken))
+        var configurations = (await dbContext.DoctorPracticeConfigurations.AsNoTracking()
+            .Where(item => practiceIds.Contains(item.DoctorPracticeId)).Select(item => item.DoctorPracticeId)
+            .ToArrayAsync(cancellationToken)).ToHashSet();
+        var observed = await dbContext.PracticeOperationalDays.AsNoTracking()
+            .Where(item => practiceIds.Contains(item.DoctorPracticeId) && dates.Contains(item.BusinessDate))
+            .Select(item => new { item.DoctorPracticeId, item.BusinessDate, item.EvidenceVerified, item.EndsAtUtc })
+            .ToDictionaryAsync(item => (item.DoctorPracticeId, item.BusinessDate), cancellationToken);
+        var inferredPractices = candidates.Where(item => !observed.ContainsKey((item.DoctorPracticeId, item.BusinessDate)))
+            .Select(item => item.DoctorPracticeId).Distinct().ToArray();
+        var periods = (inferredPractices.Length == 0 ? [] : await dbContext.DoctorPracticeSchedulePeriods.AsNoTracking()
+            .Where(item => inferredPractices.Contains(item.DoctorPracticeId)).ToArrayAsync(cancellationToken))
             .ToLookup(item => item.DoctorPracticeId);
+        var exceptions = (inferredPractices.Length == 0 ? [] : await dbContext.DoctorPracticeScheduleExceptions.AsNoTracking()
+            .Where(item => inferredPractices.Contains(item.DoctorPracticeId) && dates.Contains(item.Date)).ToArrayAsync(cancellationToken))
+            .ToLookup(item => item.DoctorPracticeId);
+        var inferred = new Dictionary<(Guid PracticeId, DateOnly Date, string Zone), bool>();
+        var invalidations = new List<QueueReservationProjectionInvalidation>();
 
-        var changed = false;
         foreach (var reservation in candidates)
         {
-            if (!configurations.TryGetValue(reservation.DoctorPracticeId, out var configuration))
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!configurations.Contains(reservation.DoctorPracticeId)) continue;
+            var dayScope = (reservation.DoctorPracticeId, reservation.BusinessDate);
+            bool eligible;
+            if (observed.TryGetValue(dayScope, out var day))
+                eligible = day.EvidenceVerified && nowUtc >= day.EndsAtUtc;
+            else
             {
-                continue;
-            }
-
-            var observed = await dbContext.PracticeOperationalDays.AsNoTracking().SingleOrDefaultAsync(d => d.DoctorPracticeId == reservation.DoctorPracticeId && d.BusinessDate == reservation.BusinessDate, cancellationToken);
-            if (observed != null)
-            {
-                if (observed.EvidenceVerified && nowUtc >= observed.EndsAtUtc && reservation.Expire(nowUtc).IsSuccess)
+                var key = (dayScope.DoctorPracticeId, dayScope.BusinessDate, reservation.TimeZoneIdSnapshot);
+                if (!inferred.TryGetValue(key, out eligible))
                 {
-                    changed = true;
-                    await projectionOutbox.QueueAsync(new QueueReservationProjectionInvalidation($"reservation-expired:{reservation.Id:N}:{reservation.History.Last().Id:N}",reservation.DoctorPracticeId,reservation.DoctorId,RefreshAvailability:true,RefreshPopularity:true),cancellationToken);
+                    eligible = HasInferredDayEnded(reservation, nowUtc, periods[dayScope.DoctorPracticeId], exceptions[dayScope.DoctorPracticeId]);
+                    inferred.Add(key, eligible);
                 }
-                continue;
-            }
-            if (TimeZoneInfo.TryFindSystemTimeZoneById(reservation.TimeZoneIdSnapshot, out var originalZone) && reservation.BusinessDate < DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(nowUtc, originalZone)))
-            {
-                if (reservation.Expire(nowUtc).IsSuccess)
-                {
-                    changed = true;
-                    await projectionOutbox.QueueAsync(new QueueReservationProjectionInvalidation($"reservation-expired:{reservation.Id:N}:{reservation.History.Last().Id:N}",reservation.DoctorPracticeId,reservation.DoctorId,RefreshAvailability:true,RefreshPopularity:true),cancellationToken);
-                }
-                continue;
-            }
-            var effective = DoctorPracticeAvailabilityCalculator.GetEffectiveWorkingPeriods(
-                reservation.BusinessDate,
-                periods[reservation.DoctorPracticeId],
-                exceptions[reservation.DoctorPracticeId]);
-            if (effective.Count == 0)
-            {
-                continue;
             }
 
-            var timeZone = TimeZoneInfo.FindSystemTimeZoneById(reservation.TimeZoneIdSnapshot);
-            var localEnd = DateTime.SpecifyKind(
-                reservation.BusinessDate.ToDateTime(effective.Max(item => item.EndTime)),
-                DateTimeKind.Unspecified);
-            var operationalEndUtc = TimeZoneInfo.ConvertTimeToUtc(localEnd, timeZone);
-            if (nowUtc >= operationalEndUtc && reservation.Expire(nowUtc).IsSuccess)
+            if (eligible && reservation.Expire(nowUtc).IsSuccess)
+                invalidations.Add(new($"reservation-expired:{reservation.Id:N}:{reservation.History.Last().Id:N}",
+                    reservation.DoctorPracticeId, reservation.DoctorId, RefreshAvailability: true, RefreshPopularity: true));
+        }
+
+        if (invalidations.Count > 0)
+        {
+            await projectionOutbox.QueueManyAsync(invalidations, cancellationToken);
+            try
             {
-                changed = true;
-                await projectionOutbox.QueueAsync(new QueueReservationProjectionInvalidation(
-                    $"reservation-expired:{reservation.Id:N}:{reservation.History.Last().Id:N}",
-                    reservation.DoctorPracticeId,
-                    reservation.DoctorId,
-                    RefreshAvailability: true,
-                    RefreshPopularity: true), cancellationToken);
+                await dbContext.SaveChangesAsync(cancellationToken);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                // Reconsider this page after wrapping. Other eligible pages can still progress.
             }
         }
 
-        if (!changed)
-        {
-            return;
-        }
-
-        try
-        {
-            await dbContext.SaveChangesAsync(cancellationToken);
-        }
-        catch (DbUpdateConcurrencyException)
-        {
-            // Another worker or lifecycle mutation won. The next idempotent batch re-reads state.
-        }
+        // Schedule-derived eligibility is evaluated in bounded pages. Wrap at the end so a row
+        // that becomes eligible later can be reconsidered even when its scheduled time is older.
+        var last = candidates[^1];
+        _cursor = candidates.Length == BatchSize ? new(last.ScheduledStartUtc, last.Id) : null;
     }
+
+    private static bool HasInferredDayEnded(Reservation reservation, DateTime nowUtc,
+        IEnumerable<DoctorPracticeSchedulePeriod> periods, IEnumerable<DoctorPracticeScheduleException> exceptions)
+    {
+        if (TimeZoneInfo.TryFindSystemTimeZoneById(reservation.TimeZoneIdSnapshot, out var originalZone) &&
+            reservation.BusinessDate < DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(nowUtc, originalZone)))
+            return true;
+
+        var effective = DoctorPracticeAvailabilityCalculator.GetEffectiveWorkingPeriods(reservation.BusinessDate, periods, exceptions);
+        if (effective.Count == 0) return false;
+
+        var timeZone = TimeZoneInfo.FindSystemTimeZoneById(reservation.TimeZoneIdSnapshot);
+        var localEnd = reservation.BusinessDate.ToDateTime(effective.Max(item => item.EndTime), DateTimeKind.Unspecified);
+        return nowUtc >= TimeZoneInfo.ConvertTimeToUtc(localEnd, timeZone);
+    }
+
+    private sealed record CandidateCursor(DateTime ScheduledStartUtc, Guid Id);
 
     private static DateTime EnsureUtc(DateTime value)
         => value.Kind == DateTimeKind.Utc ? value : value.ToUniversalTime();

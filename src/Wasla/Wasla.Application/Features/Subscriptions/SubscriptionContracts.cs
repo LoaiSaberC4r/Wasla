@@ -275,26 +275,41 @@ public sealed partial class SubscriptionManager
         if (doctorId is null) return Result<IReadOnlyList<SubscriptionContractDetails>>.Fail(SubscriptionErrors.Denied());
         var periods = await store.PeriodsAsync(doctorId.Value, ct);
         if (contractId.HasValue && periods.All(p => p.SubscriptionContractId != contractId)) return Result<IReadOnlyList<SubscriptionContractDetails>>.Fail(SubscriptionErrors.NotFound);
+        var groups = periods.Where(p => !contractId.HasValue || p.SubscriptionContractId == contractId)
+            .ToLookup(p => p.SubscriptionContractId);
+        if (groups.Count == 0) return Result<IReadOnlyList<SubscriptionContractDetails>>.Ok([]);
+        var data = await store.ReadContractDetailsAsync(groups.Select(g => g.Key).ToArray(),
+            groups.SelectMany(g => g).Select(p => p.Id).ToArray(), ct);
+        var practicesById = await doctors.ReadDoctorPracticesAsync(
+            data.Allocations.SelectMany(g => g).Select(a => a.DoctorPracticeId).ToArray(), ct);
+        var doctor = (await doctors.FindDoctorByIdAsync(doctorId.Value, ct))!;
+        var user = (await doctors.FindUserByIdAsync(doctor.ApplicationUserId, ct))!;
+        var doctorInfo = new SubscriptionDoctorInfo(doctor.Id, doctor.NameAr, doctor.NameEn, user.Email!, doctor.ApprovalStatus);
+        var now = clock.UtcNow;
         var result = new List<SubscriptionContractDetails>();
-        foreach (var group in periods.Where(p => !contractId.HasValue || p.SubscriptionContractId == contractId).GroupBy(p => p.SubscriptionContractId))
+        foreach (var group in groups)
         {
-            var allocations = await store.AllocationsAsync(group.Key, ct);
+            var allocations = data.Allocations[group.Key].ToArray();
             var practices = new List<AllocatedPracticeSummary>();
             foreach (var a in allocations)
             {
-                var p = (await doctors.FindDoctorPracticeAsync(a.DoctorPracticeId, ct))!;
+                var p = practicesById[a.DoctorPracticeId];
                 practices.Add(new(p.Id, p.NameAr, p.IsActive, a.Id, Convert.ToBase64String(a.RowVersion)));
             }
-            var details = new List<SubscriptionDetails>();
-            foreach (var period in group) details.Add(await DetailsAsync(period, false, ct));
-            var usage = await store.ContractUsageAsync(group.Key, ct);
-            var effective = group.SingleOrDefault(p => p.IsValidAt(clock.UtcNow));
+            var usage = new SubscriptionUsage(allocations.Length, data.ReceptionCounts.GetValueOrDefault(group.Key));
+            var pending = group.SingleOrDefault(p => p.Status == SubscriptionStatus.Pending);
+            var scheduled = group.SingleOrDefault(p => p.Status == SubscriptionStatus.Scheduled);
+            var details = group.Select(period => new SubscriptionDetails(period, usage, data.Features[period.Id].ToArray(),
+                data.Changes[period.Id].ToArray(), null, null, Convert.ToBase64String(period.RowVersion), pending, scheduled,
+                doctorInfo, data.AddOns[period.Id].Select(p => AddOnPeriodView(p, now)).ToArray(),
+                data.AddOns[period.Id].Where(p => data.Credits.ContainsKey(p.Id)).Select(p => data.Credits[p.Id]).ToArray())).ToArray();
+            var effective = group.SingleOrDefault(p => p.IsValidAt(now));
             var latest = effective ?? group.OrderByDescending(p => p.StartsAtUtc).ThenByDescending(p => p.CreatedOnUtc).First();
             SubscriptionTerms? renewalPreview = null;
             if (latest.SubscriptionKind == SubscriptionKind.Paid)
             {
-                var confirmedNext = group.FirstOrDefault(p => p.Status == SubscriptionStatus.Scheduled && p.StartsAtUtc > clock.UtcNow);
-                var acceptedIntent = (await store.ChangesAsync(latest.Id, ct)).FirstOrDefault(c => c.Status == SubscriptionChangeStatus.Scheduled ||
+                var confirmedNext = scheduled?.StartsAtUtc > now ? scheduled : null;
+                var acceptedIntent = data.Changes[latest.Id].FirstOrDefault(c => c.Status == SubscriptionChangeStatus.Scheduled ||
                     c.Status == SubscriptionChangeStatus.Pending && c.ChangeType == SubscriptionChangeType.Renewal);
                 renewalPreview = confirmedNext?.Terms ?? acceptedIntent?.TargetTerms;
                 if (renewalPreview is null)
@@ -303,9 +318,9 @@ public sealed partial class SubscriptionManager
                     if (quote.IsSuccess) renewalPreview = quote.Value;
                 }
             }
-            var upcoming = group.Any(p => p.Status == SubscriptionStatus.Scheduled && p.StartsAtUtc > clock.UtcNow) ? "RenewalConfirmed"
+            var upcoming = scheduled?.StartsAtUtc > now ? "RenewalConfirmed"
                 : effective is null ? latest.Status == SubscriptionStatus.Pending ? "PendingPayment" : "Expired"
-                : effective.EndsAtUtc <= clock.UtcNow.AddDays(effective.SubscriptionKind == SubscriptionKind.Trial ? 5 : 7) ? "ExpiringSoon" : "Active";
+                : effective.EndsAtUtc <= now.AddDays(effective.SubscriptionKind == SubscriptionKind.Trial ? 5 : 7) ? "ExpiringSoon" : "Active";
             result.Add(new(group.Key, details, practices, usage, Math.Max(0, (effective?.PracticeLimit ?? 0) - usage.PracticeCount), Math.Max(0, (effective?.ReceptionLimit ?? 0) - usage.ReceptionCount), renewalPreview, upcoming));
         }
         return Result<IReadOnlyList<SubscriptionContractDetails>>.Ok(result);

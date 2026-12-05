@@ -37,13 +37,13 @@ public sealed class ChromiumPdfRenderer(IOptions<Phase18Options> options, IChrom
             stage = "BrowserDownload";
             await runtime.EnsureBrowserDownloadedAsync(deadline.Token);
             stage = "BrowserLaunch";
-            await using var browser = await AcquireAsync(runtime.LaunchAsync(new LaunchOptions
+            await using var browser = await AcquireAsync(runtime.OpenRenderScopeAsync(new LaunchOptions
             {
                 Headless = true, Timeout = 1_000_000,
                 Args = ["--disable-web-security", "--allow-file-access", "--allow-file-access-from-files", "--no-sandbox", "--disable-setuid-sandbox"]
             }), pendingCleanup, deadline.Token);
             stage = "Render";
-            await using var page = await AcquireAsync(browser.NewPageAsync(), pendingCleanup, deadline.Token);
+            await using var page = await AcquireAsync(browser.OpenPageAsync(), pendingCleanup, deadline.Token);
             await page.SetJavaScriptEnabledAsync(false).WaitAsync(deadline.Token);
             await page.SetOfflineModeAsync(true).WaitAsync(deadline.Token);
             await page.SetRequestInterceptionAsync(true).WaitAsync(deadline.Token);
@@ -99,7 +99,7 @@ public sealed class ChromiumPdfRenderer(IOptions<Phase18Options> options, IChrom
         try { return await acquisition.WaitAsync(ct); }
         catch (OperationCanceledException)
         {
-            // Launch/NewPage do not accept cancellation. Dispose a resource even if it arrives late.
+            // Browser scope and page creation do not accept cancellation. Dispose a resource even if it arrives late.
             pendingCleanup.Add(DisposeLateAsync(acquisition));
             throw;
         }

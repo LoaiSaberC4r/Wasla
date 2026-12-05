@@ -139,13 +139,16 @@ internal sealed class AuditExplorer(WaslaDbContext db,IReportingAccessGuard guar
         }
         var comparer=Comparer<Guid>.Create((a,b)=>db.Database.IsSqlServer()?new System.Data.SqlTypes.SqlGuid(a).CompareTo(new System.Data.SqlTypes.SqlGuid(b)):a.CompareTo(b));
         var sorted=merged.OrderByDescending(x=>x.Row.Time).ThenByDescending(x=>x.Row.Id,comparer).ThenBy(x=>x.Source,StringComparer.Ordinal).Take(filter.PageSize+1).ToArray();
-        var items=new List<SafeAuditEvent>();foreach(var item in sorted.Take(filter.PageSize))items.Add(await Map(item.Source,item.Row,actor,ct));
-        var lastItem=sorted.Take(filter.PageSize).LastOrDefault();
+        var page=sorted.Take(filter.PageSize).ToArray();
+        var actorIds=page.Select(x=>x.Row.Actor).OfType<Guid>().Distinct().ToArray();
+        var staff=actorIds.Length==0 ? new HashSet<Guid>() : (await db.ApplicationUsers.AsNoTracking()
+            .Where(x=>actorIds.Contains(x.Id)&&x.UserType!=UserType.Patient).Select(x=>x.Id).ToArrayAsync(ct)).ToHashSet();
+        var items=page.Select(x=>Map(x.Source,x.Row,x.Row.Actor is {} id&&staff.Contains(id))).ToArray();
+        var lastItem=page.LastOrDefault();
         return Result<ArchivePage<SafeAuditEvent>>.Ok(new(items,sorted.Length>filter.PageSize?tokens.Encode(new(binding,asOf,lastItem.Row.Time,null,lastItem.Row.Id,lastItem.Source)):null,filter.PageSize,asOf));
     }
-    private async Task<SafeAuditEvent> Map(string source,Row row,ReportActor actor,CancellationToken ct)
+    private SafeAuditEvent Map(string source,Row row,bool staff)
     {
-        var staff=row.Actor!=null&&await db.ApplicationUsers.AnyAsync(x=>x.Id==row.Actor&&x.UserType!=UserType.Patient,ct);
         return new(tokens.Event(source,row.Id),row.Time,row.Action,row.Type,row.Entity,row.Practice,staff?row.Actor:null,row.Actor==null?"System":staff?"Staff":"PatientRedacted",row.Outcome,row.FailureCode,row.CorrelationId,row.RunId);
     }
     public async Task<Result<SafeAuditEvent>> DetailAsync(ReportActor actor,Guid? practice,string eventKey,CancellationToken ct)
@@ -154,7 +157,9 @@ internal sealed class AuditExplorer(WaslaDbContext db,IReportingAccessGuard guar
         await tokens.InitialiseEventsAsync(ct);var key=tokens.ResolveEvent(eventKey);if(key==null)return Result<SafeAuditEvent>.Fail(ArchiveErrors.NotFound);
         var source=Sources(scope.Value,false).SingleOrDefault(x=>x.Name==key.Value.Source);if(source==null)return Result<SafeAuditEvent>.Fail(ArchiveErrors.NotFound);
         var row=await Scoped(source.Query,scope.Value).SingleOrDefaultAsync(x=>x.Id==key.Value.Id,ct);
-        return row==null?Result<SafeAuditEvent>.Fail(ArchiveErrors.NotFound):Result<SafeAuditEvent>.Ok(await Map(source.Name,row,actor,ct));
+        if(row==null)return Result<SafeAuditEvent>.Fail(ArchiveErrors.NotFound);
+        var staff=row.Actor is {} id&&await db.ApplicationUsers.AnyAsync(x=>x.Id==id&&x.UserType!=UserType.Patient,ct);
+        return Result<SafeAuditEvent>.Ok(Map(source.Name,row,staff));
     }
     public async Task<Result<AuditOptions>> OptionsAsync(ReportActor actor,Guid? practice,string? search,int pageNumber,int pageSize,CancellationToken ct)
     {

@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Wasla.Application.Features.Clinical;
@@ -33,18 +34,28 @@ internal sealed partial class MedicationReadService(WaslaDbContext db) : IMedica
             d.NormalizedCommercialNameAr != null && d.NormalizedCommercialNameAr.Contains(term) ? 2 :
             d.NormalizedScientificName != null && d.NormalizedScientificName.Contains(term) ? 3 :
             d.NormalizedCommercialNameEn.Contains(term) ? 4 : 5).ThenBy(d => d.NormalizedCommercialNameEn).ThenBy(d => d.Id)
-            .Skip((page - 1) * size).Take(size).ToArrayAsync(ct);
-        return new(rows.Select(d => Drug(d, doctorSearch)).ToArray(), count, page, size);
+            .Skip((page - 1) * size).Take(size).Select(DrugFields).ToArrayAsync(ct);
+        return new(rows.Select(d => DecorateDrug(d, doctorSearch)).ToArray(), count, page, size);
     }
-    private static DrugCatalogResponse Drug(DrugCatalog d, bool doctorSearch = false)
-    {
-        var strength = StrengthPattern().Match(d.CommercialNameEn);
-        var form = FormPattern().Match(d.CommercialNameEn);
-        return new(d.Id, d.CommercialNameEn, d.CommercialNameAr, d.ScientificName, d.Manufacturer, d.DrugClass,
-            d.StrengthText, d.DosageForm, !doctorSearch || MedicationText.UsableRoute(d.Route) ? d.Route : null,
-            d.StrengthText is null && strength.Success ? strength.Value : null,
-            d.DosageForm is null && form.Success ? form.Value : null, d.PriceEgp, d.Status, d.StatusReason, d.MergedIntoDrugCatalogId,
+    private static readonly Expression<Func<DrugCatalog, DrugCatalogResponse>> DrugFields = d =>
+        new(d.Id, d.CommercialNameEn, d.CommercialNameAr, d.ScientificName, d.Manufacturer, d.DrugClass,
+            d.StrengthText, d.DosageForm, d.Route, null, null, d.PriceEgp, d.Status, d.StatusReason, d.MergedIntoDrugCatalogId,
             d.OriginType, d.IsMissingFromLatestSource, d.IsManagerReviewed, d.IsPriceManuallyOverridden, Convert.ToBase64String(d.RowVersion));
+    private static readonly Func<DrugCatalog, DrugCatalogResponse> MapDrugFields = DrugFields.Compile();
+
+    private static DrugCatalogResponse Drug(DrugCatalog d, bool doctorSearch = false)
+        => DecorateDrug(MapDrugFields(d), doctorSearch);
+
+    private static DrugCatalogResponse DecorateDrug(DrugCatalogResponse drug, bool doctorSearch)
+    {
+        var strength = drug.Strength is null ? StrengthPattern().Match(drug.CommercialNameEn) : null;
+        var form = drug.DosageForm is null ? FormPattern().Match(drug.CommercialNameEn) : null;
+        return drug with
+        {
+            Route = !doctorSearch || MedicationText.UsableRoute(drug.Route) ? drug.Route : null,
+            StrengthSuggestion = strength?.Success == true ? strength.Value : null,
+            DosageFormSuggestion = form?.Success == true ? form.Value : null
+        };
     }
     [GeneratedRegex(@"\b\d+(?:\.\d+)?\s*(?:MG|MCG|G|ML|IU|%)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex StrengthPattern();
@@ -100,7 +111,9 @@ internal sealed partial class MedicationReadService(WaslaDbContext db) : IMedica
                     i.MedicationNameSnapshot, i.ScientificNameSnapshot, i.Data())).ToArray());
     public async Task<PrescriptionStateResponse?> PrescriptionAsync(Guid? prescriptionId, Guid? encounterId, Guid doctorId, CancellationToken ct)
     {
-        var p = await db.Prescriptions.AsNoTracking().Include(p => p.Versions).AsSplitQuery()
+        var p = await db.Prescriptions.AsNoTracking().Include(p => p.Versions.Where(v =>
+            v.Status == PrescriptionVersionStatus.Draft || v.Status == PrescriptionVersionStatus.Finalized ||
+            v.Status == PrescriptionVersionStatus.Voided)).AsSplitQuery()
             .SingleOrDefaultAsync(p => p.DoctorId == doctorId && (prescriptionId == null || p.Id == prescriptionId) &&
                 (encounterId == null || p.MedicalEncounterId == encounterId), ct);
         if (p is null) return null;

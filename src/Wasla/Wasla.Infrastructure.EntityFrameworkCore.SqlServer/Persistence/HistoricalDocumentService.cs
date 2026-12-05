@@ -149,12 +149,21 @@ internal sealed class HistoricalDocumentService(WaslaDbContext db, IWaslaDataSto
         await db.SaveChangesAsync(ct);
         return Result<HistoricalDocumentMutationResponse>.Ok(new(doc.Id, doc.CurrentVersionNumber));
     }
-    private async Task<HistoricalVersionResponse> VersionAsync(PatientHistoricalDocumentVersion v, CancellationToken ct)
+    private async Task<ILookup<Guid, HistoricalAttachmentResponse>> AttachmentsAsync(
+        IReadOnlyCollection<PatientHistoricalDocumentVersion> versions, CancellationToken ct)
     {
-        var attachments = await db.Set<PatientHistoricalDocumentAttachment>().AsNoTracking().Where(a => a.VersionId == v.Id).OrderBy(a => a.Id)
-            .Select(a => new HistoricalAttachmentResponse(a.Id, a.FileName, a.ContentType, a.Length)).ToArrayAsync(ct);
-        return new(v.VersionNumber, new(v.Category, v.DocumentDate, v.DateUnknown, v.ProviderName, v.Title, v.PatientNote), v.CreatedAtUtc, attachments);
+        var versionIds = versions.Select(v => v.Id).ToArray();
+        var rows = versionIds.Length == 0 ? [] : await db.Set<PatientHistoricalDocumentAttachment>().AsNoTracking()
+            .Where(a => versionIds.Contains(a.VersionId)).OrderBy(a => a.Id)
+            .Select(a => new { a.VersionId, Attachment = new HistoricalAttachmentResponse(a.Id, a.FileName, a.ContentType, a.Length) })
+            .ToArrayAsync(ct);
+        return rows.ToLookup(a => a.VersionId, a => a.Attachment);
     }
+
+    private static HistoricalVersionResponse MapVersion(PatientHistoricalDocumentVersion version,
+        ILookup<Guid, HistoricalAttachmentResponse> attachments) => new(version.VersionNumber,
+            new(version.Category, version.DocumentDate, version.DateUnknown, version.ProviderName, version.Title, version.PatientNote),
+            version.CreatedAtUtc, attachments[version.Id].ToArray());
     public async Task<Result<object>> ReadAsync(HistoricalDocumentQuery q, CancellationToken ct)
     {
         var scope = await ScopeAsync(q.ChildPatientId, MedicalDocumentPermissionNames.ViewOwn, MedicalDocumentPermissionNames.ViewDependent, false, ct);
@@ -165,25 +174,38 @@ internal sealed class HistoricalDocumentService(WaslaDbContext db, IWaslaDataSto
                 q.IncludeWithdrawn && d.State == HistoricalDocumentState.Withdrawn));
         if (q.DocumentId is { } id) query = query.Where(d => d.Id == id);
         var ordered = query.OrderByDescending(d => d.UploadedAtUtc).ThenBy(d => d.Id);
-        var docs = q.DocumentId.HasValue ? await ordered.Take(1).ToArrayAsync(ct) :
-            await ordered.Skip((q.PageNumber - 1) * q.PageSize).Take(q.PageSize).ToArrayAsync(ct);
+        var page = q.DocumentId.HasValue ? ordered.Take(1) : ordered.Skip((q.PageNumber - 1) * q.PageSize).Take(q.PageSize);
+        var versionQuery = db.Set<PatientHistoricalDocumentVersion>().AsNoTracking();
         object result;
         if (q.Versions)
         {
-            if (docs.Length != 1) return Result<object>.Fail(Missing);
-            var versions = await db.Set<PatientHistoricalDocumentVersion>().AsNoTracking().Where(v => v.DocumentId == docs[0].Id).OrderByDescending(v => v.VersionNumber).Skip((q.PageNumber - 1) * q.PageSize).Take(q.PageSize).ToArrayAsync(ct);
-            var output = new List<HistoricalVersionResponse>(); foreach (var v in versions) output.Add(await VersionAsync(v, ct)); result = output;
+            if (!await page.AnyAsync(ct)) return Result<object>.Fail(Missing);
+            var versions = await versionQuery.Where(v => v.DocumentId == q.DocumentId)
+                .OrderByDescending(v => v.VersionNumber).Skip((q.PageNumber - 1) * q.PageSize).Take(q.PageSize).ToArrayAsync(ct);
+            var attachments = await AttachmentsAsync(versions, ct);
+            result = versions.Select(v => MapVersion(v, attachments)).ToArray();
         }
         else
         {
-            var output = new List<HistoricalDocumentResponse>();
+            var rows = await (from d in page
+                join v in versionQuery on new { DocumentId = d.Id, VersionNumber = d.CurrentVersionNumber }
+                    equals new { v.DocumentId, v.VersionNumber } into currentVersions
+                from v in currentVersions.DefaultIfEmpty()
+                orderby d.UploadedAtUtc descending, d.Id
+                select new { Document = d, Version = v }).ToArrayAsync(ct);
+            var attachments = await AttachmentsAsync(rows.Select(r => r.Version).OfType<PatientHistoricalDocumentVersion>().ToArray(), ct);
+            var output = new List<HistoricalDocumentResponse>(rows.Length);
             var revise = await ScopeAsync(q.ChildPatientId, MedicalDocumentPermissionNames.ReviseOwn, MedicalDocumentPermissionNames.ReviseDependent, true, ct) is not null;
             var withdraw = await ScopeAsync(q.ChildPatientId, MedicalDocumentPermissionNames.WithdrawOwn, MedicalDocumentPermissionNames.WithdrawDependent, false, ct) is not null;
-            foreach (var d in docs)
+            foreach (var row in rows)
             {
-                var v = d.CurrentVersionNumber == 0 ? null : await db.Set<PatientHistoricalDocumentVersion>().AsNoTracking().SingleAsync(v => v.DocumentId == d.Id && v.VersionNumber == d.CurrentVersionNumber, ct);
+                var d = row.Document;
+                var version = d.CurrentVersionNumber == 0 ? null : row.Version ??
+                    throw new InvalidOperationException("Historical document current version is missing.");
                 var editable = d.State == HistoricalDocumentState.AvailableUnverified && (!q.ChildPatientId.HasValue || d.UploadedByApplicationUserId == scope.ActorId);
-                output.Add(new(d.Id, d.SubjectPatientId, d.State, d.CurrentVersionNumber, d.UploadedAtUtc, Convert.ToBase64String(d.RowVersion), v is null ? null : await VersionAsync(v, ct), editable && revise, editable && withdraw));
+                output.Add(new(d.Id, d.SubjectPatientId, d.State, d.CurrentVersionNumber, d.UploadedAtUtc,
+                    Convert.ToBase64String(d.RowVersion), version is null ? null : MapVersion(version, attachments),
+                    editable && revise, editable && withdraw));
             }
             if (q.DocumentId.HasValue && output.Count == 0) return Result<object>.Fail(Missing);
             result = q.DocumentId.HasValue ? output[0] : new { Items = output, q.PageNumber, q.PageSize, TotalCount = await query.CountAsync(ct) };

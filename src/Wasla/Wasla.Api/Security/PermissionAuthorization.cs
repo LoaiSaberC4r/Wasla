@@ -1,6 +1,7 @@
 using BuildingBlock.Application.Abstraction.Security;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.Extensions.Options;
+using Wasla.Application.Features.Subscriptions;
 using Wasla.Application.Persistence;
 using Wasla.Domain.Common;
 using Wasla.Domain.Security;
@@ -45,33 +46,34 @@ internal sealed class PermissionPolicyProvider(IOptions<AuthorizationOptions> op
 internal sealed class PermissionAuthorizationHandler(
     ICurrentUser currentUser,
     IWaslaDataStore dataStore,
-    Wasla.Application.Features.Subscriptions.ISubscriptionPermissionGuard subscriptionGuard,
+    ISubscriptionPermissionGuard subscriptionGuard,
     Wasla.Application.Features.Notifications.INotificationAuthorizationAudit notificationAudit)
-    : AuthorizationHandler<PermissionRequirement>
+    : IAuthorizationHandler
 {
-    protected override async Task HandleRequirementAsync(
-        AuthorizationHandlerContext context,
-        PermissionRequirement requirement)
+    public async Task HandleAsync(AuthorizationHandlerContext context)
     {
-        if (!currentUser.IsAuthenticated || currentUser.UserId is not { } userId)
+        var requirements = context.Requirements.OfType<PermissionRequirement>().ToArray();
+        if (requirements.Length == 0 || !currentUser.IsAuthenticated || currentUser.UserId is not { } userId)
         {
             return;
         }
 
-        var snapshot = await dataStore.GetAccessSnapshotAsync(userId, CancellationToken.None);
+        var requestAborted = context.Resource switch
+        {
+            HttpContext http => http.RequestAborted,
+            Microsoft.AspNetCore.Mvc.Filters.AuthorizationFilterContext filter => filter.HttpContext.RequestAborted,
+            _ => CancellationToken.None
+        };
+        requestAborted.ThrowIfCancellationRequested();
+        var snapshot = await dataStore.GetAccessSnapshotAsync(userId, requestAborted);
         if (snapshot is null || !snapshot.User.IsActive || snapshot.User.IsFirstLogin)
         {
-            if (requirement.Permission == PermissionNames.NotificationsDeliveriesRetry) await notificationAudit.RetryDeniedAsync(userId, CancellationToken.None);
+            if (requirements.Any(requirement => requirement.Permission == PermissionNames.NotificationsDeliveriesRetry))
+                await notificationAudit.RetryDeniedAsync(userId, CancellationToken.None);
             return;
         }
 
         IEnumerable<string> effective = snapshot.Permissions;
-        if (requirement.Permission == PermissionNames.NotificationsDeliveriesRetry &&
-            (snapshot.User.UserType != UserType.SuperAdmin || snapshot.SuperAdminId is null))
-        {
-            await notificationAudit.RetryDeniedAsync(userId, CancellationToken.None);
-            return;
-        }
         if (snapshot.User.UserType == UserType.Doctor &&
             snapshot.DoctorStatus == DoctorApprovalStatus.Pending)
         {
@@ -89,18 +91,32 @@ internal sealed class PermissionAuthorizationHandler(
             effective = effective.Concat(PermissionNames.RootOnly);
         }
 
-        if (effective.Contains(requirement.Permission, StringComparer.OrdinalIgnoreCase))
+        var permissions = effective.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var accepted = new List<PermissionRequirement>(requirements.Length);
+        foreach (var requirement in requirements)
         {
-            // The handover read service hides missing/revoked practice delegation as 404.
-            // Keep middleware as commercial preflight so that scoped decision stays there.
-            var resource = requirement.Permission == Phase18PermissionNames.HandoverView
-                ? new Wasla.Application.Features.Subscriptions.SubscriptionResource(Wasla.Application.Features.Subscriptions.SubscriptionResourceKind.AuthorizationPreflight, Guid.Empty)
-                : ContinuityResource(context);
-            if (await subscriptionGuard.AllowedAsync(snapshot, requirement.Permission, CancellationToken.None, resource))
-                context.Succeed(requirement);
+            var retry = requirement.Permission == PermissionNames.NotificationsDeliveriesRetry;
+            if (!permissions.Contains(requirement.Permission) ||
+                retry && (snapshot.User.UserType != UserType.SuperAdmin || snapshot.SuperAdminId is null))
+            {
+                if (retry) await notificationAudit.RetryDeniedAsync(userId, CancellationToken.None);
+                continue;
+            }
+            accepted.Add(requirement);
         }
-        else if (requirement.Permission == PermissionNames.NotificationsDeliveriesRetry)
-            await notificationAudit.RetryDeniedAsync(userId, CancellationToken.None);
+
+        // The handover read service handles the scoped decision and its 404 response.
+        var continuityResource = ContinuityResource(context);
+        foreach (var group in accepted.GroupBy(requirement => requirement.Permission == Phase18PermissionNames.HandoverView
+                     ? new SubscriptionResource(SubscriptionResourceKind.AuthorizationPreflight, Guid.Empty) : continuityResource))
+        {
+            var decisions = await subscriptionGuard.EvaluateManyAsync(snapshot, group.Select(r => r.Permission).ToArray(),
+                requestAborted, group.Key);
+            requestAborted.ThrowIfCancellationRequested();
+            foreach (var requirement in group)
+                if (decisions[requirement.Permission].Allowed)
+                    context.Succeed(requirement);
+        }
     }
 
     private static Wasla.Application.Features.Subscriptions.SubscriptionResource? ContinuityResource(AuthorizationHandlerContext context)

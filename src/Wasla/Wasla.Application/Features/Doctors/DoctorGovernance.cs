@@ -519,12 +519,13 @@ internal sealed class DoctorLifecycleService(
             _ => throw new InvalidOperationException("Unsupported doctor lifecycle email event.")
         };
         var email = await emailFactory.CreateAsync(delivery.Model, cancellationToken);
-        await emailOutbox.QueueAsync(new QueueEmailMessage(
+        var emails = new List<QueueEmailMessage> { new(
             $"doctor-{delivery.EventName}:{doctor.Id}:{historyId}",
             user.Email!,
             email.Subject,
             email.HtmlBody,
-            email.TextBody), cancellationToken);
+            email.TextBody) };
+        var invalidations = new List<QueueReservationProjectionInvalidation>();
         var cancelledReservationCount = 0;
         if (emailEvent == DoctorEmailEvent.Suspended)
         {
@@ -559,21 +560,22 @@ internal sealed class DoctorLifecycleService(
                     {
                         var recipientHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
                             System.Text.Encoding.UTF8.GetBytes(recipient)))[..12];
-                        await emailOutbox.QueueAsync(new QueueEmailMessage(
+                        emails.Add(new QueueEmailMessage(
                             $"reservation-doctor-suspended:{reservation.Id:N}:{reservationHistoryId:N}:{recipientHash}",
-                            recipient, cancellation.Subject, cancellation.HtmlBody, cancellation.TextBody),
-                            cancellationToken);
+                            recipient, cancellation.Subject, cancellation.HtmlBody, cancellation.TextBody));
                     }
                 }
 
-                await projectionOutbox.QueueAsync(new QueueReservationProjectionInvalidation(
+                invalidations.Add(new QueueReservationProjectionInvalidation(
                     $"reservation-doctor-suspended:{reservation.Id:N}:{reservation.History.Last().Id:N}",
                     reservation.DoctorPracticeId,
                     reservation.DoctorId,
                     RefreshAvailability: true,
-                    RefreshPopularity: true), cancellationToken);
+                    RefreshPopularity: true));
             }
         }
+        await emailOutbox.QueueManyAsync(emails, cancellationToken);
+        await projectionOutbox.QueueManyAsync(invalidations, cancellationToken);
         await dataStore.SaveChangesAsync(cancellationToken);
 
         return Result<DoctorLifecycleResponse>.Ok(new DoctorLifecycleResponse(

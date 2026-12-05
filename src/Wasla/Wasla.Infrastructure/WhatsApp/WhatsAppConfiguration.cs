@@ -53,6 +53,7 @@ public sealed partial class WhatsAppConfiguration(IOptionsMonitor<WhatsAppOption
             readiness.MaxDeferrals is >= 1 and <= 100 && readiness.InitialRetryDelaySeconds is >= 1 and <= 3600 &&
             readiness.MaxRetryDelaySeconds >= readiness.InitialRetryDelaySeconds && readiness.MaxRetryDelaySeconds <= 86400 &&
             worker.PollingIntervalSeconds is >= 1 and <= 3600 && worker.BatchSize is >= 1 and <= 100 &&
+            worker.MaximumConcurrentDeliveries is >= 1 and <= 4 &&
             worker.ClaimLeaseSeconds is >= 30 and <= 3600 && worker.ClaimLeaseSeconds >= readiness.TimeoutSeconds + 15 &&
             worker.ClaimLeaseSeconds >= options.TimeoutSeconds + 15 &&
             worker.MaxAttempts is >= 1 and <= 20 && worker.InitialRetryDelaySeconds is >= 1 and <= 3600 &&

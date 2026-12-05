@@ -22,7 +22,7 @@ public sealed class ExportBrowserSmokeTests
         Assert.True(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PUPPETEER_EXECUTABLE_PATH")));
         var ct = TestContext.Current.CancellationToken;
         var settings = Options.Create(new Phase18Options { PdfTimeoutSeconds = 120 });
-        var runtime = new ChromiumBrowserRuntime(NullLogger<ChromiumBrowserRuntime>.Instance);
+        await using var runtime = new ChromiumBrowserRuntime(NullLogger<ChromiumBrowserRuntime>.Instance);
         using var chromium = new ChromiumPdfRenderer(settings, runtime, NullLogger<ChromiumPdfRenderer>.Instance);
         var root = Environment.GetEnvironmentVariable("WASLA_PUBLISHED_API_DIRECTORY") ?? AppContext.BaseDirectory;
         Assert.True(File.Exists(Path.Combine(root, "Views", "Templates", "Report.cshtml")));

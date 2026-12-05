@@ -15,6 +15,7 @@ using Wasla.Domain.Doctors;
 using Wasla.Domain.Practices;
 using Wasla.Domain.ReferenceData;
 using Wasla.Domain.Resources;
+using Wasla.Domain.Subscriptions;
 
 namespace Wasla.Application.Features.Practices;
 
@@ -269,12 +270,21 @@ internal sealed class ListMyDoctorPracticesQueryHandler(IWaslaDataStore dataStor
         }
 
         var practices = await dataStore.ListDoctorPracticesAsync(doctor.Value.Doctor.Id, cancellationToken);
-        var responses = new List<DoctorPracticeResponse>(practices.Count);
-        foreach (var practice in practices)
+        var ids = practices.Select(item => item.Practice.Id).ToArray();
+        var logos = await dataStore.ReadPracticeLogoIdsAsync(ids, cancellationToken);
+        var coverage = await subscriptions.ReadPracticeCoverageAsync(doctor.Value.Doctor.Id, ids, clock.UtcNow, cancellationToken);
+        var historicalPeriods = coverage.Values.Any(item => item.Period is null)
+            ? (await subscriptions.PeriodsAsync(doctor.Value.Doctor.Id, cancellationToken)).ToLookup(item => item.SubscriptionContractId)
+            : null;
+        var responses = practices.Select(item =>
         {
-            var branding = await dataStore.FindDoctorPracticeBrandingAsync(practice.Practice.Id, cancellationToken);
-            responses.Add(DoctorPracticeMapper.Map(practice, branding?.LogoMediaKey is not null) with { Commercial = await DoctorPracticeMapper.CommercialAsync(practice.Practice, subscriptions, clock.UtcNow, cancellationToken) });
-        }
+            var (allocation, effective) = coverage.GetValueOrDefault(item.Practice.Id);
+            var linked = effective ?? (allocation is null ? null : historicalPeriods?[allocation.SubscriptionContractId].FirstOrDefault());
+            return DoctorPracticeMapper.Map(item, logos.Contains(item.Practice.Id)) with
+            {
+                Commercial = DoctorPracticeMapper.Commercial(item.Practice, allocation, effective, linked)
+            };
+        }).ToArray();
 
         return Result<IReadOnlyList<DoctorPracticeResponse>>.Ok(responses);
     }
@@ -911,6 +921,12 @@ internal static class DoctorPracticeMapper
         var allocation = await store.AllocationAsync(practice.Id, ct);
         var period = await store.EffectivePracticePeriodAsync(practice.DoctorId, practice.Id, now, ct);
         var linked = period ?? (allocation is null ? null : (await store.PeriodsAsync(practice.DoctorId, ct)).FirstOrDefault(p => p.SubscriptionContractId == allocation.SubscriptionContractId));
+        return Commercial(practice, allocation, period, linked);
+    }
+
+    public static PracticeCommercialSummary Commercial(DoctorPractice practice, PracticeSubscriptionAllocation? allocation,
+        DoctorSubscription? period, DoctorSubscription? linked)
+    {
         var state = allocation is null ? "Unallocated" : period is null ? "CommerciallyUncovered" : practice.IsActive ? "Covered" : "InactiveManual";
         return new(allocation?.SubscriptionContractId, linked?.Id, allocation?.Id, linked?.Terms.PlanCode, state,
             allocation is null ? "Allocate" : period is null ? "RenewOrTransfer" : practice.IsActive ? "ManagePractice" : "CompleteReadinessAndActivate", allocation is null ? null : Convert.ToBase64String(allocation.RowVersion));

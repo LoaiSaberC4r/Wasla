@@ -239,16 +239,25 @@ internal sealed class ChildOnboardingWorkflow(WaslaDbContext db, IWaslaDataStore
         var rows = await db.Set<ChildOnboardingRequest>().AsNoTracking().Where(r => (!request.RequestId.HasValue || r.Id == request.RequestId) &&
             (request.Admin || r.ActorApplicationUserId == actor.User.Id)).OrderByDescending(r => r.CreatedAtUtc).ThenBy(r => r.Id)
             .Skip((request.PageNumber - 1) * request.PageSize).Take(request.PageSize).ToArrayAsync(ct);
-        var result = new List<ChildOnboardingReview>();
+        var requestIds = rows.Select(row => row.Id).ToArray();
+        var evidence = requestIds.Length == 0 ? [] : await db.Set<ChildOnboardingEvidence>().AsNoTracking()
+            .Where(e => requestIds.Contains(e.RequestId)).OrderBy(e => e.Revision).ThenBy(e => e.Id)
+            .Select(e => new
+            {
+                e.RequestId,
+                Document = new FamilyRelationshipDocumentResponse(e.Id, e.Revision, e.DocumentType, e.FileName,
+                    e.ContentType, e.FileSize, e.CreatedAtUtc)
+            }).ToArrayAsync(ct);
+        var evidenceByRequest = evidence.ToLookup(e => e.RequestId, e => e.Document);
+        var result = new List<ChildOnboardingReview>(rows.Length);
         foreach (var row in rows)
         {
-            var docs = await db.Set<ChildOnboardingEvidence>().AsNoTracking().Where(e => e.RequestId == row.Id).OrderBy(e => e.Revision).ThenBy(e => e.Id).ToArrayAsync(ct);
             var matches = request.Admin && request.RequestId.HasValue ? await FamilyIdentitySearch.Exact(db.Patients.AsNoTracking().Where(p =>
                     p.DateOfBirth == row.DateOfBirth && p.Gender == row.Gender), row.NameAr).OrderBy(p => p.Id)
                     .Skip((request.MatchPageNumber - 1) * request.MatchPageSize).Take(request.MatchPageSize + 1)
                     .Select(p => new ChildOnboardingDuplicateCandidate(p.Id, p.NameAr, p.NameEn, p.DateOfBirth, p.Gender)).ToArrayAsync(ct) : [];
             result.Add(new(Map(row, request.Admin), new(row.NameAr, row.NameEn, row.DateOfBirth, row.Gender, row.PhoneNumber, row.ContactNameAr, row.ContactPhone, row.ParentRole),
-                docs.Select(d => new FamilyRelationshipDocumentResponse(d.Id, d.Revision, d.DocumentType, d.FileName, d.ContentType, d.FileSize, d.CreatedAtUtc)).ToArray(),
+                evidenceByRequest[row.Id].ToArray(),
                 matches.Take(request.MatchPageSize).ToArray(), matches.Length > request.MatchPageSize, request.MatchPageNumber));
         }
         return Result<IReadOnlyList<ChildOnboardingReview>>.Ok(result);

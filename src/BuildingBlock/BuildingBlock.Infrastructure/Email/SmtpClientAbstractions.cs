@@ -9,8 +9,10 @@ namespace BuildingBlock.Infrastructure.Email
         ISmtpClient Create();
     }
 
-    internal interface ISmtpClient : IAsyncDisposable
+    internal interface ISmtpClient : IDisposable
     {
+        bool IsConnected { get; }
+
         int Timeout { get; set; }
 
         bool CheckCertificateRevocation { get; set; }
@@ -25,7 +27,6 @@ namespace BuildingBlock.Infrastructure.Email
 
         Task SendAsync(MimeMessage message, CancellationToken ct);
 
-        Task DisconnectAsync(bool quit, CancellationToken ct);
     }
 
     internal sealed class MailKitSmtpClientFactory : ISmtpClientFactory
@@ -41,6 +42,8 @@ namespace BuildingBlock.Infrastructure.Email
         {
             _client = client;
         }
+
+        public bool IsConnected => _client.IsConnected;
 
         public int Timeout
         {
@@ -67,13 +70,6 @@ namespace BuildingBlock.Infrastructure.Email
         public async Task SendAsync(MimeMessage message, CancellationToken ct)
             => _ = await _client.SendAsync(message, ct);
 
-        public Task DisconnectAsync(bool quit, CancellationToken ct)
-            => _client.DisconnectAsync(quit, ct);
-
-        public ValueTask DisposeAsync()
-        {
-            _client.Dispose();
-            return ValueTask.CompletedTask;
-        }
+        public void Dispose() => _client.Dispose();
     }
 }

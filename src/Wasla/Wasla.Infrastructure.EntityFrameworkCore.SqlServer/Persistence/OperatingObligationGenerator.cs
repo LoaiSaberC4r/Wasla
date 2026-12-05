@@ -25,14 +25,15 @@ internal sealed class OperatingObligationGenerator(WaslaDbContext db, ITicketQue
         Guid? after = null;
         while (true)
         {
-            var ids = await db.OperatingFinancialPlans.AsNoTracking().Where(p => (doctorId == null || p.DoctorId == doctorId) &&
+            var candidates = await db.OperatingFinancialPlans.AsNoTracking().Where(p => (doctorId == null || p.DoctorId == doctorId) &&
                 p.EffectiveFrom <= today && (after == null || p.Id.CompareTo(after.Value) > 0))
-                .OrderBy(p => p.Id).Select(p => p.Id).Take(100).ToArrayAsync(ct);
-            if (ids.Length == 0) break;
-            foreach (var id in ids)
+                .OrderBy(p => p.Id).Select(p => new { p.Id, p.DoctorId }).Take(100).ToArrayAsync(ct);
+            if (candidates.Length == 0) break;
+            foreach (var candidate in candidates)
             {
                 await using var transaction = await db.Database.BeginTransactionAsync(ct);
-                var doctor = await db.OperatingFinancialPlans.AsNoTracking().Where(p => p.Id == id).Select(p => p.DoctorId).SingleAsync(ct);
+                var id = candidate.Id;
+                var doctor = candidate.DoctorId;
                 await subscriptions.AcquireSubscriptionCapacityLockAsync(doctor, ct);
                 await coordination.AcquireIdempotencyAsync(Guid.Empty, "OperatingFinanceDoctor", doctor.ToString("N"), ct);
                 if (!await db.Doctors.AnyAsync(d => d.Id == doctor && d.ApprovalStatus == DoctorApprovalStatus.Approved &&
@@ -48,29 +49,33 @@ internal sealed class OperatingObligationGenerator(WaslaDbContext db, ITicketQue
                         .Select(a => a.DoctorPracticeId).ToArrayAsync(ct) : [];
                 var receptionActive = plan.Kind != OperatingPlanKind.Salary || await db.Receptions.AnyAsync(r => r.Id == plan.ReceptionId &&
                     r.OwnerDoctorId == doctor && db.ApplicationUsers.Any(u => u.Id == r.ApplicationUserId && u.IsActive), ct);
+                var assignedIds = assigned.ToHashSet();
+                var revisions = plan.Revisions.OrderByDescending(r => r.EffectiveFrom).ThenByDescending(r => r.RevisionNumber)
+                    .ToLookup(r => r.IsLifecycleChange);
+                var endedFrom = revisions[true].Where(r => r.Status == OperatingPlanStatus.Ended)
+                    .Select(r => (DateOnly?)r.EffectiveFrom).Min();
+                var currentMonth = new DateOnly(today.Year, today.Month, 1);
                 var added = 0;
-                for (var month = plan.FirstCoveredMonth; month <= new DateOnly(today.Year, today.Month, 1); month = month.AddMonths(1))
+                for (var month = plan.FirstCoveredMonth; month <= currentMonth; month = month.AddMonths(1))
                 {
                     if (added >= 24) break;
                     var key = month.ToString("yyyyMM", System.Globalization.CultureInfo.InvariantCulture);
                     if (generated.Contains(key)) continue;
-                    var terms = plan.Revisions.Where(r => !r.IsLifecycleChange && r.EffectiveFrom <=
-                        (plan.Kind == OperatingPlanKind.Salary ? month : OperatingFinancialPolicy.DueDate(month.Year, month.Month, r.DueDay)))
-                        .OrderByDescending(r => r.EffectiveFrom).ThenByDescending(r => r.RevisionNumber).FirstOrDefault();
+                    var terms = revisions[false].FirstOrDefault(r => r.EffectiveFrom <=
+                        (plan.Kind == OperatingPlanKind.Salary ? month : OperatingFinancialPolicy.DueDate(month.Year, month.Month, r.DueDay)));
                     if (terms is null) continue;
                     var due = OperatingFinancialPolicy.DueDate(month.Year, month.Month, terms.DueDay);
                     // Create the eligible current calendar occurrence before its due day, so Upcoming
                     // liabilities and the projected result are visible. No future calendar cycle is generated.
                     if (due < terms.EffectiveFrom || terms.EffectiveTo < due) continue;
-                    var lifecycle = plan.Revisions.Where(r => r.IsLifecycleChange && r.EffectiveFrom <= due)
-                        .OrderByDescending(r => r.EffectiveFrom).ThenByDescending(r => r.RevisionNumber).FirstOrDefault();
+                    var lifecycle = revisions[true].FirstOrDefault(r => r.EffectiveFrom <= due);
                     if (lifecycle is not null && lifecycle.Status != OperatingPlanStatus.Active) continue;
                     if (plan.Kind == OperatingPlanKind.Salary)
                     {
                         var endOfMonth = month.AddMonths(1).AddDays(-1);
                         if (!receptionActive || terms.EffectiveTo < endOfMonth ||
-                            plan.Revisions.Any(r => r.IsLifecycleChange && r.Status == OperatingPlanStatus.Ended && r.EffectiveFrom < endOfMonth) ||
-                            terms.Allocations.Any(a => !assigned.Contains(a.PracticeId))) continue;
+                            endedFrom < endOfMonth ||
+                            terms.Allocations.Any(a => !assignedIds.Contains(a.PracticeId))) continue;
                     }
                     else
                     {
@@ -96,10 +101,12 @@ internal sealed class OperatingObligationGenerator(WaslaDbContext db, ITicketQue
                         "Generated", "ScheduledGeneration", null, effectiveNow, created.Value.Revisions.Single().Id));
                     ++added;
                 }
-                await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct); total += added;
+                if (added > 0) await db.SaveChangesAsync(ct);
+                await transaction.CommitAsync(ct);
+                total += added;
                 db.ChangeTracker.Clear();
             }
-            after = ids[^1];
+            after = candidates[^1].Id;
         }
         return total;
     }

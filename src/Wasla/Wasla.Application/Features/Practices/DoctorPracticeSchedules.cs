@@ -530,24 +530,21 @@ internal sealed class CreateDoctorPracticeScheduleExceptionCommandHandler(
             return Result.Ok();
         }
 
-        var targetRecurring = await dataStore.ListDoctorPracticeSchedulePeriodsAsync(practiceId, cancellationToken);
-        var targetExceptions = (await dataStore.ListDoctorPracticeScheduleExceptionsAsync(
-                practiceId, cancellationToken))
+        var schedules = await dataStore.ListDoctorSchedulesForDateAsync(doctorId, candidate.Date, cancellationToken);
+        var periods = schedules.Periods.ToLookup(item => item.DoctorPracticeId);
+        var exceptions = schedules.Exceptions.ToLookup(item => item.DoctorPracticeId);
+        var targetExceptions = exceptions[practiceId]
             .Where(item => item.Id != excludingId)
             .Append(candidate)
             .ToArray();
         var targetEffective = DoctorPracticeAvailabilityCalculator.GetEffectiveWorkingPeriods(
-            candidate.Date, targetRecurring, targetExceptions);
+            candidate.Date, periods[practiceId], targetExceptions);
 
-        var practices = await dataStore.ListDoctorPracticesAsync(doctorId, cancellationToken);
-        foreach (var otherPractice in practices.Where(item => item.Practice.Id != practiceId))
+        var relevantPractices = periods.Select(group => group.Key).Union(exceptions.Select(group => group.Key));
+        foreach (var otherPracticeId in relevantPractices.Where(id => id != practiceId))
         {
-            var otherRecurring = await dataStore.ListDoctorPracticeSchedulePeriodsAsync(
-                otherPractice.Practice.Id, cancellationToken);
-            var otherExceptions = await dataStore.ListDoctorPracticeScheduleExceptionsAsync(
-                otherPractice.Practice.Id, cancellationToken);
             var otherEffective = DoctorPracticeAvailabilityCalculator.GetEffectiveWorkingPeriods(
-                candidate.Date, otherRecurring, otherExceptions);
+                candidate.Date, periods[otherPracticeId], exceptions[otherPracticeId]);
             if (targetEffective.Any(target => otherEffective.Any(other =>
                     target.StartTime < other.EndTime && other.StartTime < target.EndTime)))
             {

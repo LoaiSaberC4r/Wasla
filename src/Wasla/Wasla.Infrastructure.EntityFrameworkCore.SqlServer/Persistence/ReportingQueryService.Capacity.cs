@@ -17,15 +17,41 @@ internal sealed partial class ReportingQueryService
         decimal quota = 0, consumed = 0;
         decimal patientLimit = 0; var patientLimitMissing = false;
         var missing = 0; var days = 0; var forecast = false; var quotaMissing = false;
+        var snapshotsByPractice = snapshots.ToLookup(s => s.PracticeId);
+        var bookedByDay = source.Reservations.Where(r => r.DurationMinutes > 0 &&
+                !r.Events.Any(e => e.EventType == ReservationHistoryEventType.Cancelled && e.RecordedAtUtc < r.ScheduledStartUtc))
+            .ToLookup(r => (r.PracticeId, r.ScheduledBusinessDate));
+        var reservedQuota = source.Reservations.Where(r => r.Status is ReservationStatus.Active or ReservationStatus.ConvertedToTicket or ReservationStatus.NoShow)
+            .ToLookup(r => (r.PracticeId, r.SegmentId, r.ScheduledBusinessDate));
+        var walkInQuota = source.Tickets.Where(t => t.Source == TicketSource.WalkIn)
+            .ToLookup(t => (t.PracticeId, t.SegmentId, t.BusinessDate));
+        var ticketsByPractice = source.Tickets.ToLookup(t => t.PracticeId);
         foreach (var practiceId in scope.PracticeIds)
         {
-            List<(DateTime Start, DateTime End)> available = [], booked = [], serviced = [];
-            var history = snapshots.Where(s => s.PracticeId == practiceId).GroupBy(s => s.RecordedAtUtc)
+            List<(DateTime Start, DateTime End)> available = [], booked = [];
+            var history = snapshotsByPractice[practiceId].GroupBy(s => s.RecordedAtUtc)
                 .Select(g => g.MaxBy(s => s.RevisionNumber)!).OrderBy(s => s.RecordedAtUtc).ToArray();
             if (history.Length == 0) { missing += w.ToDate.DayNumber - w.FromDate.DayNumber + 1; days += w.ToDate.DayNumber - w.FromDate.DayNumber + 1; continue; }
             var policies = history.Select(s => JsonSerializer.Deserialize<PracticeReportingPolicy>(s.PolicyJson)
                 ?? throw new InvalidOperationException("Reporting policy snapshot is invalid.")).ToArray();
             var latest = policies[^1]; var today = OperationalKpiCalculator.LocalDate(w.AsOfUtc, latest.TimeZoneId);
+            var latestZone = TimeZoneInfo.FindSystemTimeZoneById(latest.TimeZoneId);
+            var schedules = new Dictionary<PracticeReportingPolicy, CapacitySchedule>();
+            var serviceIntervals = new List<(DateTime Start, DateTime End)>();
+            foreach (var ticket in ticketsByPractice[practiceId])
+            {
+                var starts = ticket.Events.Where(e => e.EventType == TicketHistoryEventType.InProgress)
+                    .Select(e => e.RecordedAtUtc).Order().ToArray();
+                if (starts.Length == 0) continue;
+                foreach (var completed in ticket.Events.Where(e => e.EventType == TicketHistoryEventType.Completed))
+                {
+                    var startIndex = Array.BinarySearch(starts, completed.RecordedAtUtc);
+                    // An exact match gives a zero-length interval, just as the original event selection did.
+                    if (startIndex < -1)
+                        serviceIntervals.Add((starts[~startIndex - 1], completed.RecordedAtUtc));
+                }
+            }
+            var dayPolicyIndex = 0;
             for (var dayNumber = w.FromDate.DayNumber; dayNumber <= w.ToDate.DayNumber; ++dayNumber)
             {
                 var date = DateOnly.FromDayNumber(dayNumber); ++days;
@@ -33,20 +59,36 @@ internal sealed partial class ReportingQueryService
                 if (date >= today) { sections.Add((latest, DateTime.MinValue, DateTime.MaxValue)); forecast = true; }
                 else
                 {
-                    var boundary = ReportingTimeScope.DateBoundaryUtc(date, TimeZoneInfo.FindSystemTimeZoneById(latest.TimeZoneId));
+                    var boundary = ReportingTimeScope.DateBoundaryUtc(date, latestZone);
                     if (history[0].RecordedAtUtc > boundary) { ++missing; continue; }
                     for (var i = 0; i < history.Length; ++i)
                         sections.Add((policies[i], history[i].RecordedAtUtc, i + 1 < history.Length ? history[i + 1].RecordedAtUtc : w.AsOfUtc));
                 }
+                var workingByPolicy = new Dictionary<PracticeReportingPolicy, IReadOnlyList<PracticeWorkingPeriod>>();
+                IReadOnlyList<PracticeWorkingPeriod> WorkingPeriods(PracticeReportingPolicy policy)
+                {
+                    if (!schedules.TryGetValue(policy, out var schedule))
+                    {
+                        var periods = policy.Periods.Select(p => DoctorPracticeSchedulePeriod.Create(p.Id, policy.PracticeId,
+                            p.DayOfWeek, p.StartTime, p.EndTime, p.SlotDurationMinutes, policy.OwnerUserId).Value).ToLookup(p => p.DayOfWeek);
+                        var exceptions = policy.Exceptions.Select(e => DoctorPracticeScheduleException.Create(e.Id, policy.PracticeId,
+                            e.Date, e.Type, e.StartTime, e.EndTime, e.SlotDurationMinutes, policy.OwnerUserId).Value).ToLookup(e => e.Date);
+                        schedule = new(periods, exceptions, TimeZoneInfo.FindSystemTimeZoneById(policy.TimeZoneId));
+                        schedules.Add(policy, schedule);
+                    }
+                    if (!workingByPolicy.TryGetValue(policy, out var working))
+                    {
+                        working = DoctorPracticeAvailabilityCalculator.GetEffectiveWorkingPeriods(date,
+                            schedule.Periods[date.DayOfWeek], schedule.Exceptions[date]);
+                        workingByPolicy.Add(policy, working);
+                    }
+                    return working;
+                }
                 foreach (var section in sections.Where(s => s.Policy.IsActive))
                 {
                     var policy = section.Policy;
-                    var periods = policy.Periods.Select(p => DoctorPracticeSchedulePeriod.Create(p.Id, policy.PracticeId,
-                        p.DayOfWeek, p.StartTime, p.EndTime, p.SlotDurationMinutes, policy.OwnerUserId).Value).ToArray();
-                    var exceptions = policy.Exceptions.Select(e => DoctorPracticeScheduleException.Create(e.Id, policy.PracticeId,
-                        e.Date, e.Type, e.StartTime, e.EndTime, e.SlotDurationMinutes, policy.OwnerUserId).Value).ToArray();
-                    var working = DoctorPracticeAvailabilityCalculator.GetEffectiveWorkingPeriods(date, periods, exceptions);
-                    var zone = TimeZoneInfo.FindSystemTimeZoneById(policy.TimeZoneId);
+                    var working = WorkingPeriods(policy);
+                    var zone = schedules[policy].Zone;
                     foreach (var period in working)
                     {
                         var localStart = date.ToDateTime(period.StartTime); var localEnd = date.ToDateTime(period.EndTime);
@@ -55,53 +97,40 @@ internal sealed partial class ReportingQueryService
                         start = start < section.From ? section.From : start; end = end > section.Before ? section.Before : end;
                         if (end <= start) continue;
                         available.Add((start, end));
-                        foreach (var reservation in source.Reservations.Where(r => r.PracticeId == practiceId && r.ScheduledBusinessDate == date &&
-                            r.DurationMinutes > 0 && !r.Events.Any(e => e.EventType == ReservationHistoryEventType.Cancelled && e.RecordedAtUtc < r.ScheduledStartUtc)))
+                        foreach (var reservation in bookedByDay[(practiceId, date)])
                             AddIntersection(booked, reservation.ScheduledStartUtc, reservation.ScheduledStartUtc.AddMinutes(reservation.DurationMinutes), start, end);
-                        foreach (var ticket in source.Tickets.Where(t => t.PracticeId == practiceId))
-                        foreach (var completed in ticket.Events.Where(e => e.EventType == TicketHistoryEventType.Completed))
-                        {
-                            var began = ticket.Events.Where(e => e.EventType == TicketHistoryEventType.InProgress && e.RecordedAtUtc <= completed.RecordedAtUtc)
-                                .OrderBy(e => e.RecordedAtUtc).LastOrDefault();
-                            if (began != null) AddIntersection(serviced, began.RecordedAtUtc, completed.RecordedAtUtc, start, end);
-                        }
                     }
                 }
                 // Quota is a daily policy. Intraday quota changes have no trustworthy consumption
                 // snapshot and remain explicitly unmeasured rather than being inferred.
-                var dayPolicy = date >= today ? latest : policies[Array.FindLastIndex(history, s => s.RecordedAtUtc <=
-                    ReportingTimeScope.DateBoundaryUtc(date, TimeZoneInfo.FindSystemTimeZoneById(latest.TimeZoneId)))];
+                var dayPolicy = latest;
                 if (date < today)
                 {
-                    var dayStart = ReportingTimeScope.DateBoundaryUtc(date, TimeZoneInfo.FindSystemTimeZoneById(latest.TimeZoneId));
-                    var dayEnd = ReportingTimeScope.DateBoundaryUtc(date.AddDays(1), TimeZoneInfo.FindSystemTimeZoneById(latest.TimeZoneId));
-                    if (history.Any(s => s.RecordedAtUtc > dayStart && s.RecordedAtUtc < dayEnd)) quotaMissing = true;
+                    var dayStart = ReportingTimeScope.DateBoundaryUtc(date, latestZone);
+                    var dayEnd = ReportingTimeScope.DateBoundaryUtc(date.AddDays(1), latestZone);
+                    while (dayPolicyIndex + 1 < history.Length && history[dayPolicyIndex + 1].RecordedAtUtc <= dayStart)
+                        dayPolicyIndex++;
+                    dayPolicy = policies[dayPolicyIndex];
+                    if (dayPolicyIndex + 1 < history.Length && history[dayPolicyIndex + 1].RecordedAtUtc < dayEnd)
+                        quotaMissing = true;
                 }
-                if (dayPolicy.IsActive)
+                if (dayPolicy.IsActive && WorkingPeriods(dayPolicy).Count > 0)
                 {
-                    var periods = dayPolicy.Periods.Select(p => DoctorPracticeSchedulePeriod.Create(p.Id, dayPolicy.PracticeId,
-                        p.DayOfWeek, p.StartTime, p.EndTime, p.SlotDurationMinutes, dayPolicy.OwnerUserId).Value).ToArray();
-                    var exceptions = dayPolicy.Exceptions.Select(e => DoctorPracticeScheduleException.Create(e.Id, dayPolicy.PracticeId,
-                        e.Date, e.Type, e.StartTime, e.EndTime, e.SlotDurationMinutes, dayPolicy.OwnerUserId).Value).ToArray();
-                    if (DoctorPracticeAvailabilityCalculator.GetEffectiveWorkingPeriods(date, periods, exceptions).Count > 0)
-                    {
-                        if (dayPolicy.MaximumDailyPatients is { } limit) patientLimit += limit;
-                        else patientLimitMissing = true;
-                    }
+                    if (dayPolicy.MaximumDailyPatients is { } limit) patientLimit += limit;
+                    else patientLimitMissing = true;
                 }
                 if (dayPolicy.IsActive)
                 foreach (var segment in dayPolicy.Segments.Where(s => s.IsActive && s.ReservedDailyQuota != null &&
                     (filter.SegmentId == null || s.Id == filter.SegmentId)))
                 {
                     quota += segment.ReservedDailyQuota!.Value;
-                    consumed += source.Reservations.Count(r => r.PracticeId == practiceId && r.SegmentId == segment.Id && r.ScheduledBusinessDate == date &&
-                        r.Status is ReservationStatus.Active or ReservationStatus.ConvertedToTicket or ReservationStatus.NoShow);
-                    consumed += source.Tickets.Count(t => t.PracticeId == practiceId && t.SegmentId == segment.Id && t.BusinessDate == date && t.Source == TicketSource.WalkIn);
+                    consumed += reservedQuota[(practiceId, segment.Id, date)].Count();
+                    consumed += walkInQuota[(practiceId, segment.Id, date)].Count();
                 }
             }
             availableMinutes += ReportingTimeScope.UnionMinutes(available);
             bookedMinutes += ReportingTimeScope.UnionMinutes(booked);
-            serviceMinutes += ReportingTimeScope.UnionMinutes(serviced);
+            serviceMinutes += ServiceMinutes(available, serviceIntervals);
         }
         if (missing > 0) return new[] { calculator.Missing("CapacityMinutes", ReportDataStatus.NotMeasured, "Report.HistoricalCapacityNotRecorded"),
             calculator.Missing("UnusedCapacityMinutes", ReportDataStatus.NotMeasured, "Report.HistoricalCapacityNotRecorded"),
@@ -120,6 +149,31 @@ internal sealed partial class ReportingQueryService
                 : calculator.Ratio("SegmentQuotaUtilization", consumed, quota) };
         return result.Select(m => m with { EligibleSampleCount = days, WarningCode = forecast && m.Value != null ? "Report.CurrentCapacityForecastAsOfSnapshot" : m.WarningCode }).ToArray();
     }
+    private sealed record CapacitySchedule(
+        ILookup<DayOfWeek, DoctorPracticeSchedulePeriod> Periods,
+        ILookup<DateOnly, DoctorPracticeScheduleException> Exceptions,
+        TimeZoneInfo Zone);
+
+    private static decimal ServiceMinutes(List<(DateTime Start, DateTime End)> available,
+        List<(DateTime Start, DateTime End)> services)
+    {
+        var windows = available.OrderBy(i => i.Start).ToArray();
+        var visits = services.OrderBy(i => i.Start).ToArray();
+        var intersections = new List<(DateTime Start, DateTime End)>();
+        var windowIndex = 0;
+        var visitIndex = 0;
+        while (windowIndex < windows.Length && visitIndex < visits.Length)
+        {
+            var window = windows[windowIndex];
+            var visit = visits[visitIndex];
+            AddIntersection(intersections, visit.Start, visit.End, window.Start, window.End);
+            // Later intervals start no earlier, so this pair covers every overlap for the earlier end.
+            if (window.End <= visit.End) windowIndex++;
+            else visitIndex++;
+        }
+        return ReportingTimeScope.UnionMinutes(intersections);
+    }
+
     private static void AddIntersection(List<(DateTime Start, DateTime End)> target, DateTime start, DateTime end, DateTime availableStart, DateTime availableEnd)
     {
         var left = start < availableStart ? availableStart : start;

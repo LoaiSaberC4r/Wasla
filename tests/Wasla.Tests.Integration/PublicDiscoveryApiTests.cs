@@ -228,7 +228,9 @@ public sealed class PublicDiscoveryApiTests
 
         Assert.Equal(candidateCount, payload.GetProperty("totalCount").GetInt64());
         Assert.Equal(pageSize, payload.GetProperty("items").GetArrayLength());
-        Assert.Equal(13, factory.ExecutedSelectCount);
+        Assert.Equal(12, factory.ExecutedSelectCount);
+        Assert.DoesNotContain(factory.ExecutedSql, sql =>
+            sql.Contains("DoctorQualifications", StringComparison.OrdinalIgnoreCase));
         var hydratedPracticeCount = payload.GetProperty("items").EnumerateArray()
             .Sum(item => item.GetProperty("practices").GetArrayLength());
         Assert.Equal(hydratedPracticeCount, factory.LastOccupancyPracticeIds.Count);

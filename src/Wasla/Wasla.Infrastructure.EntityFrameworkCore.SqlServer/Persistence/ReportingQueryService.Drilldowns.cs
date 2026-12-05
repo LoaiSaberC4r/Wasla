@@ -51,15 +51,18 @@ internal sealed partial class ReportingQueryService
         "WaitToFirstCall", "WaitToServiceStart", "CallToStart", "ServiceDuration", "CallAttempts", "Recalls", "OperationalExceptions", "FollowUpActivity", "ReceptionActivity"];
     private async Task<ReportRecord[]> OperationalDrilldownAsync(ReportScope scope, string metric, OperationalSources source, ReportFilter filter, ReportingWindow w, CancellationToken ct)
     {
-        var original = (await RecordsAsync(scope, "overview", source, filter, w with { FromDate = DateOnly.MinValue, ToDate = DateOnly.MaxValue }, ct))
-            .ToDictionary(r => (r.ResourceType, r.Id));
-        List<ReportRecord> rows = [];
-        if (metric == "ReceptionActivity") return await ReceptionActivityRowsAsync(scope, source, original, w, ct);
         if (metric is "CapacityMinutes" or "UnusedCapacityMinutes" or "MaximumDailyPatientCapacity" or "BookedUtilization" or "ActualServiceUtilization" or "SegmentQuotaUtilization")
             return await CapacityDrilldownAsync(scope, source, filter, w, metric, ct);
         if (metric == "ClinicalWorkflowCompleted") return await ClinicalDrilldownAsync(scope, w, ct);
+        var original = (scope.Actor == ReportActor.SuperAdmin
+                ? await PlatformRecordsAsync(scope, "overview", w with { FromDate = DateOnly.MinValue, ToDate = DateOnly.MaxValue }, ct)
+                : (await OperationalDetailsAsync(scope, "overview", source, filter,
+                    w with { FromDate = DateOnly.MinValue, ToDate = DateOnly.MaxValue }, int.MaxValue, ct)).Items)
+            .ToDictionary(r => (r.ResourceType, r.Id));
+        if (metric == "ReceptionActivity") return await ReceptionActivityRowsAsync(scope, source, original, w, ct);
         if (metric is "UniqueDoctorPatients" or "NewToDoctorPatients" or "ReturningDoctorPatients" or "PatientRetention90d")
             return await PatientDrilldownAsync(scope, source, original, w, metric, ct);
+        List<ReportRecord> rows = [];
         void Reservation(ReservationReportingFact r, DateOnly basis, decimal? value, decimal? denominator = null,
             ReservationReportingEvent? e = null, string? excluded = null)
         {

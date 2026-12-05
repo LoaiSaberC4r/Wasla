@@ -16,7 +16,7 @@ public sealed class Phase4EmailTests
     public async Task Mailkit_sender_uses_configured_sender_and_all_recipient_groups()
     {
         var fakeClient = new FakeSmtpClient();
-        var sender = CreateSender(fakeClient);
+        using var sender = CreateSender(fakeClient);
 
         await sender.SendAsync(new EmailMessage
         {
@@ -56,7 +56,7 @@ public sealed class Phase4EmailTests
     [InlineData("not-an-email")]
     public async Task Invalid_recipients_are_rejected(string recipient)
     {
-        var sender = CreateSender(new FakeSmtpClient());
+        using var sender = CreateSender(new FakeSmtpClient());
 
         var exception = await Assert.ThrowsAsync<EmailServiceException>(() =>
             sender.SendAsync(new EmailMessage
@@ -72,7 +72,7 @@ public sealed class Phase4EmailTests
     [Fact]
     public async Task Attachment_limits_and_unsafe_names_are_rejected()
     {
-        var sender = CreateSender(new FakeSmtpClient(), options =>
+        using var sender = CreateSender(new FakeSmtpClient(), options =>
         {
             options.MaxAttachmentBytes = 4;
             options.MaxTotalAttachmentBytes = 8;
@@ -108,7 +108,7 @@ public sealed class Phase4EmailTests
     {
         var stream = new TrackingStream(new byte[] { 1, 2, 3 });
         var fakeClient = new FakeSmtpClient();
-        var sender = CreateSender(fakeClient);
+        using var sender = CreateSender(fakeClient);
 
         await sender.SendAsync(new EmailMessage
         {
@@ -127,7 +127,7 @@ public sealed class Phase4EmailTests
     [Fact]
     public async Task Connection_failure_maps_to_safe_infrastructure_error()
     {
-        var sender = CreateSender(new FakeSmtpClient { ThrowOnConnect = true });
+        using var sender = CreateSender(new FakeSmtpClient { ThrowOnConnect = true });
 
         var exception = await Assert.ThrowsAsync<EmailServiceException>(() =>
             sender.SendAsync(new EmailMessage
@@ -138,6 +138,34 @@ public sealed class Phase4EmailTests
             }, TestContext.Current.CancellationToken));
 
         Assert.Equal(ExternalServiceErrorCodes.Email.ConnectionFailed, exception.Error.Code);
+    }
+
+    [Fact]
+    public async Task Scoped_sender_reuses_connection_and_reconnects_only_for_the_next_message_after_a_failure()
+    {
+        var client = new FakeSmtpClient();
+        var ct = TestContext.Current.CancellationToken;
+        var message = new EmailMessage { To = ["to@example.com"], Subject = "Batch", TextBody = "Synthetic" };
+
+        using (var sender = CreateSender(client))
+        {
+            await Task.WhenAll(sender.SendAsync(message, ct), sender.SendAsync(message, ct));
+            Assert.Equal(1, client.ConnectionCount);
+            Assert.Equal(2, client.SendAttempts);
+
+            client.FailSend = true;
+            await Assert.ThrowsAsync<EmailServiceException>(() => sender.SendAsync(message, ct));
+            Assert.Equal(1, client.ConnectionCount);
+            Assert.Equal(3, client.SendAttempts);
+            Assert.Equal(1, client.DisposalCount);
+
+            client.FailSend = false;
+            await sender.SendAsync(message, ct);
+            Assert.Equal(2, client.ConnectionCount);
+            Assert.Equal(4, client.SendAttempts);
+        }
+
+        Assert.Equal(2, client.DisposalCount);
     }
 
     private static MailKitEmailSender CreateSender(
@@ -185,6 +213,11 @@ public sealed class Phase4EmailTests
         public bool Authenticated { get; private set; }
 
         public bool ThrowOnConnect { get; init; }
+        public bool IsConnected { get; private set; }
+        public bool FailSend { get; set; }
+        public int ConnectionCount { get; private set; }
+        public int SendAttempts { get; private set; }
+        public int DisposalCount { get; private set; }
 
         public SecureSocketOptions SecureSocketOptions { get; private set; }
 
@@ -198,6 +231,8 @@ public sealed class Phase4EmailTests
             }
 
             Connected = true;
+            IsConnected = true;
+            ConnectionCount++;
             SecureSocketOptions = secureSocketOptions;
             return Task.CompletedTask;
         }
@@ -210,15 +245,17 @@ public sealed class Phase4EmailTests
 
         public Task SendAsync(MimeMessage message, CancellationToken ct)
         {
+            SendAttempts++;
+            if (FailSend) throw new IOException("Synthetic connection failure");
             SentMessage = message;
             return Task.CompletedTask;
         }
 
-        public Task DisconnectAsync(bool quit, CancellationToken ct)
-            => Task.CompletedTask;
-
-        public ValueTask DisposeAsync()
-            => ValueTask.CompletedTask;
+        public void Dispose()
+        {
+            IsConnected = false;
+            DisposalCount++;
+        }
     }
 
     private sealed class TrackingStream : MemoryStream

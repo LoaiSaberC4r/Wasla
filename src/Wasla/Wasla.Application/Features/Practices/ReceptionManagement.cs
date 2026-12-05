@@ -155,12 +155,7 @@ internal sealed class ListDoctorReceptionsQueryHandler(IWaslaDataStore dataStore
         }
 
         var records = await dataStore.ListDoctorReceptionsAsync(doctor.Value.Doctor.Id, cancellationToken);
-        var responses = new List<ReceptionResponse>(records.Count);
-        foreach (var record in records)
-        {
-            responses.Add(await ReceptionMapper.MapAsync(dataStore, record, cancellationToken));
-        }
-
+        var responses = await ReceptionMapper.MapManyAsync(dataStore, records, cancellationToken);
         return Result<IReadOnlyList<ReceptionResponse>>.Ok(responses);
     }
 }
@@ -502,23 +497,21 @@ internal sealed class ListMyReceptionPracticesQueryHandler(IWaslaDataStore dataS
         var assignments = (await dataStore.ListReceptionAssignmentsAsync(reception.Id, cancellationToken))
             .Where(item => item.IsActive)
             .ToArray();
+        var practices = await dataStore.ReadDoctorPracticesAsync(assignments.Select(a => a.DoctorPracticeId).ToArray(), cancellationToken);
+        var permissions = await dataStore.ReadReceptionAssignmentPermissionsAsync(assignments.Select(a => a.Id).ToArray(), cancellationToken);
         var result = new List<ReceptionPracticeContextResponse>(assignments.Length);
         foreach (var assignment in assignments)
         {
-            var practice = await dataStore.GetDoctorPracticeAsync(assignment.DoctorPracticeId, cancellationToken);
-            if (practice is null)
+            if (!practices.TryGetValue(assignment.DoctorPracticeId, out var practice))
             {
                 continue;
             }
 
-            var links = await dataStore.ListReceptionAssignmentPermissionsAsync(assignment.Id, cancellationToken);
-            var permissions = await dataStore.ListPermissionsByIdsAsync(
-                links.Select(item => item.PermissionId).ToArray(), cancellationToken);
             result.Add(new ReceptionPracticeContextResponse(
-                practice.Practice.Id,
-                practice.Practice.NameAr,
-                practice.Practice.NameEn,
-                permissions.Select(item => item.Name).Order(StringComparer.Ordinal).ToArray()));
+                practice.Id,
+                practice.NameAr,
+                practice.NameEn,
+                permissions[assignment.Id].Select(item => item.Name).Order(StringComparer.Ordinal).ToArray()));
         }
 
         return Result<IReadOnlyList<ReceptionPracticeContextResponse>>.Ok(result);
@@ -655,18 +648,15 @@ internal static class ReceptionMapper
         IWaslaDataStore dataStore,
         ReceptionViewRecord record,
         CancellationToken cancellationToken)
-    {
-        var assignments = await dataStore.ListReceptionAssignmentsAsync(record.Reception.Id, cancellationToken);
-        var mapped = new List<ReceptionAssignmentResponse>(assignments.Count);
-        foreach (var assignment in assignments)
-        {
-            var links = await dataStore.ListReceptionAssignmentPermissionsAsync(assignment.Id, cancellationToken);
-            var permissions = await dataStore.ListPermissionsByIdsAsync(
-                links.Select(item => item.PermissionId).ToArray(), cancellationToken);
-            mapped.Add(Map(assignment, permissions));
-        }
+        => (await MapManyAsync(dataStore, [record], cancellationToken))[0];
 
-        return new ReceptionResponse(
+    public static async Task<IReadOnlyList<ReceptionResponse>> MapManyAsync(IWaslaDataStore dataStore,
+        IReadOnlyList<ReceptionViewRecord> records, CancellationToken cancellationToken)
+    {
+        var assignments = await dataStore.ListReceptionAssignmentsAsync(records.Select(r => r.Reception.Id).ToArray(), cancellationToken);
+        var permissions = await dataStore.ReadReceptionAssignmentPermissionsAsync(
+            assignments.SelectMany(group => group).Select(a => a.Id).ToArray(), cancellationToken);
+        return records.Select(record => new ReceptionResponse(
             record.Reception.Id,
             record.Reception.ApplicationUserId,
             record.Reception.NameAr,
@@ -674,13 +664,13 @@ internal static class ReceptionMapper
             record.User.UserName,
             record.User.Email!,
             record.User.PhoneNumber,
-            mapped,
-            RowVersionCodec.Encode(record.Reception.RowVersion), record.User.IsActive);
+            assignments[record.Reception.Id].Select(a => Map(a, permissions[a.Id])).ToArray(),
+            RowVersionCodec.Encode(record.Reception.RowVersion), record.User.IsActive)).ToArray();
     }
 
     public static ReceptionAssignmentResponse Map(
         ReceptionPracticeAssignment assignment,
-        IReadOnlyList<Permission> permissions)
+        IEnumerable<Permission> permissions)
         => new(
             assignment.Id,
             assignment.DoctorPracticeId,

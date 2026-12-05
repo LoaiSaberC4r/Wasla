@@ -60,10 +60,28 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
         Guid applicationUserId,
         CancellationToken cancellationToken)
     {
-        var user = await dbContext.ApplicationUsers
-            .AsNoTracking()
-            .SingleOrDefaultAsync(item => item.Id == applicationUserId, cancellationToken);
-        if (user is null)
+        var identity = await (
+            from user in dbContext.ApplicationUsers.AsNoTracking()
+            where user.Id == applicationUserId
+            join doctor in dbContext.Doctors.AsNoTracking() on user.Id equals doctor.ApplicationUserId into doctors
+            from doctor in doctors.DefaultIfEmpty()
+            join patient in dbContext.PatientAccountLinks.AsNoTracking() on user.Id equals patient.ApplicationUserId into patients
+            from patient in patients.DefaultIfEmpty()
+            join reception in dbContext.Receptions.AsNoTracking() on user.Id equals reception.ApplicationUserId into receptions
+            from reception in receptions.DefaultIfEmpty()
+            join admin in dbContext.SuperAdmins.AsNoTracking() on user.Id equals admin.ApplicationUserId into admins
+            from admin in admins.DefaultIfEmpty()
+            select new
+            {
+                User = user,
+                DoctorId = (Guid?)doctor.Id,
+                DoctorApprovalStatus = (DoctorApprovalStatus?)doctor.ApprovalStatus,
+                PatientId = (Guid?)patient.PatientId,
+                ReceptionId = (Guid?)reception.Id,
+                SuperAdminId = (Guid?)admin.Id,
+                IsRoot = (bool?)admin.IsRootSuperAdmin
+            }).SingleOrDefaultAsync(cancellationToken);
+        if (identity is null)
         {
             return null;
         }
@@ -85,33 +103,16 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
             .Distinct()
             .OrderBy(name => name)
             .ToListAsync(cancellationToken);
-        var doctor = await dbContext.Doctors.AsNoTracking()
-            .Where(item => item.ApplicationUserId == applicationUserId)
-            .Select(item => new { item.Id, item.ApprovalStatus })
-            .SingleOrDefaultAsync(cancellationToken);
-        var patientId = await dbContext.PatientAccountLinks.AsNoTracking()
-            .Where(item => item.ApplicationUserId == applicationUserId)
-            .Select(item => (Guid?)item.PatientId)
-            .SingleOrDefaultAsync(cancellationToken);
-        var receptionId = await dbContext.Receptions.AsNoTracking()
-            .Where(item => item.ApplicationUserId == applicationUserId)
-            .Select(item => (Guid?)item.Id)
-            .SingleOrDefaultAsync(cancellationToken);
-        var superAdmin = await dbContext.SuperAdmins.AsNoTracking()
-            .Where(item => item.ApplicationUserId == applicationUserId)
-            .Select(item => new { item.Id, item.IsRootSuperAdmin })
-            .SingleOrDefaultAsync(cancellationToken);
-
         return new UserAccessSnapshot(
-            user,
+            identity.User,
             roles,
             permissions,
-            doctor?.Id,
-            doctor?.ApprovalStatus,
-            patientId,
-            receptionId,
-            superAdmin?.Id,
-            superAdmin?.IsRootSuperAdmin == true);
+            identity.DoctorId,
+            identity.DoctorApprovalStatus,
+            identity.PatientId,
+            identity.ReceptionId,
+            identity.SuperAdminId,
+            identity.IsRoot == true);
     }
 
     public Task<Doctor?> FindDoctorByIdAsync(Guid doctorId, CancellationToken cancellationToken)
@@ -360,13 +361,14 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
         if (!string.IsNullOrWhiteSpace(search))
         {
             var phoneForms = PhoneNumberPolicy.EgyptianRepresentations(search);
+            var matchNormalizedPhone = phoneForms.Length != 0;
             query = query.Where(doctor =>
                 doctor.NameAr.Contains(search) ||
                 doctor.NameEn != null && doctor.NameEn.Contains(search) ||
                 doctor.ApplicationUser.UserName.Contains(search) ||
                 doctor.ApplicationUser.Email != null && doctor.ApplicationUser.Email.Contains(search) ||
                 doctor.ApplicationUser.PhoneNumber != null && (doctor.ApplicationUser.PhoneNumber.Contains(search) ||
-                    phoneForms.Contains(doctor.ApplicationUser.PhoneNumber.Replace(" ", "").Replace(".", "").Replace("-", "").Replace("(", "").Replace(")", ""))));
+                    matchNormalizedPhone && phoneForms.Contains(doctor.ApplicationUser.PhoneNumber.Replace(" ", "").Replace(".", "").Replace("-", "").Replace("(", "").Replace(")", ""))));
         }
 
         var total = await query.LongCountAsync(cancellationToken);
@@ -775,6 +777,20 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
     public Task<DoctorPractice?> FindDoctorPracticeAsync(Guid practiceId, CancellationToken cancellationToken)
         => dbContext.DoctorPractices.SingleOrDefaultAsync(item => item.Id == practiceId, cancellationToken);
 
+    public async Task<IReadOnlyDictionary<Guid, DoctorPractice>> ReadDoctorPracticesAsync(
+        IReadOnlyCollection<Guid> practiceIds, CancellationToken cancellationToken)
+    {
+        var practices = new Dictionary<Guid, DoctorPractice>();
+        foreach (var batch in practiceIds.Distinct().Chunk(200))
+        {
+            var rows = await dbContext.DoctorPractices.AsNoTracking().Where(p => batch.Contains(p.Id))
+                .ToArrayAsync(cancellationToken);
+            foreach (var practice in rows)
+                practices.Add(practice.Id, practice);
+        }
+        return practices;
+    }
+
     public Task<DoctorPracticeViewRecord?> GetDoctorPracticeAsync(
         Guid practiceId,
         CancellationToken cancellationToken)
@@ -804,6 +820,17 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
             item => item.DoctorPracticeId == practiceId,
             cancellationToken);
 
+    public async Task<IReadOnlySet<Guid>> ReadPracticeLogoIdsAsync(
+        IReadOnlyCollection<Guid> practiceIds, CancellationToken cancellationToken)
+    {
+        var ids = new HashSet<Guid>();
+        foreach (var batch in practiceIds.Distinct().Chunk(200))
+            ids.UnionWith(await dbContext.DoctorPracticeBrandings.AsNoTracking()
+                .Where(item => batch.Contains(item.DoctorPracticeId) && item.LogoMediaKey != null)
+                .Select(item => item.DoctorPracticeId).ToArrayAsync(cancellationToken));
+        return ids;
+    }
+
     public async Task<IReadOnlyList<DoctorPracticeSchedulePeriod>> ListDoctorPracticeSchedulePeriodsAsync(
         Guid practiceId,
         CancellationToken cancellationToken)
@@ -817,6 +844,20 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
         Guid periodId,
         CancellationToken cancellationToken)
         => dbContext.DoctorPracticeSchedulePeriods.SingleOrDefaultAsync(item => item.Id == periodId, cancellationToken);
+
+    public async Task<(IReadOnlyList<DoctorPracticeSchedulePeriod> Periods, IReadOnlyList<DoctorPracticeScheduleException> Exceptions)>
+        ListDoctorSchedulesForDateAsync(Guid doctorId, DateOnly businessDate, CancellationToken cancellationToken)
+    {
+        var practices = dbContext.DoctorPractices.Where(item => item.DoctorId == doctorId).Select(item => item.Id);
+        var weekday = businessDate.DayOfWeek;
+        var periods = await dbContext.DoctorPracticeSchedulePeriods.AsNoTracking()
+            .Where(item => practices.Contains(item.DoctorPracticeId) && item.DayOfWeek == weekday)
+            .OrderBy(item => item.StartTime).ToArrayAsync(cancellationToken);
+        var exceptions = await dbContext.DoctorPracticeScheduleExceptions.AsNoTracking()
+            .Where(item => practices.Contains(item.DoctorPracticeId) && item.Date == businessDate)
+            .OrderBy(item => item.StartTime).ToArrayAsync(cancellationToken);
+        return (periods, exceptions);
+    }
 
     public Task<bool> HasDoctorScheduleOverlapAsync(
         Guid doctorId,
@@ -954,6 +995,17 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
             .OrderBy(item => item.CreatedOnUtc)
             .ToListAsync(cancellationToken);
 
+    public async Task<ILookup<Guid, ReceptionPracticeAssignment>> ListReceptionAssignmentsAsync(
+        IReadOnlyCollection<Guid> receptionIds, CancellationToken cancellationToken)
+    {
+        var assignments = new List<ReceptionPracticeAssignment>();
+        foreach (var batch in receptionIds.Distinct().Chunk(200))
+            assignments.AddRange(await dbContext.ReceptionPracticeAssignments.AsNoTracking()
+                .Where(item => batch.Contains(item.ReceptionId))
+                .OrderBy(item => item.CreatedOnUtc).ThenBy(item => item.Id).ToArrayAsync(cancellationToken));
+        return assignments.ToLookup(item => item.ReceptionId);
+    }
+
     public Task<ReceptionPracticeAssignment?> FindReceptionAssignmentAsync(
         Guid assignmentId,
         CancellationToken cancellationToken)
@@ -976,6 +1028,21 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
             .Where(item => item.AssignmentId == assignmentId)
             .OrderBy(item => item.PermissionId)
             .ToListAsync(cancellationToken);
+
+    public async Task<ILookup<Guid, Permission>> ReadReceptionAssignmentPermissionsAsync(
+        IReadOnlyCollection<Guid> assignmentIds, CancellationToken cancellationToken)
+    {
+        var permissions = new List<(Guid AssignmentId, Permission Permission)>();
+        foreach (var batch in assignmentIds.Distinct().Chunk(200))
+        {
+            var rows = await (from link in dbContext.ReceptionPracticeAssignmentPermissions.AsNoTracking()
+                join permission in dbContext.Permissions.AsNoTracking() on link.PermissionId equals permission.Id
+                where batch.Contains(link.AssignmentId)
+                select new { link.AssignmentId, Permission = permission }).ToArrayAsync(cancellationToken);
+            permissions.AddRange(rows.Select(row => (row.AssignmentId, row.Permission)));
+        }
+        return permissions.ToLookup(row => row.AssignmentId, row => row.Permission);
+    }
 
     public async Task ReplaceReceptionAssignmentPermissionsAsync(
         Guid assignmentId,
@@ -1211,38 +1278,37 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
             cancellationToken);
         var dayQuery = consuming.Where(item =>
             item.DoctorPracticeId == practiceId && item.BusinessDate == businessDate);
-        var consumedDailyCapacity = await dayQuery.CountAsync(cancellationToken);
         var segmentCounts = await dayQuery
             .GroupBy(item => item.SegmentId)
             .Select(group => new { SegmentId = group.Key, Count = group.Count() })
             .ToDictionaryAsync(item => item.SegmentId, item => item.Count, cancellationToken);
 
-        var active = dbContext.Reservations.AsNoTracking().Where(item =>
-            item.Id != excluding && item.Status == ReservationStatus.Active && item.PatientId == patientId);
-        var practiceDateConflict = await active.AnyAsync(item =>
-            item.DoctorPracticeId == practiceId && item.BusinessDate == businessDate,
-            cancellationToken);
-        var overlap = await active.AnyAsync(item =>
-            item.ScheduledStartUtc < scheduledEndUtc &&
-            scheduledStartUtc < item.ScheduledStartUtc.AddMinutes(item.SlotDurationMinutesSnapshot),
-            cancellationToken);
-        var futureConsultation = await active.AnyAsync(item =>
-            item.DoctorId == doctorId &&
-            item.VisitTypeCodeSnapshot == DoctorPracticeVisitTypeCode.NewConsultation.ToString() &&
-            item.ScheduledStartUtc > utcNow,
-            cancellationToken);
-        var sameDayNoShow = await dbContext.Reservations.AsNoTracking().AnyAsync(item =>
-            item.Id != excluding && item.PatientId == patientId && item.DoctorPracticeId == practiceId &&
-            item.BusinessDate == businessDate && item.Status == ReservationStatus.NoShow,
-            cancellationToken);
+        var consultationCode = DoctorPracticeVisitTypeCode.NewConsultation.ToString();
+        var conflicts = await dbContext.Reservations.AsNoTracking()
+            .Where(item => item.Id != excluding && item.PatientId == patientId &&
+                (item.Status == ReservationStatus.Active ||
+                 item.Status == ReservationStatus.NoShow && item.DoctorPracticeId == practiceId && item.BusinessDate == businessDate))
+            .GroupBy(_ => 1)
+            .Select(group => new
+            {
+                PracticeDate = group.Max(item => item.Status == ReservationStatus.Active &&
+                    item.DoctorPracticeId == practiceId && item.BusinessDate == businessDate ? 1 : 0),
+                Overlap = group.Max(item => item.Status == ReservationStatus.Active &&
+                    item.ScheduledStartUtc < scheduledEndUtc &&
+                    scheduledStartUtc < item.ScheduledStartUtc.AddMinutes(item.SlotDurationMinutesSnapshot) ? 1 : 0),
+                FutureConsultation = group.Max(item => item.Status == ReservationStatus.Active &&
+                    item.DoctorId == doctorId && item.VisitTypeCodeSnapshot == consultationCode &&
+                    item.ScheduledStartUtc > utcNow ? 1 : 0),
+                SameDayNoShow = group.Max(item => item.Status == ReservationStatus.NoShow ? 1 : 0)
+            }).SingleOrDefaultAsync(cancellationToken);
         return new ReservationConflictSnapshot(
             slotOccupied,
-            consumedDailyCapacity,
+            segmentCounts.Values.Sum(),
             segmentCounts,
-            practiceDateConflict,
-            overlap,
-            futureConsultation,
-            sameDayNoShow);
+            conflicts?.PracticeDate > 0,
+            conflicts?.Overlap > 0,
+            conflicts?.FutureConsultation > 0,
+            conflicts?.SameDayNoShow > 0);
     }
 
     public async Task<IReadOnlyList<ReservationAvailabilityConflictRecord>>
@@ -1303,10 +1369,13 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
         var patientResource = $"Wasla:Reservation:Patient:{patientId:N}";
         var practiceResource = $"Wasla:Reservation:Practice:{practiceId:N}:{businessDate:yyyyMMdd}";
         await dbContext.Database.ExecuteSqlInterpolatedAsync(
-            $"DECLARE @r int; EXEC @r = sys.sp_getapplock @Resource={patientResource}, @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=10000; IF @r < 0 THROW 51002, 'Could not acquire reservation patient lock.', 1;",
-            cancellationToken);
-        await dbContext.Database.ExecuteSqlInterpolatedAsync(
-            $"DECLARE @r int; EXEC @r = sys.sp_getapplock @Resource={practiceResource}, @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=10000; IF @r < 0 THROW 51003, 'Could not acquire reservation practice lock.', 1;",
+            $"""
+            DECLARE @r int;
+            EXEC @r = sys.sp_getapplock @Resource={patientResource}, @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=10000;
+            IF @r < 0 THROW 51002, 'Could not acquire reservation patient lock.', 1;
+            EXEC @r = sys.sp_getapplock @Resource={practiceResource}, @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=10000;
+            IF @r < 0 THROW 51003, 'Could not acquire reservation practice lock.', 1;
+            """,
             cancellationToken);
     }
 

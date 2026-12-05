@@ -25,11 +25,18 @@ public sealed class ArchiveEngine(WaslaDbContext db, ITicketQueueLock queueLock,
             await db.Reservations.AnyAsync(x => !db.ReservationRegistry.Any(r => r.Id == x.Id), ct)) return false;
         var opened = db.Database.GetDbConnection().State != ConnectionState.Open;
         if (opened) await db.Database.OpenConnectionAsync(ct);
-        using var command = db.Database.GetDbConnection().CreateCommand();
-        command.CommandText = ReadinessSql();
-        if (db.Database.CurrentTransaction is { } current) command.Transaction = current.GetDbTransaction();
-        var valid = Convert.ToInt32(await command.ExecuteScalarAsync(ct), System.Globalization.CultureInfo.InvariantCulture) == 1;
-        if (opened) await db.Database.CloseConnectionAsync();
+        bool valid;
+        try
+        {
+            await using var command = db.Database.GetDbConnection().CreateCommand();
+            command.CommandText = ReadinessSql();
+            if (db.Database.CurrentTransaction is { } current) command.Transaction = current.GetDbTransaction();
+            valid = Convert.ToInt32(await command.ExecuteScalarAsync(ct), System.Globalization.CultureInfo.InvariantCulture) == 1;
+        }
+        finally
+        {
+            if (opened) await db.Database.CloseConnectionAsync();
+        }
         if (!valid) return false;
         if (await db.TicketRegistry.AnyAsync(x => x.IsArchived ? x.ArchiveSequence == null || x.ArchiveSequence <= 0 : x.ArchiveSequence != null, ct) ||
             await db.ReservationRegistry.AnyAsync(x => x.IsArchived ? x.ArchiveSequence == null || x.ArchiveSequence <= 0 : x.ArchiveSequence != null, ct)) return false;
@@ -89,9 +96,9 @@ public sealed class ArchiveEngine(WaslaDbContext db, ITicketQueueLock queueLock,
         await db.Database.OpenConnectionAsync(ct);
         using var lease = db.Database.GetDbConnection().CreateCommand();
         lease.CommandText = "DECLARE @r int; EXEC @r=sp_getapplock @Resource=N'Wasla:ArchiveWorker', @LockMode='Exclusive', @LockOwner='Session', @LockTimeout=0; SELECT @r";
-        if (Convert.ToInt32(await lease.ExecuteScalarAsync(ct), System.Globalization.CultureInfo.InvariantCulture) < 0) return null;
         try
         {
+            if (Convert.ToInt32(await lease.ExecuteScalarAsync(ct), System.Globalization.CultureInfo.InvariantCulture) < 0) return null;
             _cycleReady = true;
             var control = await db.ArchiveControlStates.SingleOrDefaultAsync(ct);
             if (control?.Paused == true) return null;
@@ -109,15 +116,17 @@ public sealed class ArchiveEngine(WaslaDbContext db, ITicketQueueLock queueLock,
             if (ticketProgress.LastDate is { } ticketDate && ticketProgress.LastId is { } ticketLast)
                 ticketQuery = ticketQuery.Where(x => x.BusinessDate > ticketDate || x.BusinessDate == ticketDate && x.Id.CompareTo(ticketLast) > 0);
             var ticketRows = await ticketQuery.OrderBy(x => x.BusinessDate).ThenBy(x => x.Id).Take(options.Value.BatchSize).Select(x => new { x.Id, x.BusinessDate }).ToArrayAsync(ct);
-            var ticketIds = ticketRows.Select(x => x.Id).ToArray();
-            if (ticketIds.Length == 0) ticketProgress.Advance(null, null);
-            foreach (var id in ticketIds)
+            if (ticketRows.Length == 0) ticketProgress.Advance(null, null);
+            foreach (var row in ticketRows)
             {
                 if (await PausedAsync(ct)) break;
-                var moved = await AttemptAsync(id, run.Id, true, ct);
-                ticketProgress.Advance(ticketRows.Single(x => x.Id == id).BusinessDate, id);
-                if (!moved) run.Count(false, false, true);
-                await db.SaveChangesAsync(ct);
+                if (!await AttemptAsync(row.Id, run.Id, true, ct))
+                {
+                    ticketProgress.Advance(row.BusinessDate, row.Id);
+                    run.Count(false, false, true);
+                    await db.SaveChangesAsync(ct);
+                }
+                DetachCommittedItem();
             }
             var reservationQuery = db.Reservations.AsNoTracking().Where(x =>
                 (x.Status == ReservationStatus.Cancelled || x.Status == ReservationStatus.Expired || x.Status == ReservationStatus.NoShow || x.Status == ReservationStatus.ConvertedToTicket && !db.TicketRegistry.Any(t => t.ReservationId == x.Id)) && !db.TicketRegistry.Any(t => t.ReservationId == x.Id) &&
@@ -125,28 +134,51 @@ public sealed class ArchiveEngine(WaslaDbContext db, ITicketQueueLock queueLock,
             if (reservationProgress.LastDate is { } reservationDate && reservationProgress.LastId is { } reservationLast)
                 reservationQuery = reservationQuery.Where(x => x.BusinessDate > reservationDate || x.BusinessDate == reservationDate && x.Id.CompareTo(reservationLast) > 0);
             var reservationRows = await reservationQuery.OrderBy(x => x.BusinessDate).ThenBy(x => x.Id).Take(options.Value.BatchSize).Select(x => new { x.Id, x.BusinessDate }).ToArrayAsync(ct);
-            var reservationIds = reservationRows.Select(x => x.Id).ToArray();
-            if (reservationIds.Length == 0) reservationProgress.Advance(null, null);
-            foreach (var id in reservationIds)
+            if (reservationRows.Length == 0) reservationProgress.Advance(null, null);
+            foreach (var row in reservationRows)
             {
                 if (await PausedAsync(ct)) break;
-                var moved = await AttemptAsync(id, run.Id, false, ct); reservationProgress.Advance(reservationRows.Single(x => x.Id == id).BusinessDate, id); if (!moved) run.Count(false, false, true); await db.SaveChangesAsync(ct);
+                if (!await AttemptAsync(row.Id, run.Id, false, ct))
+                {
+                    reservationProgress.Advance(row.BusinessDate, row.Id);
+                    run.Count(false, false, true);
+                    await db.SaveChangesAsync(ct);
+                }
+                DetachCommittedItem();
             }
             run.Finish(clock.UtcNow, await PausedAsync(ct) ? "Paused" : null); await db.SaveChangesAsync(ct); ArchiveTelemetry.Batch(run, elapsed.Elapsed); return run;
         }
         finally
         {
-            _cycleReady = false;
-            using var release = db.Database.GetDbConnection().CreateCommand();
-            release.CommandText = "EXEC sp_releaseapplock @Resource=N'Wasla:ArchiveWorker', @LockOwner='Session'";
-            await release.ExecuteNonQueryAsync(CancellationToken.None);
-            await db.Database.CloseConnectionAsync();
+            try
+            {
+                if (_cycleReady)
+                {
+                    await using var release = db.Database.GetDbConnection().CreateCommand();
+                    release.CommandText = "EXEC sp_releaseapplock @Resource=N'Wasla:ArchiveWorker', @LockOwner='Session'";
+                    await release.ExecuteNonQueryAsync(CancellationToken.None);
+                }
+            }
+            finally
+            {
+                _cycleReady = false;
+                await db.Database.CloseConnectionAsync();
+            }
         }
+    }
+
+    private void DetachCommittedItem()
+    {
+        foreach (var entry in db.ChangeTracker.Entries().Where(entry => entry.State == EntityState.Unchanged &&
+            entry.Entity is TicketRegistry or ReservationRegistry or ArchiveAuditEvent or ArchiveIntegrityIssue).ToArray())
+            entry.State = EntityState.Detached;
     }
 
     private async Task<ArchiveProgress> ProgressAsync(string id, CancellationToken ct)
     {
-        var progress = await db.ArchiveProgress.SingleOrDefaultAsync(x => x.Id == id, ct);
+        var progress = _cycleReady && id != "CommittedSequence"
+            ? await db.ArchiveProgress.FindAsync([id], ct)
+            : await db.ArchiveProgress.SingleOrDefaultAsync(x => x.Id == id, ct);
         if (progress != null) return progress;
         progress = new(id); db.ArchiveProgress.Add(progress); await db.SaveChangesAsync(ct); return progress;
     }
@@ -299,7 +331,8 @@ public sealed class ArchiveEngine(WaslaDbContext db, ITicketQueueLock queueLock,
     }
     private async Task CountMovedAsync(Guid runId, DateOnly businessDate, Guid id, bool ticket, bool reservation, CancellationToken ct)
     {
-        var run = await db.ArchiveRuns.SingleAsync(x => x.Id == runId, ct);
+        var run = _cycleReady ? await db.ArchiveRuns.FindAsync([runId], ct) : null;
+        run ??= await db.ArchiveRuns.SingleAsync(x => x.Id == runId, ct);
         run.Count(ticket, reservation, false);
         var progress = await ProgressAsync(run.Mode + (ticket ? ":Ticket" : ":Reservation"), ct);
         progress.Advance(businessDate, id);

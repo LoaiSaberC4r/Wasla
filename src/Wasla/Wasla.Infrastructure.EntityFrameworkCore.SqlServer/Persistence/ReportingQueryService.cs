@@ -100,22 +100,54 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
             drilldownSources.Operational = source;
             drilldownSources.Financial = financial;
         }
-        // Drilldown needs the validated metrics and authorized facts, not an unused preview page.
-        var records = drilldownSources != null ? Array.Empty<ReportRecord>() : definition.Financial ? FinancialRecords(financial!, scope, window) : code == "activity"
-            ? await OperationalDrilldownAsync(scope, "ReceptionActivity", source, filter, window, ct) : await RecordsAsync(scope, code, source, filter, window, ct);
-        if (export && records.Count > (format == "pdf" ? 5_000 : 25_000))
-            return Result<ReportModel>.Fail(ExportTooLarge());
-        var series = definition.Financial ? FinancialSeries(financial!, window, code, filter.Grouping) : BuildSeries(source, filter.Grouping, window);
-        var breakdowns = await BuildBreakdownsAsync(scope, source, window, filter.Grouping, financial, dataScope.Features.FinancialPracticeIds,
-            definition.Financial, code, policySnapshots, filter, export, ct);
-        if (actor == ReportActor.SuperAdmin)
+        var exportLimit = export ? format == "pdf" ? 5_000 : 25_000 : (int?)null;
+        var operational = drilldownSources is null && !definition.Financial && actor != ReportActor.SuperAdmin && code != "activity";
+        IReadOnlyList<ReportRecord> records;
+        int recordCount;
+        if (operational)
         {
-            // Any small operational slice suppresses the whole slice family to prevent subtraction attacks.
+            (records, recordCount) = await OperationalDetailsAsync(scope, code, source, filter, window, exportLimit, ct);
+        }
+        else
+        {
+            records = drilldownSources != null ? [] : definition.Financial ? FinancialRecords(financial!, scope, window) : code == "activity"
+                ? await OperationalDrilldownAsync(scope, "ReceptionActivity", source, filter, window, ct)
+                : await PlatformRecordsAsync(scope, code, window, ct);
+            recordCount = records.Count;
+        }
+        if (exportLimit.HasValue && recordCount > exportLimit.Value)
+            return Result<ReportModel>.Fail(ExportTooLarge());
+        var buildBreakdowns = drilldownSources != null ? null : await LoadBreakdownsAsync(scope, source, window,
+            filter.Grouping, financial, dataScope.Features.FinancialPracticeIds, definition.Financial, code, policySnapshots, filter, export, ct);
+        var platformBreakdowns = actor == ReportActor.SuperAdmin && drilldownSources is null
+            ? await PlatformBreakdownsAsync(scope, code, window, ct) : [];
+        var sorted = operational ? records : OrderRecords(records, filter);
+        var visible = await ArchiveLinksAsync(operational || export ? sorted : sorted.Skip((filter.PageNumber - 1) * filter.PageSize).Take(filter.PageSize), scope, ct);
+
+        ReportModel? previousReport = null;
+        if (filter.ComparePreviousPeriod)
+        {
+            var length = window.ToDate.DayNumber - window.FromDate.DayNumber + 1;
+            if (window.FromDate.DayNumber <= length) return Result<ReportModel>.Fail(ReportingErrors.InvalidFilter);
+            var previousFilter = filter with { FromDate = window.FromDate.AddDays(-length), ToDate = window.FromDate.AddDays(-1),
+                AsOfUtc = window.AsOfUtc, ReportTimeZoneId = window.ReportTimeZoneId, ComparePreviousPeriod = false };
+            // Comparisons consume metrics only; do not project/enrich an unused previous-period detail page.
+            var previous = await BuildAsync(actor, code, previousFilter, export, format, accessPermission, ct, new DrilldownSources(), dataScope);
+            if (previous.IsFailure) return Result<ReportModel>.Fail(previous.Errors);
+            previousReport = previous.Value;
+        }
+        if (transaction != null) await transaction.CommitAsync(ct);
+        var series = drilldownSources != null ? [] : definition.Financial
+            ? FinancialSeries(financial!, window, code, filter.Grouping) : BuildSeries(source, filter.Grouping, window);
+        var breakdowns = buildBreakdowns?.Invoke() ?? [];
+        if (actor == ReportActor.SuperAdmin && drilldownSources is null)
+        {
+            // A small operational slice suppresses the slice family to prevent subtraction attacks.
             var smallSlice = source.Reservations.GroupBy(r => (r.PracticeId, r.ScheduledBusinessDate))
                 .Any(g => g.Select(r => r.PatientId).Distinct().Count() < 5) || source.Tickets.GroupBy(t => (t.PracticeId, t.BusinessDate))
                 .Any(g => g.Select(t => t.PatientId).Distinct().Count() < 5);
             if (smallSlice) { series = []; breakdowns = []; warnings.Add("Report.SmallGroupAndComplementarySuppression"); }
-            breakdowns = breakdowns.Concat(await PlatformBreakdownsAsync(scope, code, window, ct)).ToArray();
+            breakdowns = breakdowns.Concat(platformBreakdowns).ToArray();
         }
         var uniquePatients = source.Tickets.Select(t => t.PatientId).Concat(source.Reservations.Select(r => r.PatientId)).Distinct().Count();
         var patientCohortSizes = new[] { uniquePatients,
@@ -144,37 +176,26 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
                 allowed ? DrilldownRoute(actor, code, m.MetricCode, normalized) : null,
                 allowed ? null : "Report.NoPermittedIndividualDetail")] };
         }).ToList();
-        // Archive enrichment cannot change any sort key. Count all rows, but enrich only the returned page.
-        var sorted = OrderRecords(records, filter);
-        var visible = await ArchiveLinksAsync(export ? sorted : sorted.Skip((filter.PageNumber - 1) * filter.PageSize).Take(filter.PageSize), scope, ct);
         List<ReportComparison> comparisons = [];
-        if (filter.ComparePreviousPeriod)
+        if (previousReport is not null)
         {
-            var length = window.ToDate.DayNumber - window.FromDate.DayNumber + 1;
-            if (window.FromDate.DayNumber <= length) return Result<ReportModel>.Fail(ReportingErrors.InvalidFilter);
-            var previousFilter = filter with { FromDate = window.FromDate.AddDays(-length), ToDate = window.FromDate.AddDays(-1),
-                AsOfUtc = window.AsOfUtc, ReportTimeZoneId = window.ReportTimeZoneId, ComparePreviousPeriod = false };
-            // Comparisons consume metrics only; do not project/enrich an unused previous-period detail page.
-            var previous = await BuildAsync(actor, code, previousFilter, export, format, accessPermission, ct, new DrilldownSources(), dataScope);
-            if (previous.IsFailure) return Result<ReportModel>.Fail(previous.Errors);
             foreach (var current in metrics)
             {
-                var earlier = previous.Value.Metrics.SingleOrDefault(m => m.MetricCode == current.MetricCode);
+                var earlier = previousReport.Metrics.SingleOrDefault(m => m.MetricCode == current.MetricCode);
                 var comparable = current.Value != null && earlier?.Value != null;
-                comparisons.Add(new(current.MetricCode, previousFilter.FromDate!.Value, previousFilter.ToDate!.Value,
+                comparisons.Add(new(current.MetricCode, previousReport.Window.FromDate, previousReport.Window.ToDate,
                     current.Value, earlier?.Value, comparable ? current.Value - earlier!.Value : null,
                     comparable && earlier!.Value != 0 ? (current.Value - earlier.Value) / Math.Abs(earlier.Value!.Value) * 100 : null,
                     comparable ? current.DataStatus == ReportDataStatus.Complete && earlier!.DataStatus == ReportDataStatus.Complete ? ReportDataStatus.Complete : ReportDataStatus.Partial : ReportDataStatus.NotAvailable,
                     !comparable ? "Report.PreviousPeriodNotComparable" : earlier!.Value == 0 ? "Report.PreviousPeriodZeroBaseline" : null));
             }
         }
-        if (transaction != null) await transaction.CommitAsync(ct);
         return Result<ReportModel>.Ok(new(code, definition.TitleAr, definition.TitleEn, definition.TitleEn, normalized, scope,
             window, window.GeneratedAtUtc, quality, metrics, series, breakdowns,
             [new("Drilldown", definition.Drilldown), new("ExportPdf", scope.Permissions.Contains(ReportDefinitionCatalog.ExportPermission(actor, definition.Financial))),
              new("ExportExcel", scope.Permissions.Contains(ReportDefinitionCatalog.ExportPermission(actor, definition.Financial)))],
             warnings.Distinct().ToArray(), privacySuppressed ? 0 : source.Reservations.Count + source.Tickets.Count,
-            privacySuppressed ? 0 : source.ExcludedSourceCount, visible, records.Count, comparisons, export ? dataScope.Features : null));
+            privacySuppressed ? 0 : source.ExcludedSourceCount, visible, recordCount, comparisons, export ? dataScope.Features : null));
     }
 
     private async Task<Result<ReportDataScope>> ResolveDataScopeAsync(ReportActor actor, string code, bool financial,

@@ -156,14 +156,16 @@ public sealed partial class WaslaDbContext(DbContextOptions<WaslaDbContext> opti
     public DbSet<ReceptionPracticeAssignmentPermission> ReceptionPracticeAssignmentPermissions
         => Set<ReceptionPracticeAssignmentPermission>();
 
+    // Keep EF synchronous callers on the same guarded persistence path. Application workflows use SaveChangesAsync.
     public override int SaveChanges(bool acceptAllChangesOnSuccess)
         => SaveChangesAsync(acceptAllChangesOnSuccess, CancellationToken.None).GetAwaiter().GetResult();
 
     public override async Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
     {
-        await using var notificationTransaction = HasNotificationSourceChanges && Database.CurrentTransaction is null
+        var initialChanges = ChangeTracker.Entries().Where(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted).ToArray();
+        await using var notificationTransaction = HasNotificationSourceChanges(initialChanges) && Database.CurrentTransaction is null
             ? await Database.BeginTransactionAsync(cancellationToken) : null;
-        await CaptureNotificationsAsync(cancellationToken);
+        await CaptureNotificationsAsync(initialChanges, cancellationToken);
         await CaptureVerifiedNotificationContactsAsync(cancellationToken);
         var hasNewArchiveIdentities = HasNewArchiveIdentities;
         await using var identityTransaction = hasNewArchiveIdentities && Database.CurrentTransaction is null
@@ -214,20 +216,31 @@ public sealed partial class WaslaDbContext(DbContextOptions<WaslaDbContext> opti
         if (reportingPractices.Length > 0 || hasNewArchiveIdentities)
         {
             var observedNow = reportingClock?.UtcNow ?? DateTime.UtcNow;
+            var reservationDates = ChangeTracker.Entries<Reservation>().ToLookup(x => x.Entity.DoctorPracticeId, x => x.Entity.BusinessDate);
             var observedPractices = reportingPractices.Concat(ChangeTracker.Entries<Ticket>().Select(x => x.Entity.DoctorPracticeId))
-                .Concat(ChangeTracker.Entries<Reservation>().Select(x => x.Entity.DoctorPracticeId)).Distinct().ToArray();
-            foreach (var practiceId in observedPractices)
+                .Concat(reservationDates.Select(group => group.Key)).Distinct();
+            foreach (var practices in observedPractices.Chunk(100))
             {
-                var config = await DoctorPracticeConfigurations.AsNoTracking().SingleOrDefaultAsync(x => x.DoctorPracticeId == practiceId, cancellationToken);
-                if (config == null || !TimeZoneInfo.TryFindSystemTimeZoneById(config.TimeZoneId, out var zone)) continue;
-                var currentDay = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(observedNow, DateTimeKind.Utc), zone));
-                var dates = await PracticeOperationalDays.AsNoTracking().Where(x => x.DoctorPracticeId == practiceId && x.ClosedAtUtc == null && x.EndsAtUtc > observedNow)
-                    .Select(x => x.BusinessDate).ToArrayAsync(cancellationToken);
-                foreach (var businessDate in dates.Append(currentDay).Concat(ChangeTracker.Entries<Reservation>().Where(x => x.Entity.DoctorPracticeId == practiceId).Select(x => x.Entity.BusinessDate)).Distinct())
-                    await ArchiveOperationalDays.ObserveAsync(this, practiceId, businessDate, observedNow, cancellationToken);
+                var timeZones = await DoctorPracticeConfigurations.AsNoTracking()
+                    .Where(x => practices.Contains(x.DoctorPracticeId)).Select(x => new { x.DoctorPracticeId, x.TimeZoneId })
+                    .ToDictionaryAsync(x => x.DoctorPracticeId, x => x.TimeZoneId, cancellationToken);
+                var openDays = await PracticeOperationalDays.AsNoTracking()
+                    .Where(x => practices.Contains(x.DoctorPracticeId) && x.ClosedAtUtc == null && x.EndsAtUtc > observedNow)
+                    .Select(x => new { x.DoctorPracticeId, x.BusinessDate }).ToArrayAsync(cancellationToken);
+                var dates = openDays.ToLookup(x => x.DoctorPracticeId, x => x.BusinessDate);
+                foreach (var practiceId in practices)
+                {
+                    if (!timeZones.TryGetValue(practiceId, out var timezone) || !TimeZoneInfo.TryFindSystemTimeZoneById(timezone, out var zone)) continue;
+                    var currentDay = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(observedNow, DateTimeKind.Utc), zone));
+                    foreach (var businessDate in dates[practiceId].Append(currentDay).Concat(reservationDates[practiceId]).Distinct())
+                        await ArchiveOperationalDays.ObserveAsync(this, practiceId, businessDate, observedNow, cancellationToken);
+                }
             }
-            PrepareSqliteRowVersions();
-            result += await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+            if (!acceptAllChangesOnSuccess || ChangeTracker.HasChanges())
+            {
+                PrepareSqliteRowVersions();
+                result += await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+            }
         }
         if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
         if (diagnosticTransaction is not null) await diagnosticTransaction.CommitAsync(cancellationToken);

@@ -53,6 +53,71 @@ public sealed class EmailOutboxWorkerTests
         var row = Assert.Single(await check.ServiceProvider.GetRequiredService<WaslaDbContext>().EmailOutboxMessages.ToArrayAsync(TestContext.Current.CancellationToken));
         Assert.Equal(EmailOutboxStatus.Sent, row.Status); Assert.Equal(1, recorder.Count); Assert.Equal(1, row.AttemptCount);
     }
+    [Fact, Trait("Category", "SQLServerConcurrency")]
+    public async Task Parallel_delivery_uses_two_slots_and_distinct_durable_claims()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = await CreateAsync(true);
+        string? connection = null;
+        await fixture.WithDbAsync(db =>
+        {
+            connection = db.Database.GetConnectionString();
+            return Task.CompletedTask;
+        });
+        var recorder = new TwoSlotSender();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IEmailSender>(recorder);
+        services.AddSingleton<IDateTimeProvider>(fixture.Clock);
+        services.AddSingleton(Options.Create(new EmailOutboxOptions { BatchSize = 4, MaximumConcurrentDeliveries = 2 }));
+        services.AddDbContext<WaslaDbContext>(builder => builder.UseSqlServer(connection));
+        services.AddScoped<EmailOutbox>();
+        services.AddScoped<EmailOutboxProcessor>();
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<WaslaDbContext>();
+        var keys = Enumerable.Range(1, 4).Select(index => $"synthetic-parallel-{index}").ToArray();
+        await scope.ServiceProvider.GetRequiredService<EmailOutbox>().QueueManyAsync(keys
+            .Select(key => new QueueEmailMessage(key, "synthetic@example.test", key, "<p>Synthetic</p>")).ToArray(), ct);
+        await db.SaveChangesAsync(ct);
+
+        var processor = scope.ServiceProvider.GetRequiredService<EmailOutboxProcessor>();
+        var running = processor.ProcessBatchAsync(ct);
+        try
+        {
+            await recorder.TwoActive.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+            Assert.Equal(2, await db.EmailOutboxMessages.CountAsync(m =>
+                keys.Contains(m.IdempotencyKey) && m.Status == EmailOutboxStatus.Processing, ct));
+            Assert.Equal(2, await db.EmailOutboxMessages.Where(m =>
+                    keys.Contains(m.IdempotencyKey) && m.Status == EmailOutboxStatus.Processing)
+                .Select(m => m.ProcessingToken).Distinct().CountAsync(ct));
+        }
+        finally { recorder.Release.TrySetResult(); }
+
+        Assert.Equal(4, await running);
+        Assert.Equal(keys, recorder.Subjects.Order());
+        Assert.Equal(4, await db.EmailOutboxMessages.CountAsync(m =>
+            keys.Contains(m.IdempotencyKey) && m.Status == EmailOutboxStatus.Sent && m.AttemptCount == 1, ct));
+        Assert.Equal(0, await processor.ProcessBatchAsync(ct));
+    }
+
+    private sealed class TwoSlotSender : IEmailSender
+    {
+        private int _active;
+        public TaskCompletionSource TwoActive { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public System.Collections.Concurrent.ConcurrentBag<string> Subjects { get; } = [];
+
+        public async Task SendAsync(EmailMessage message, CancellationToken ct)
+        {
+            Subjects.Add(message.Subject);
+            if (Interlocked.Increment(ref _active) == 2) TwoActive.TrySetResult();
+            try { await Release.Task.WaitAsync(ct); }
+            finally { Interlocked.Decrement(ref _active); }
+        }
+    }
+
     private sealed class SyntheticSender : IEmailSender
     {
         internal int Count; internal TaskCompletionSource Sent = new(TaskCreationOptions.RunContinuationsAsynchronously);

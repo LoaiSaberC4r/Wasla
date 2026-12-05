@@ -29,32 +29,45 @@ internal sealed class ReportExportService(WaslaDbContext db, IReportingQueryServ
             ReportActor.Reception => await db.Receptions.AsNoTracking().Where(r => r.ApplicationUserId == scope.ActorId).Select(r => language == "ar" ? r.NameAr : r.NameEn ?? r.NameAr).SingleAsync(ct),
             _ => await db.SuperAdmins.AsNoTracking().Where(a => a.ApplicationUserId == scope.ActorId).Select(a => language == "ar" ? a.NameAr : a.NameEn ?? a.NameAr).SingleAsync(ct)
         };
-        var logo = scope.PracticeIds.Count == 1 ? await LogoAsync(scope.PracticeIds[0], ct) : null;
+        var logo = format == "pdf" && scope.PracticeIds.Count == 1 ? await LogoAsync(scope.PracticeIds[0], ct) : null;
         var scopeLabel = actor == ReportActor.SuperAdmin ? language == "ar" ? "تجميعات المنصة المصرح بها" : "Authorized platform aggregates"
             : scope.PracticeIds.Count > 20 ? $"{scope.PracticeIds.Count} {(language == "ar" ? "عيادة مصرح بها" : "authorized practices")}" : string.Join(" / ", names);
         var p = new ReportPresentation(report, language == "ar", landscape, by, scopeLabel, logo);
-        byte[] bytes;
+        MemoryStream content;
         if (format == "pdf")
         {
             var rendered = await renderer.RenderPdfAsync(p, ct);
             if (rendered.IsFailure) { await AuditAsync(report, format, language, "Failed", rendered.Errors.First().Code, null, ct); return Result<ReportExportFile>.Fail(rendered.Errors); }
-            bytes = rendered.Value;
+            content = new MemoryStream(rendered.Value, writable: false);
         }
-        else bytes = renderer.RenderExcel(p);
-        if (bytes.Length > (format == "pdf" ? new ExportLimits().PdfMaximumBytes : new ExportLimits().ExcelMaximumBytes))
+        else content = renderer.RenderExcelStream(p, ct);
+
+        var released = false;
+        try
         {
-            await AuditAsync(report, format, language, "Rejected", "Report.ExportTooLarge", bytes.Length, ct);
-            return Result<ReportExportFile>.Fail(ReportingQueryService.ExportTooLarge());
+            var bytes = checked((int)content.Length);
+            var limit = format == "pdf" ? new ExportLimits().PdfMaximumBytes : new ExportLimits().ExcelMaximumBytes;
+            if (bytes > limit)
+            {
+                await AuditAsync(report, format, language, "Rejected", "Report.ExportTooLarge", bytes, ct);
+                return Result<ReportExportFile>.Fail(ReportingQueryService.ExportTooLarge());
+            }
+            // Long-running renders recheck current authorization before releasing bytes.
+            if (!await reports.CanReleaseExportAsync(report, ct))
+            {
+                await AuditAsync(report, format, language, "DeniedBeforeRelease", "Report.AuthorizationChanged", null, ct);
+                return Result<ReportExportFile>.Fail(ReportingErrors.Denied);
+            }
+
+            await AuditAsync(report, format, language, "Completed", null, bytes, ct);
+            released = true; // ASP.NET disposes the stream after the file response.
+            return Result<ReportExportFile>.Ok(new($"wasla-{actor.ToString().ToLowerInvariant()}-{code}-{report.Window.FromDate:yyyyMMdd}-{report.Window.ToDate:yyyyMMdd}-{language}.{format}",
+                format == "pdf" ? "application/pdf" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content));
         }
-        // Long-running renders recheck current authorization before releasing bytes.
-        if (!await reports.CanReleaseExportAsync(report, ct))
+        finally
         {
-            await AuditAsync(report, format, language, "DeniedBeforeRelease", "Report.AuthorizationChanged", null, ct);
-            return Result<ReportExportFile>.Fail(ReportingErrors.Denied);
+            if (!released) await content.DisposeAsync();
         }
-        await AuditAsync(report, format, language, "Completed", null, bytes.Length, ct);
-        return Result<ReportExportFile>.Ok(new($"wasla-{actor.ToString().ToLowerInvariant()}-{code}-{report.Window.FromDate:yyyyMMdd}-{report.Window.ToDate:yyyyMMdd}-{language}.{format}",
-            format == "pdf" ? "application/pdf" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes));
     }
     private async Task AuditAsync(ReportModel report, string format, string language, string outcome, string? failure, int? bytes, CancellationToken ct)
     {

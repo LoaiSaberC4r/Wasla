@@ -77,6 +77,7 @@ public static class DependencyInjection
             .Validate(
                 options => options.PollingIntervalSeconds > 0 &&
                            options.BatchSize is > 0 and <= 100 &&
+                           options.MaximumConcurrentDeliveries is >= 1 and <= 4 &&
                            options.MaxAttempts is > 0 and <= 20 &&
                            options.ClaimLeaseSeconds >= 120,
                 "Email outbox options are invalid.")
