@@ -204,7 +204,9 @@ public sealed partial class WaslaDbContext(DbContextOptions<WaslaDbContext> opti
             await GuardPrescriptionHistoryAsync(cancellationToken);
         if (guardedChanges.Any(e => e.Entity is LabRequest or RadiologyRequest or LabRequestItem or RadiologyRequestItem or
             LabResult or RadiologyResult or PatientLabResultSubmission or PatientRadiologyResultSubmission or
-            LabCatalogImportBatch or RadiologyCatalogImportBatch or LabResultVersion or RadiologyResultVersion))
+            LabCatalogImportBatch or RadiologyCatalogImportBatch or LabCatalogImportRecord or RadiologyCatalogImportRecord or
+            LabResultCoverage or RadiologyResultCoverage or LabResultAttachment or RadiologyResultAttachment or
+            PatientLabResultSubmissionAttachment or PatientRadiologyResultSubmissionAttachment))
             await GuardDiagnosticContentAsync(cancellationToken);
         await GuardDiagnosticHistoryAsync(guardedChanges, cancellationToken);
         if (guardedEntries.Any(e => e.Entity is LabRequest or RadiologyRequest))
