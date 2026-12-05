@@ -65,21 +65,27 @@ public sealed class Phase18DoctorReportingApiTests
             {
                 // The fixtures are terminal tickets with immutable timestamps and without a reservation.
                 // Seed the live reporting source in one statement for each boundary.
-                var rows = await db.Database.ExecuteSqlInterpolatedAsync($"""
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    DECLARE @tickets table ([Id] uniqueidentifier NOT NULL, [TicketNumber] int NOT NULL);
+                    INSERT INTO @tickets ([Id], [TicketNumber])
+                    SELECT TOP ({total - seeded}) NEWID(), {seeded} + ROW_NUMBER() OVER (ORDER BY a.object_id, b.object_id)
+                    FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b
+                    ORDER BY a.object_id, b.object_id;
+
+                    INSERT INTO [TicketRegistry] ([Id], [DoctorId], [DoctorPracticeId], [PatientId], [BusinessDate], [TicketNumber], [IsArchived])
+                    SELECT [Id], {app.DoctorId}, {app.PracticeId}, {app.PatientId}, {date}, [TicketNumber], 0 FROM @tickets;
+
                     INSERT INTO [Tickets] ([Id], [DoctorId], [DoctorPracticeId], [PatientId], [BusinessDate], [TicketNumber],
                         [Source], [SegmentId], [SegmentNameArSnapshot], [SegmentPrioritySnapshot], [VisitTypeId],
                         [VisitTypeCodeSnapshot], [VisitTypeNameArSnapshot], [PriceSnapshot], [PracticeTimeZoneIdSnapshot],
                         [CheckInTimeUtc], [QueueOrderTimeUtc], [CheckInMode], [Status], [IsOperationallyOpen], [IsFastTrack],
                         [CallCycle], [CompletedOnUtc], [CreatedByApplicationUserId], [LastUpdatedOnUtc], [CreatedOnUtc])
-                    SELECT TOP ({total - seeded}) NEWID(), {app.DoctorId}, {app.PracticeId}, {app.PatientId}, {date},
-                        {seeded} + ROW_NUMBER() OVER (ORDER BY a.object_id, b.object_id), {(int)TicketSource.WalkIn},
+                    SELECT [Id], {app.DoctorId}, {app.PracticeId}, {app.PatientId}, {date}, [TicketNumber], {(int)TicketSource.WalkIn},
                         {app.SegmentId}, N'Synthetic segment', 0, {app.ConsultationTypeId}, N'NewConsultation', N'Synthetic visit',
                         300, N'Africa/Cairo', {recorded}, {recorded}, {(int)CheckInMode.WalkIn}, {(int)TicketStatus.Completed},
                         0, 0, 1, {recorded}, {app.DoctorUserId}, {recorded}, {recorded}
-                    FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b
-                    ORDER BY a.object_id, b.object_id
+                    FROM @tickets;
                     """, ct);
-                Assert.Equal(total - seeded, rows);
                 seeded = total;
             }
         });

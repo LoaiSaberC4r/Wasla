@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using Microsoft.EntityFrameworkCore;
@@ -17,6 +18,7 @@ using Wasla.Domain.Doctors;
 using Wasla.Domain.Notifications;
 using Wasla.Domain.Reservations;
 using Wasla.Domain.Security;
+using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Notifications;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.WhatsApp;
 using Wasla.Infrastructure.WhatsApp;
@@ -33,6 +35,63 @@ public sealed class WhatsAppAvailabilityTests
         "Reservation.Rescheduled", "Reservation.RestoredFromNoShow"];
     private static readonly string[] PreferenceChannels = ["Email", "InApp"];
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    [Trait("Category", "SQLServerConcurrency")]
+    public async Task Recipient_destination_reads_stay_flat_and_detect_an_owner_outside_the_batch()
+    {
+        var reads = new DestinationReads();
+        await using var app = await Phase13ApiFixture.CreateAsync(sqlServer: true, commands: reads);
+        await ConfigureWhatsAppAsync(app);
+        var id = await ReservationAsync(app);
+        await using var scope = app.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<WaslaDbContext>();
+        var guard = scope.ServiceProvider.GetRequiredService<WhatsAppDeliveryGuard>();
+        var source = await db.NotificationEvents.SingleAsync(e => e.SourceId == id && e.EventType == "Reservation.Created", Ct);
+        var first = new NotificationRecipient("first", await PatientUserIdAsync(app), app.PatientId, null);
+        var secondId = await db.PatientAccountLinks.Where(l => l.PatientId == app.OtherPatientId).Select(l => l.ApplicationUserId).SingleAsync(Ct);
+        var second = first with { LogicalKey = "second", UserId = secondId, PatientId = app.OtherPatientId };
+        var wrongPatient = second with { LogicalKey = "wrong-patient", PatientId = app.PatientId };
+        const string secondPhone = "01112345679";
+        await app.WithDbAsync(async writer =>
+        {
+            var account = await writer.ApplicationUsers.SingleAsync(u => u.Id == secondId, Ct);
+            Assert.True(account.UpdateContactPhone(secondPhone).IsSuccess);
+            Assert.True(account.EstablishPatientCredential(VerificationChannel.WhatsApp, secondPhone, app.Clock.UtcNow).IsSuccess);
+            await writer.SaveChangesAsync(Ct);
+        });
+
+        var checkpoint = reads.Count;
+        var single = await guard.DestinationsAsync(source, [first], Ct);
+        Assert.Equal(Phone, Assert.Single(single).Value.Phone);
+        Assert.Equal(3, reads.Count - checkpoint);
+
+        checkpoint = reads.Count;
+        var multiple = await guard.DestinationsAsync(source, [first, second, wrongPatient], Ct);
+        Assert.Equal(3, reads.Count - checkpoint);
+        Assert.Equal(2, multiple.Count);
+        Assert.Equal(single[first], multiple[first]);
+        Assert.Equal("+201112345679", multiple[second].Phone);
+        Assert.False(multiple.ContainsKey(wrongPatient));
+
+        await app.WithDbAsync(writer => writer.ApplicationUsers.Where(u => u.UserName == "reception")
+            .ExecuteUpdateAsync(s => s.SetProperty(u => u.PhoneNumber, "0020 (10) 1234-5678"), Ct));
+        var remaining = await guard.DestinationsAsync(source, [first, second], Ct);
+        Assert.Equal(second, Assert.Single(remaining).Key);
+        Assert.Null(await guard.DestinationAsync(source, first, Ct));
+    }
+
+    private sealed class DestinationReads : DbCommandInterceptor
+    {
+        public int Count { get; private set; }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            Count++;
+            return new(result);
+        }
+    }
 
     [Fact]
     public async Task Starting_provider_defers_without_a_submission_marker_then_sends_to_the_Egyptian_account()
