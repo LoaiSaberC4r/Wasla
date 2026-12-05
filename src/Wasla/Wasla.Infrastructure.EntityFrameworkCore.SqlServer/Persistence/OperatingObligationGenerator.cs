@@ -32,93 +32,103 @@ internal sealed class OperatingObligationGenerator(WaslaDbContext db, ITicketQue
             if (candidates.Length == 0) break;
             foreach (var candidate in candidates)
             {
-                await using var transaction = await db.Database.BeginTransactionAsync(ct);
-                var id = candidate.Id;
-                var doctor = candidate.DoctorId;
-                await subscriptions.AcquireSubscriptionCapacityLockAsync(doctor, ct);
-                await coordination.AcquireIdempotencyAsync(Guid.Empty, "OperatingFinanceDoctor", doctor.ToString("N"), ct);
-                var effectiveNow = clock.UtcNow;
-                var plan = await db.OperatingFinancialPlans.AsNoTracking().Include(p => p.Revisions).ThenInclude(r => r.Allocations)
-                    .AsSplitQuery().SingleOrDefaultAsync(p => p.Id == id && p.DoctorId == doctor &&
-                        db.Doctors.Any(d => d.Id == doctor && d.ApprovalStatus == DoctorApprovalStatus.Approved &&
-                            db.ApplicationUsers.Any(u => u.Id == d.ApplicationUserId && u.IsActive)), ct);
-                if (plan is null) continue;
-                var generated = (await db.OperatingObligations.AsNoTracking().Where(o => o.PlanId == id)
-                    .Select(o => o.OccurrenceKey!).ToArrayAsync(ct)).ToHashSet(StringComparer.Ordinal);
-                var assigned = plan.Kind == OperatingPlanKind.Salary
-                    ? await (from reception in db.Receptions.AsNoTracking()
-                        join assignedPractice in db.ReceptionPracticeAssignments.AsNoTracking().Where(a => a.IsActive)
-                            on reception.Id equals assignedPractice.ReceptionId into receptionPractices
-                        from assignment in receptionPractices.DefaultIfEmpty()
-                        where reception.Id == plan.ReceptionId && reception.OwnerDoctorId == doctor &&
-                            db.ApplicationUsers.Any(u => u.Id == reception.ApplicationUserId && u.IsActive)
-                        select (Guid?)assignment.DoctorPracticeId).ToArrayAsync(ct)
-                    : [];
-                if (plan.Kind == OperatingPlanKind.Salary && assigned.Length == 0) continue;
-                IReadOnlyList<SubscriptionReadWindow>? windows = null;
-                var assignedIds = assigned.ToHashSet();
-                var revisions = plan.Revisions.OrderByDescending(r => r.EffectiveFrom).ThenByDescending(r => r.RevisionNumber)
-                    .ToLookup(r => r.IsLifecycleChange);
-                var endedFrom = revisions[true].Where(r => r.Status == OperatingPlanStatus.Ended)
-                    .Select(r => (DateOnly?)r.EffectiveFrom).Min();
-                var currentMonth = new DateOnly(today.Year, today.Month, 1);
-                var added = 0;
-                for (var month = plan.FirstCoveredMonth; month <= currentMonth; month = month.AddMonths(1))
+                try
                 {
-                    if (added >= 24) break;
-                    var key = month.ToString("yyyyMM", System.Globalization.CultureInfo.InvariantCulture);
-                    if (generated.Contains(key)) continue;
-                    var terms = revisions[false].FirstOrDefault(r => r.EffectiveFrom <=
-                        (plan.Kind == OperatingPlanKind.Salary ? month : OperatingFinancialPolicy.DueDate(month.Year, month.Month, r.DueDay)));
-                    if (terms is null) continue;
-                    var due = OperatingFinancialPolicy.DueDate(month.Year, month.Month, terms.DueDay);
-                    // Create the eligible current calendar occurrence before its due day, so Upcoming
-                    // liabilities and the projected result are visible. No future calendar cycle is generated.
-                    if (due < terms.EffectiveFrom || terms.EffectiveTo < due) continue;
-                    var lifecycle = revisions[true].FirstOrDefault(r => r.EffectiveFrom <= due);
-                    if (lifecycle is not null && lifecycle.Status != OperatingPlanStatus.Active) continue;
-                    if (plan.Kind == OperatingPlanKind.Salary)
-                    {
-                        var endOfMonth = month.AddMonths(1).AddDays(-1);
-                        if (terms.EffectiveTo < endOfMonth ||
-                            endedFrom < endOfMonth ||
-                            terms.Allocations.Any(a => !assignedIds.Contains(a.PracticeId))) continue;
-                    }
-                    else
-                    {
-                        var anchor = new DateOnly(terms.EffectiveFrom.Year, terms.EffectiveFrom.Month, 1);
-                        var monthDifference = (month.Year - anchor.Year) * 12 + month.Month - anchor.Month;
-                        if (monthDifference < 0 || monthDifference % (int)terms.Cadence != 0) continue;
-                    }
-                    var occurrence = plan.Kind == OperatingPlanKind.Salary || terms.EffectiveFrom < month ? month : terms.EffectiveFrom;
-                    var occurrenceUtc = ReportingTimeScope.DateBoundaryUtc(occurrence, timeZone);
-                    if (occurrenceUtc > effectiveNow) continue;
-                    var created = OperatingObligation.Create(Guid.NewGuid(), doctor,
-                        plan.Kind == OperatingPlanKind.Salary ? OperatingObligationKind.Salary : OperatingObligationKind.RecurringExpense,
-                        id, plan.ReceptionId, key, month, due, terms.Amount, terms.AmountPolicy, terms.Category,
-                        terms.DescriptionAr, terms.DescriptionEn, terms.Allocations.Select(a => new PracticeAllocationPercentage(a.PracticeId, a.Percentage)).ToArray(),
-                        plan.CreatedByApplicationUserId, effectiveNow);
-                    if (created.IsFailure) throw new InvalidOperationException("OperatingFinance.InvalidStoredPlan");
-                    // Read once for generating occurrences in this transaction. The next plan
-                    // reacquires both locks and observes the then-current commercial windows.
-                    windows ??= await subscriptions.ReadWindowsAsync(doctor, effectiveNow, ct);
-                    var proof = OperatingCommercialCoverage.Prove(created.Value.Revisions.Single().Id, terms.Allocations.Select(a => a.PracticeId),
-                        windows, plan.Kind == OperatingPlanKind.Salary, occurrenceUtc, currentOnly: false);
-                    if (proof is null) continue;
-                    db.OperatingObligations.Add(created.Value);
-                    db.Set<OperatingCommitmentCoverage>().AddRange(proof);
-                    db.OperatingFinanceHistories.Add(new(Guid.NewGuid(), doctor, "Obligation", created.Value.Id,
-                        "Generated", "ScheduledGeneration", null, effectiveNow, created.Value.Revisions.Single().Id));
-                    ++added;
+                    total += await GeneratePlanAsync(candidate.Id, candidate.DoctorId, today, timeZone, ct);
                 }
-                if (added > 0) await db.SaveChangesAsync(ct);
-                await transaction.CommitAsync(ct);
-                total += added;
-                db.ChangeTracker.Clear();
+                finally
+                {
+                    // A failed plan can leave staged obligations on this context after its transaction rolls back.
+                    db.ChangeTracker.Clear();
+                }
             }
             after = candidates[^1].Id;
         }
         return total;
+    }
+
+    private async Task<int> GeneratePlanAsync(Guid id, Guid doctor, DateOnly today, TimeZoneInfo timeZone, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        await subscriptions.AcquireSubscriptionCapacityLockAsync(doctor, ct);
+        await coordination.AcquireIdempotencyAsync(Guid.Empty, "OperatingFinanceDoctor", doctor.ToString("N"), ct);
+        var effectiveNow = clock.UtcNow;
+        var plan = await db.OperatingFinancialPlans.AsNoTracking().Include(p => p.Revisions).ThenInclude(r => r.Allocations)
+            .AsSplitQuery().SingleOrDefaultAsync(p => p.Id == id && p.DoctorId == doctor &&
+                db.Doctors.Any(d => d.Id == doctor && d.ApprovalStatus == DoctorApprovalStatus.Approved &&
+                    db.ApplicationUsers.Any(u => u.Id == d.ApplicationUserId && u.IsActive)), ct);
+        if (plan is null) return 0;
+        var generated = (await db.OperatingObligations.AsNoTracking().Where(o => o.PlanId == id)
+            .Select(o => o.OccurrenceKey!).ToArrayAsync(ct)).ToHashSet(StringComparer.Ordinal);
+        var assigned = plan.Kind == OperatingPlanKind.Salary
+            ? await (from reception in db.Receptions.AsNoTracking()
+                join assignedPractice in db.ReceptionPracticeAssignments.AsNoTracking().Where(a => a.IsActive)
+                    on reception.Id equals assignedPractice.ReceptionId into receptionPractices
+                from assignment in receptionPractices.DefaultIfEmpty()
+                where reception.Id == plan.ReceptionId && reception.OwnerDoctorId == doctor &&
+                    db.ApplicationUsers.Any(u => u.Id == reception.ApplicationUserId && u.IsActive)
+                select (Guid?)assignment.DoctorPracticeId).ToArrayAsync(ct)
+            : [];
+        if (plan.Kind == OperatingPlanKind.Salary && assigned.Length == 0) return 0;
+        IReadOnlyList<SubscriptionReadWindow>? windows = null;
+        var assignedIds = assigned.ToHashSet();
+        var revisions = plan.Revisions.OrderByDescending(r => r.EffectiveFrom).ThenByDescending(r => r.RevisionNumber)
+            .ToLookup(r => r.IsLifecycleChange);
+        var endedFrom = revisions[true].Where(r => r.Status == OperatingPlanStatus.Ended)
+            .Select(r => (DateOnly?)r.EffectiveFrom).Min();
+        var currentMonth = new DateOnly(today.Year, today.Month, 1);
+        var added = 0;
+        for (var month = plan.FirstCoveredMonth; month <= currentMonth; month = month.AddMonths(1))
+        {
+            if (added >= 24) break;
+            var key = month.ToString("yyyyMM", System.Globalization.CultureInfo.InvariantCulture);
+            if (generated.Contains(key)) continue;
+            var terms = revisions[false].FirstOrDefault(r => r.EffectiveFrom <=
+                (plan.Kind == OperatingPlanKind.Salary ? month : OperatingFinancialPolicy.DueDate(month.Year, month.Month, r.DueDay)));
+            if (terms is null) continue;
+            var due = OperatingFinancialPolicy.DueDate(month.Year, month.Month, terms.DueDay);
+            // Create the eligible current calendar occurrence before its due day, so Upcoming
+            // liabilities and the projected result are visible. No future calendar cycle is generated.
+            if (due < terms.EffectiveFrom || terms.EffectiveTo < due) continue;
+            var lifecycle = revisions[true].FirstOrDefault(r => r.EffectiveFrom <= due);
+            if (lifecycle is not null && lifecycle.Status != OperatingPlanStatus.Active) continue;
+            if (plan.Kind == OperatingPlanKind.Salary)
+            {
+                var endOfMonth = month.AddMonths(1).AddDays(-1);
+                if (terms.EffectiveTo < endOfMonth ||
+                    endedFrom < endOfMonth ||
+                    terms.Allocations.Any(a => !assignedIds.Contains(a.PracticeId))) continue;
+            }
+            else
+            {
+                var anchor = new DateOnly(terms.EffectiveFrom.Year, terms.EffectiveFrom.Month, 1);
+                var monthDifference = (month.Year - anchor.Year) * 12 + month.Month - anchor.Month;
+                if (monthDifference < 0 || monthDifference % (int)terms.Cadence != 0) continue;
+            }
+            var occurrence = plan.Kind == OperatingPlanKind.Salary || terms.EffectiveFrom < month ? month : terms.EffectiveFrom;
+            var occurrenceUtc = ReportingTimeScope.DateBoundaryUtc(occurrence, timeZone);
+            if (occurrenceUtc > effectiveNow) continue;
+            var created = OperatingObligation.Create(Guid.NewGuid(), doctor,
+                plan.Kind == OperatingPlanKind.Salary ? OperatingObligationKind.Salary : OperatingObligationKind.RecurringExpense,
+                id, plan.ReceptionId, key, month, due, terms.Amount, terms.AmountPolicy, terms.Category,
+                terms.DescriptionAr, terms.DescriptionEn, terms.Allocations.Select(a => new PracticeAllocationPercentage(a.PracticeId, a.Percentage)).ToArray(),
+                plan.CreatedByApplicationUserId, effectiveNow);
+            if (created.IsFailure) throw new InvalidOperationException("OperatingFinance.InvalidStoredPlan");
+            // Read once for generating occurrences in this transaction. The next plan
+            // reacquires both locks and observes the then-current commercial windows.
+            windows ??= await subscriptions.ReadWindowsAsync(doctor, effectiveNow, ct);
+            var proof = OperatingCommercialCoverage.Prove(created.Value.Revisions.Single().Id, terms.Allocations.Select(a => a.PracticeId),
+                windows, plan.Kind == OperatingPlanKind.Salary, occurrenceUtc, currentOnly: false);
+            if (proof is null) continue;
+            db.OperatingObligations.Add(created.Value);
+            db.Set<OperatingCommitmentCoverage>().AddRange(proof);
+            db.OperatingFinanceHistories.Add(new(Guid.NewGuid(), doctor, "Obligation", created.Value.Id,
+                "Generated", "ScheduledGeneration", null, effectiveNow, created.Value.Revisions.Single().Id));
+            ++added;
+        }
+        if (added > 0) await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        return added;
     }
 }
 

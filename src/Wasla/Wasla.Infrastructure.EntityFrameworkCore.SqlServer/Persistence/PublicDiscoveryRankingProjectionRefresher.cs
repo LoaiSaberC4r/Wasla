@@ -1,6 +1,7 @@
 using BuildingBlock.Application.Time;
 using Microsoft.EntityFrameworkCore;
 using Wasla.Application.Features.PublicDiscovery;
+using Wasla.Domain.Common;
 using Wasla.Domain.Practices;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
@@ -19,11 +20,26 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
     public Task RefreshPracticesAsync(
         IReadOnlyCollection<Guid> practiceIds,
         CancellationToken cancellationToken) =>
-        RefreshPracticesAsync(practiceIds, null, refreshDoctors: true, cancellationToken);
+        RefreshPracticesAsync(practiceIds, null, refreshDoctors: true, practiceLocksHeld: false, cancellationToken);
 
     public Task RefreshPracticeDatesAsync(IReadOnlyDictionary<Guid, IReadOnlyCollection<DateOnly>> practiceDates,
         CancellationToken cancellationToken) =>
-        RefreshPracticesAsync(practiceDates.Keys.ToArray(), practiceDates, refreshDoctors: true, cancellationToken);
+        RefreshPracticesAsync(practiceDates.Keys.ToArray(), practiceDates, refreshDoctors: true, practiceLocksHeld: false, cancellationToken);
+
+    public async Task RefreshAffectedAsync(IReadOnlyCollection<Guid> fullPractices,
+        IReadOnlyDictionary<Guid, IReadOnlyCollection<DateOnly>> dates, IReadOnlyCollection<Guid> affectedDoctors,
+        CancellationToken cancellationToken)
+    {
+        if (fullPractices.Count == 0 && dates.Count == 0 && affectedDoctors.Count == 0) return;
+        await using var transaction = dbContext.Database.CurrentTransaction is null
+            ? await dbContext.Database.BeginTransactionAsync(cancellationToken) : null;
+        var ids = fullPractices.Concat(dates.Keys).Distinct().ToArray();
+        if (ids.Length > 0) await AcquirePracticeRefreshLocksAsync(ids, cancellationToken);
+        await RefreshPracticesAsync(fullPractices, null, refreshDoctors: false, practiceLocksHeld: true, cancellationToken);
+        await RefreshPracticesAsync(dates.Keys.ToArray(), dates, refreshDoctors: false, practiceLocksHeld: true, cancellationToken);
+        await RefreshDoctorsAsync(affectedDoctors, cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+    }
 
     public Task AcquirePracticeRefreshLockAsync(Guid practiceId, CancellationToken cancellationToken) =>
         AcquirePracticeRefreshLocksAsync([practiceId], cancellationToken);
@@ -53,6 +69,7 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
         IReadOnlyCollection<Guid> practiceIds,
         IReadOnlyDictionary<Guid, IReadOnlyCollection<DateOnly>>? practiceDates,
         bool refreshDoctors,
+        bool practiceLocksHeld,
         CancellationToken cancellationToken)
     {
         var ids = practiceIds.Distinct().ToArray();
@@ -65,7 +82,7 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
             ? await dbContext.Database.BeginTransactionAsync(cancellationToken) : null;
         // Source reads and writes share the same lock. Schedule/configuration writers acquire
         // it before their first save so the refresher can never publish an older calculation last.
-        await AcquirePracticeRefreshLocksAsync(ids, cancellationToken);
+        if (!practiceLocksHeld) await AcquirePracticeRefreshLocksAsync(ids, cancellationToken);
         if (dbContext.ChangeTracker.HasChanges()) await dbContext.SaveChangesAsync(cancellationToken);
 
         var dates = practiceDates?.Values.SelectMany(values => values).Distinct().ToArray();
@@ -73,7 +90,9 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
             from practice in dbContext.DoctorPractices.AsNoTracking()
             join configuration in dbContext.DoctorPracticeConfigurations.AsNoTracking()
                 on practice.Id equals configuration.DoctorPracticeId
-            where ids.Contains(practice.Id)
+            join doctor in dbContext.Doctors.AsNoTracking() on practice.DoctorId equals doctor.Id
+            join account in dbContext.ApplicationUsers.AsNoTracking() on doctor.ApplicationUserId equals account.Id
+            where ids.Contains(practice.Id) && practice.IsActive && doctor.ApprovalStatus == DoctorApprovalStatus.Approved && account.IsActive
             select new ProjectionPractice(
                 practice.Id,
                 practice.DoctorId,
@@ -278,7 +297,7 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
             .ToArrayAsync(cancellationToken);
         foreach (var batch in practiceIds.Chunk(RefreshBatchSize))
         {
-            await RefreshPracticesAsync(batch, null, refreshDoctors: false, cancellationToken);
+            await RefreshPracticesAsync(batch, null, refreshDoctors: false, practiceLocksHeld: false, cancellationToken);
         }
 
         var doctorIds = await dbContext.Doctors.AsNoTracking()

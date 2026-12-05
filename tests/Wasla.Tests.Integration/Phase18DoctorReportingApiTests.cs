@@ -61,6 +61,17 @@ public sealed class Phase18DoctorReportingApiTests
             Assert.Equal(3, page.Value.Records.Count);
             Assert.Contains(commands.Texts, sql => sql.Contains("FETCH NEXT", StringComparison.Ordinal));
 
+            commands.Texts.Clear();
+            var attendance = await service.DrilldownAsync(ReportActor.Doctor, "queue", "CheckIns",
+                filter with { PageNumber = 2, PageSize = 3 }, ct);
+            Assert.True(attendance.IsSuccess);
+            Assert.Equal(25_001, attendance.Value.TotalCount);
+            Assert.Equal(page.Value.Records.Select(r => r.Id), attendance.Value.Items.Select(r => r.Id));
+            Assert.Single(commands.Texts, sql => sql.Contains("COUNT_BIG", StringComparison.Ordinal));
+            Assert.Single(commands.Texts, sql => sql.Contains("FETCH NEXT", StringComparison.Ordinal));
+            Assert.DoesNotContain(commands.Texts, sql => sql.Contains("[TicketHistories]", StringComparison.Ordinal) ||
+                sql.Contains("[ReservationHistories]", StringComparison.Ordinal));
+
             async Task SeedThroughAsync(int total)
             {
                 // The fixtures are terminal tickets with immutable timestamps and without a reservation.
@@ -144,9 +155,13 @@ public sealed class Phase18DoctorReportingApiTests
             Assert.True(result.IsSuccess); Assert.Equal(1, result.Value.TotalCount);
             Assert.Equal(-650, Assert.Single(result.Value.Items).MetricValue);
             Assert.Equal(1, commands.FinancialSourceReads);
+            commands.Texts.Clear();
             var historical = await service.DrilldownAsync(ReportActor.Doctor, "operating-finance", "AllOutstandingAsOf",
                 filter with { AsOfUtc = recorded }, TestContext.Current.CancellationToken);
             Assert.True(historical.IsSuccess); Assert.Equal(500, Assert.Single(historical.Value.Items).MetricValue);
+            Assert.Equal(0, commands.FinancialSourceReads);
+            Assert.DoesNotContain(commands.Texts, sql => sql.Contains("FROM [Payments]", StringComparison.Ordinal) ||
+                sql.Contains("FROM [Refunds]", StringComparison.Ordinal));
             historical = await service.DrilldownAsync(ReportActor.Doctor, "operating-finance", "NetOperatingCashResult",
                 filter with { AsOfUtc = recorded }, TestContext.Current.CancellationToken);
             Assert.True(historical.IsSuccess); Assert.Equal(0, historical.Value.TotalCount); Assert.Empty(historical.Value.Items);
@@ -263,8 +278,14 @@ public sealed class Phase18DoctorReportingApiTests
             Assert.Equal(5, result.Value.TotalCount);
             Assert.Equal(ids.Skip(2).Take(2), result.Value.Items.Select(r => r.Id));
             Assert.All(result.Value.Items, r => { Assert.True(r.IsArchived); Assert.NotNull(r.DetailRoute); });
-            // Only the operational source query selects the ticket's time-zone snapshot.
-            Assert.Single(commands.Texts, s => s.Contains("PracticeTimeZoneIdSnapshot", StringComparison.Ordinal));
+            // The SQL fast path counts the cohort and retrieves only its selected page.
+            Assert.Single(commands.Texts, s => s.Contains("PracticeTimeZoneIdSnapshot", StringComparison.Ordinal) &&
+                !s.Contains("COUNT_BIG", StringComparison.Ordinal));
+            if (sql)
+            {
+                Assert.Single(commands.Texts, s => s.Contains("COUNT_BIG", StringComparison.Ordinal));
+                Assert.Single(commands.Texts, s => s.Contains("FETCH NEXT", StringComparison.Ordinal));
+            }
             Assert.Equal(1, commands.ArchiveLookups);
             var preview = await service.GetAsync(ReportActor.Doctor, "queue", filter with { ComparePreviousPeriod = true }, TestContext.Current.CancellationToken);
             Assert.True(preview.IsSuccess);

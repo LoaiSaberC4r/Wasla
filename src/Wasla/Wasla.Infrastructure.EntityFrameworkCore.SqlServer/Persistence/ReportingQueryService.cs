@@ -20,6 +20,10 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         public string? Metric { get; } = metric;
         public OperationalSources Operational { get; set; } = new([], []);
         public FinancialSources? Financial { get; set; }
+        public ReportScope? Scope { get; set; }
+        public ReportingWindow? Window { get; set; }
+        public Func<ReportRecord[]>? Page { get; set; }
+        public long DetailCount { get; set; }
     }
     private sealed record ReportDataScope(ReportScope Scope, ReportFeatureScopes Features);
     public Task<Result<ReportModel>> GetAsync(ReportActor actor, string code, ReportFilter filter, CancellationToken ct)
@@ -66,19 +70,22 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
             return Result<Func<ReportModel>>.Fail(resolved.Errors);
         }
         var window = resolved.Value;
-        if (!await ValidDimensionFiltersAsync(scope, filter, ct)) return Result<Func<ReportModel>>.Fail(ReportingErrors.NotFound);
         await using var transaction = db.Database.IsSqlServer() && db.Database.CurrentTransaction is null
             ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct) : null;
+        if (!await ValidDimensionFiltersAsync(scope, filter, ct)) return Result<Func<ReportModel>>.Fail(ReportingErrors.NotFound);
         var exportLimit = export ? format == "pdf" ? new ExportLimits().PdfMaximumRows : new ExportLimits().ExcelMaximumRows : (int?)null;
         var operational = drilldownSources is null && !definition.Financial && actor != ReportActor.SuperAdmin && code != "activity";
         var selectedMetric = drilldownSources?.Metric;
-        var needsOperational = !definition.Financial && (selectedMetric is null ||
+        var checkInPage = selectedMetric == "CheckIns" && !definition.Financial && actor is ReportActor.Doctor or ReportActor.Reception &&
+            filter.TicketStatus is null && filter.SortBy is "Date" or "Amount" && db.Database.IsSqlServer();
+        var needsOperational = !checkInPage && !definition.Financial && (selectedMetric is null ||
             actor != ReportActor.SuperAdmin && !FinancialDrilldownMetrics.Contains(selectedMetric));
         var canCountTicketsInSql = operational && code is ("queue" or "patients") && !filter.TicketStatus.HasValue;
         if (exportLimit is { } earlyLimit && canCountTicketsInSql &&
             await ReportDetailTickets(scope, filter, window).Skip(earlyLimit).AnyAsync(ct))
             return Result<Func<ReportModel>>.Fail(ExportTooLarge());
-        var source = needsOperational ? await OperationalSourcesAsync(scope, filter, window, includeBreakdownReasons: drilldownSources is null, ct)
+        var source = needsOperational ? await OperationalSourcesAsync(scope, filter, window, includeBreakdownReasons: drilldownSources is null, ct,
+            includeReservations: NeedsReservationFacts(selectedMetric), includeTickets: selectedMetric is null || !ReservationOnlyDrilldowns.Contains(selectedMetric))
             : new OperationalSources([], []);
         // Exact historical eligibility is available now, before policy lookups, enrichment, or report composition.
         if (exportLimit is { } limit && operational && OperationalDetailCount(code, source, window) > limit)
@@ -101,7 +108,7 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
             (selectedMetric is null || FinancialDrilldownMetrics.Contains(selectedMetric)))
         {
             var financialScope = scope with { PracticeIds = financialPractices };
-            financial = await FinancialSourcesAsync(financialScope, definition.Financial ? code : "operating-finance", window, ct, filter);
+            financial = await FinancialSourcesAsync(financialScope, definition.Financial ? code : "operating-finance", window, ct, filter, selectedMetric);
             if (definition.Financial && exportLimit is { } maxRecords &&
                 financial.Obligations.Count(row => OperationalKpiCalculator.InWindow(row.DueDate, window)) +
                     financial.Movements.Count + financial.Collections.Count > maxRecords)
@@ -111,6 +118,16 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         {
             drilldownSources.Operational = source;
             drilldownSources.Financial = financial;
+            drilldownSources.Scope = scope;
+            drilldownSources.Window = window;
+            if (checkInPage)
+            {
+                var tickets = ReportDetailTickets(scope, filter, window);
+                drilldownSources.DetailCount = await tickets.LongCountAsync(ct);
+                var page = await TicketFactsAsync(ReportTicketPage(tickets, filter), window, null, includeEvents: false, ct);
+                var access = await OperationalDetailAccessAsync(scope, false, page.Length > 0, ct);
+                drilldownSources.Page = await CaptureArchiveLinksAsync(page.Select(t => access.Ticket(t) with { SourceRecordId = t.Id, MetricValue = 1 }), scope, ct);
+            }
         }
         IReadOnlyList<ReportRecord> records;
         int recordCount;
@@ -132,7 +149,7 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         var platformBreakdowns = actor == ReportActor.SuperAdmin && drilldownSources is null
             ? await PlatformBreakdownsAsync(scope, code, window, ct) : [];
         var sorted = operational ? records : OrderRecords(records, filter);
-        var visible = await ArchiveLinksAsync(operational || export ? sorted : sorted.Skip((filter.PageNumber - 1) * filter.PageSize).Take(filter.PageSize), scope, ct);
+        var visible = await CaptureArchiveLinksAsync(operational || export ? sorted : sorted.Skip((filter.PageNumber - 1) * filter.PageSize).Take(filter.PageSize), scope, ct);
 
         Func<ReportModel>? finishPreviousReport = null;
         if (filter.ComparePreviousPeriod)
@@ -154,6 +171,7 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         {
             ct.ThrowIfCancellationRequested();
             var metrics = needsOperational ? calculator.Calculate(source.Reservations, source.Tickets, window, selectedMetric).ToList() : [];
+            if (checkInPage) metrics.Add(calculator.CheckIns(drilldownSources!.DetailCount));
             if (needsCapacity)
             {
                 var capacity = CapacityMetrics(policySnapshots, scope, source, window, filter).ToDictionary(metric => metric.MetricCode);
@@ -239,7 +257,7 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
                 [new("Drilldown", definition.Drilldown), new("ExportPdf", scope.Permissions.Contains(ReportDefinitionCatalog.ExportPermission(actor, definition.Financial))),
                  new("ExportExcel", scope.Permissions.Contains(ReportDefinitionCatalog.ExportPermission(actor, definition.Financial)))],
                 warnings.Distinct().ToArray(), privacySuppressed ? 0 : source.Reservations.Count + source.Tickets.Count,
-                privacySuppressed ? 0 : source.ExcludedSourceCount, visible, recordCount, comparisons, export ? dataScope.Features : null);
+                privacySuppressed ? 0 : source.ExcludedSourceCount, visible(), recordCount, comparisons, export ? dataScope.Features : null);
         }
     }
 
@@ -434,21 +452,29 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         await using var transaction = db.Database.IsSqlServer() && db.Database.CurrentTransaction is null
             ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct) : null;
         var sources = new DrilldownSources(metric);
-        var result = await BuildAsync(actor, code, filter with { ComparePreviousPeriod = false }, false, null, null, ct, sources);
+        var result = await PrepareReportAsync(actor, code, filter with { ComparePreviousPeriod = false }, false, null, null, ct, sources);
         if (result.IsFailure) return Result<ReportPage<ReportRecord>>.Fail(result.Errors);
-        var report = result.Value;
-        if (!report.Metrics.Any(m => m.MetricCode == metric && m.Value != null) || !SupportsDrilldown(report.Scope, metric))
+        var scope = sources.Scope!;
+        var window = sources.Window!;
+        if (!SupportsDrilldown(scope, metric))
             return Result<ReportPage<ReportRecord>>.Fail(ReportingErrors.InvalidFilter);
         if (FinancialDrilldownMetrics.Contains(metric) && sources.Financial is null)
             return Result<ReportPage<ReportRecord>>.Fail(ReportingErrors.InvalidFilter);
-        var rows = FinancialDrilldownMetrics.Contains(metric) ? FinancialDrilldown(sources.Financial!, report.Scope, report.Window, metric)
-            : actor == ReportActor.SuperAdmin ? await PlatformDrilldownAsync(report.Scope, code, report.Window, metric, ct)
-            : await OperationalDrilldownAsync(report.Scope, metric, sources.Operational, report.AppliedFilters, report.Window, ct);
-        var visible = await ArchiveLinksAsync(OrderRecords(rows, filter).Skip((filter.PageNumber - 1) * filter.PageSize).Take(filter.PageSize), report.Scope, ct);
+        var visible = sources.Page;
+        var detailCount = sources.DetailCount;
+        if (visible is null)
+        {
+            var rows = FinancialDrilldownMetrics.Contains(metric) ? FinancialDrilldown(sources.Financial!, scope, window, metric)
+                : actor == ReportActor.SuperAdmin ? await PlatformDrilldownAsync(scope, code, window, metric, ct)
+                : await OperationalDrilldownAsync(scope, metric, sources.Operational, filter, window, ct);
+            detailCount = rows.LongLength;
+            visible = await CaptureArchiveLinksAsync(OrderRecords(rows, filter).Skip((filter.PageNumber - 1) * filter.PageSize).Take(filter.PageSize), scope, ct);
+        }
         if (transaction != null) await transaction.CommitAsync(ct);
-        var selected = report.Metrics.Single(m => m.MetricCode == metric);
-        return Result<ReportPage<ReportRecord>>.Ok(new(visible,
-            rows.LongLength, filter.PageNumber, filter.PageSize, selected.DataStatus, selected.WarningCode == null ? [] : [selected.WarningCode]));
+        var selected = result.Value().Metrics.SingleOrDefault(m => m.MetricCode == metric);
+        if (selected?.Value is null) return Result<ReportPage<ReportRecord>>.Fail(ReportingErrors.InvalidFilter);
+        return Result<ReportPage<ReportRecord>>.Ok(new(visible(),
+            detailCount, filter.PageNumber, filter.PageSize, selected.DataStatus, selected.WarningCode == null ? [] : [selected.WarningCode]));
     }
     private async Task<bool> ValidDimensionFiltersAsync(ReportScope scope, ReportFilter f, CancellationToken ct)
         => (f.SegmentId == null || await db.DoctorPracticeSegments.AnyAsync(s => s.Id == f.SegmentId && scope.PracticeIds.Contains(s.DoctorPracticeId), ct)) &&

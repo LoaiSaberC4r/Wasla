@@ -101,7 +101,9 @@ public sealed class Phase18PartTwoSqlTests
     [Fact]
     public async Task Readiness_rejects_missing_fk_and_two_workers_move_once_with_snapshot_pagination_and_revocation()
     {
-        await using var app=await Phase13ApiFixture.CreateAsync(true);using var reception=await app.ClientAsync("reception");using var doctor=await app.ClientAsync("doctor");
+        var reportingRead = new ReportingArchiveOverlap();
+        await using var app=await Phase13ApiFixture.CreateAsync(true, reportingRead);using var reception=await app.ClientAsync("reception");using var doctor=await app.ClientAsync("doctor");
+        var archivedDay = app.Today;
         for(var i=0;i<3;i++){var t=await app.WalkInAsync(reception);using var c=await PostAsync(doctor,app.TicketUrl(t.GetProperty("ticketId").GetGuid())+"/cancel",new{reason="Synthetic",rowVersion=t.GetProperty("rowVersion").GetString()});Assert.Equal(HttpStatusCode.OK,c.StatusCode);}
         await Close(app);Enable(app);
         await app.WithDbAsync(db=>db.Database.ExecuteSqlRawAsync("ALTER TABLE dbo.Payments DROP CONSTRAINT FK_Payments_TicketRegistry_TicketId"));
@@ -111,7 +113,33 @@ public sealed class Phase18PartTwoSqlTests
         await app.WithDbAsync(db=>db.Database.ExecuteSqlRawAsync("DROP INDEX IX_TicketRegistry_DoctorPracticeId_BusinessDate_TicketNumber ON dbo.TicketRegistry; CREATE UNIQUE INDEX IX_TicketRegistry_DoctorPracticeId_BusinessDate_TicketNumber ON dbo.TicketRegistry(DoctorPracticeId,BusinessDate,TicketNumber)"));
         await app.WithDbAsync(db=>db.Database.ExecuteSqlRawAsync("ALTER TABLE archive.Tickets DROP CONSTRAINT CK_ArchiveTickets_Terminal"));Assert.Null(await Process(app));
         await app.WithDbAsync(db=>db.Database.ExecuteSqlRawAsync("ALTER TABLE archive.Tickets WITH CHECK ADD CONSTRAINT CK_ArchiveTickets_Terminal CHECK (Status IN (4,5,6) AND IsOperationallyOpen=0)"));
-        var results=await Task.WhenAll(Process(app),Process(app));Assert.Equal(3,results.Where(x=>x!=null).Sum(x=>x!.ArchivedTickets));
+        var ct = TestContext.Current.CancellationToken;
+        var reportUrl = $"/api/v1/doctors/me/reports/queue?fromDate={archivedDay:yyyy-MM-dd}&toDate={archivedDay:yyyy-MM-dd}&comparePreviousPeriod=true";
+        reportingRead.Armed = true;
+        var runningReport = GetAsync(doctor, reportUrl);
+        Task<ArchiveRun?[]> workers;
+        try
+        {
+            await reportingRead.Captured.Task.WaitAsync(TimeSpan.FromSeconds(45), ct);
+            var worker = new ArchiveWorkerStarted();
+            workers = Task.WhenAll(Process(app, worker), Process(app));
+            await worker.Started.Task.WaitAsync(TimeSpan.FromSeconds(45), ct);
+        }
+        finally { reportingRead.Release.TrySetResult(); }
+        var before = await runningReport;
+        var results = await workers;
+        Assert.Equal(3,results.Where(x=>x!=null).Sum(x=>x!.ArchivedTickets));
+        var after = await GetAsync(doctor, reportUrl);
+        var beforeRows = before.GetProperty("records").EnumerateArray().ToArray();
+        var afterRows = after.GetProperty("records").EnumerateArray().ToArray();
+        Assert.Equal(3, beforeRows.Length);
+        Assert.Equal(beforeRows.Select(row => row.GetProperty("id").GetGuid()), afterRows.Select(row => row.GetProperty("id").GetGuid()));
+        Assert.All(beforeRows, row => Assert.False(row.GetProperty("isArchived").GetBoolean()));
+        Assert.All(afterRows, row => Assert.True(row.GetProperty("isArchived").GetBoolean()));
+        var checkIns = before.GetProperty("previousPeriodComparisons").EnumerateArray().Single(row => row.GetProperty("metricCode").GetString() == "CheckIns");
+        Assert.Equal(3, checkIns.GetProperty("currentValue").GetInt32());
+        Assert.Equal(0, checkIns.GetProperty("previousValue").GetInt32());
+        Assert.Equal(before.GetProperty("previousPeriodComparisons").GetRawText(), after.GetProperty("previousPeriodComparisons").GetRawText());
         var url=$"/api/v1/doctors/me/practices/{app.PracticeId}/archives/tickets?pageSize=1";var first=await GetAsync(doctor,url);var cursor=first.GetProperty("nextCursor").GetString();Assert.NotNull(cursor);
         await app.WithDbAsync(async db=>
         {
@@ -127,6 +155,38 @@ public sealed class Phase18PartTwoSqlTests
         var firstCursor=first.GetProperty("nextCursor").GetString()!;using var altered=await doctor.GetAsync(url+"&status=Cancelled&cursor="+Uri.EscapeDataString(firstCursor),TestContext.Current.CancellationToken);Assert.Equal(HttpStatusCode.UnprocessableEntity,altered.StatusCode);
         await app.WithDbAsync(db=>db.RolePermissions.Where(x=>x.RoleId==SystemRoleIds.Doctor&&x.PermissionId==SystemPermissionIds.For(Phase18PartTwoPermissionNames.TicketsPractice)).ExecuteDeleteAsync());
         using var revoked=await doctor.GetAsync(url,TestContext.Current.CancellationToken);Assert.Equal(HttpStatusCode.Forbidden,revoked.StatusCode);
+    }
+
+    private sealed class ReportingArchiveOverlap : DbCommandInterceptor
+    {
+        public bool Armed { get; set; }
+        public TaskCompletionSource Captured { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command,
+            CommandExecutedEventData eventData, DbDataReader result, CancellationToken cancellationToken = default)
+        {
+            if (Armed && command.Transaction?.IsolationLevel == IsolationLevel.Serializable &&
+                command.CommandText.Contains("FROM [TicketRegistry]", StringComparison.Ordinal))
+            {
+                Armed = false;
+                Captured.TrySetResult();
+                await Release.Task.WaitAsync(cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    private sealed class ArchiveWorkerStarted : DbCommandInterceptor
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            Started.TrySetResult();
+            return new(result);
+        }
     }
     [Fact]
     public async Task Completed_encounter_stays_readable_while_inprogress_sibling_survives_and_reports_keep_asof()

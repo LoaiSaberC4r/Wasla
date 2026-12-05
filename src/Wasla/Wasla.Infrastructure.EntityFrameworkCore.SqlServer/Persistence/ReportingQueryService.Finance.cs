@@ -16,8 +16,11 @@ internal sealed partial class ReportingQueryService
     private sealed record CollectionFact(Guid Id, Guid PracticeId, Guid PatientId, string Type, decimal Amount,
         DateOnly BusinessDate, DateTime RecordedAtUtc, string Reference, string DetailRoute);
 
-    private async Task<FinancialSources> FinancialSourcesAsync(ReportScope scope, string code, ReportingWindow w, CancellationToken ct, ReportFilter? filter = null)
+    private async Task<FinancialSources> FinancialSourcesAsync(ReportScope scope, string code, ReportingWindow w, CancellationToken ct,
+        ReportFilter? filter = null, string? selectedMetric = null)
     {
+        var needsObligations = selectedMetric is null or "OutstandingDueInPeriod" or "AllOutstandingAsOf" or "OverdueAsOf" or "ProjectedResultForPeriod";
+        var needsMovements = selectedMetric is null or "PaidOperatingExpenses" or "NetOperatingCashResult" or "ProjectedResultForPeriod";
         var allowed = db.OperatingObligations.AsNoTracking().Where(o => o.DoctorId == scope.DoctorId && o.RecordedAtUtc <= w.AsOfUtc &&
             o.Revisions.Any(r => r.RecordedAtUtc <= w.AsOfUtc && r.Allocations.Any(a => scope.PracticeIds.Contains(a.PracticeId))) &&
             (filter == null || filter.ReceptionId == null || o.ReceptionId == filter.ReceptionId) &&
@@ -38,14 +41,14 @@ internal sealed partial class ReportingQueryService
             db.OperatingObligationRevisions.Any(r => r.ObligationId == o.Id && r.RecordedAtUtc <= w.AsOfUtc &&
                 r.DueBusinessDate >= w.FromDate && r.DueBusinessDate <= w.ToDate &&
                 !db.OperatingObligationRevisions.Any(later => later.ObligationId == o.Id && later.RecordedAtUtc <= w.AsOfUtc && later.RevisionNumber > r.RevisionNumber)));
-        var roots = await obligationAllowed.Select(o => new
+        var roots = !needsObligations ? [] : await obligationAllowed.Select(o => new
         {
             o.Id, o.Kind, o.BusinessDate, o.RecordedAtUtc,
             Unsettled = !db.OperatingSettlements.Any(s => s.ObligationId == o.Id && s.RecordedAtUtc <= w.AsOfUtc &&
                 !db.OperatingSettlementReversals.Any(r => r.OriginalSettlementId == s.Id && r.RecordedAtUtc <= w.AsOfUtc))
         }).ToArrayAsync(ct);
         var rootIds = roots.Select(o => o.Id).ToArray();
-        var revisions = await db.OperatingObligationRevisions.AsNoTracking().Where(r => rootIds.Contains(r.ObligationId) && r.RecordedAtUtc <= w.AsOfUtc &&
+        var revisions = rootIds.Length == 0 ? [] : await db.OperatingObligationRevisions.AsNoTracking().Where(r => rootIds.Contains(r.ObligationId) && r.RecordedAtUtc <= w.AsOfUtc &&
             !db.OperatingObligationRevisions.Any(later => later.ObligationId == r.ObligationId && later.RecordedAtUtc <= w.AsOfUtc && later.RevisionNumber > r.RevisionNumber))
             .Include(r => r.Allocations).AsSplitQuery().ToArrayAsync(ct);
         var revisionByObligation = revisions.ToDictionary(r => r.ObligationId);
@@ -56,21 +59,23 @@ internal sealed partial class ReportingQueryService
                 r.ActualAmountConfirmed, r.Status, r.Allocations.Where(a => scope.PracticeIds.Contains(a.PracticeId))
                     .Select(a => new AllocatedOperatingCost(a.PracticeId, a.Percentage, a.AmountMinorUnits)).ToArray());
         }).Where(o => o.Allocations.Length > 0).ToArray();
-        var settlements = await db.OperatingSettlements.AsNoTracking().Where(s => obligationIds.Contains(s.ObligationId) &&
+        var settlements = !needsMovements ? [] : await db.OperatingSettlements.AsNoTracking().Where(s => obligationIds.Contains(s.ObligationId) &&
             s.RecordedAtUtc <= w.AsOfUtc && s.BusinessDate >= w.FromDate && s.BusinessDate <= w.ToDate &&
             (filter == null || filter.ExpenseCategory == null || db.OperatingObligationRevisions.Any(r => r.Id == s.ObligationRevisionId && r.Category == filter.ExpenseCategory))).ToArrayAsync(ct);
-        var reversals = await db.OperatingSettlementReversals.AsNoTracking().Where(r => obligationIds.Contains(r.ObligationId) &&
+        var reversals = !needsMovements ? [] : await db.OperatingSettlementReversals.AsNoTracking().Where(r => obligationIds.Contains(r.ObligationId) &&
             r.RecordedAtUtc <= w.AsOfUtc && r.BusinessDate >= w.FromDate && r.BusinessDate <= w.ToDate &&
             (filter == null || filter.ExpenseCategory == null || db.OperatingSettlements.Any(s => s.Id == r.OriginalSettlementId &&
                 db.OperatingObligationRevisions.Any(revision => revision.Id == s.ObligationRevisionId && revision.Category == filter.ExpenseCategory)))).ToArrayAsync(ct);
         var reversedIds = reversals.Select(r => r.OriginalSettlementId).ToArray();
-        var reversedSettlements = await db.OperatingSettlements.AsNoTracking().Where(s => reversedIds.Contains(s.Id)).ToArrayAsync(ct);
+        var reversedSettlements = reversedIds.Length == 0 ? [] : await db.OperatingSettlements.AsNoTracking().Where(s => reversedIds.Contains(s.Id)).ToArrayAsync(ct);
         var revisionIds = settlements.Concat(reversedSettlements).Select(s => s.ObligationRevisionId).Distinct().ToArray();
-        var allocationRows = await db.OperatingCostAllocationSnapshots.AsNoTracking().Where(a => revisionIds.Contains(a.RevisionId) && scope.PracticeIds.Contains(a.PracticeId)).ToArrayAsync(ct);
+        var allocationRows = revisionIds.Length == 0 ? [] : await db.OperatingCostAllocationSnapshots.AsNoTracking()
+            .Where(a => revisionIds.Contains(a.RevisionId) && scope.PracticeIds.Contains(a.PracticeId)).ToArrayAsync(ct);
         var allocationByRevision = allocationRows.GroupBy(a => a.RevisionId).ToDictionary(g => g.Key,
             g => g.Select(a => new AllocatedOperatingCost(a.PracticeId, a.Percentage, a.AmountMinorUnits)).ToArray());
         var movementObligationIds = settlements.Select(s => s.ObligationId).Concat(reversals.Select(r => r.ObligationId)).Distinct().ToArray();
-        var kinds = await db.OperatingObligations.AsNoTracking().Where(o => movementObligationIds.Contains(o.Id)).ToDictionaryAsync(o => o.Id, o => o.Kind, ct);
+        var kinds = movementObligationIds.Length == 0 ? new Dictionary<Guid, OperatingObligationKind>() :
+            await db.OperatingObligations.AsNoTracking().Where(o => movementObligationIds.Contains(o.Id)).ToDictionaryAsync(o => o.Id, o => o.Kind, ct);
         string Route(Guid obligation, Guid settlement) => $"/api/v1/doctors/me/{(kinds[obligation] == OperatingObligationKind.Salary ? "salary-settlements" : "expense-settlements")}/{settlement}";
         var movements = settlements.Where(s => allocationByRevision.ContainsKey(s.ObligationRevisionId)).Select(s =>
             new FinancialMovementFact(s.Id, s.ObligationId, "Settlement", s.BusinessDate, s.RecordedAtUtc,
@@ -84,13 +89,13 @@ internal sealed partial class ReportingQueryService
         }));
         decimal gross = 0, refunds = 0;
         List<CollectionFact> collections = [];
-        if (code == "operating-finance")
+        if (code == "operating-finance" && selectedMetric is null or "GrossCollected" or "Refunds" or "NetCollected" or "NetOperatingCashResult" or "ProjectedResultForPeriod")
         {
             var bounds = ReportingTimeScope.Bounds(w.FromDate, w.ToDate, w.ReportTimeZoneId);
-            var payments = await db.Payments.AsNoTracking().Where(p => scope.PracticeIds.Contains(p.DoctorPracticeId) && p.CollectedOnUtc <= w.AsOfUtc &&
+            var payments = selectedMetric == "Refunds" ? [] : await db.Payments.AsNoTracking().Where(p => scope.PracticeIds.Contains(p.DoctorPracticeId) && p.CollectedOnUtc <= w.AsOfUtc &&
                 p.CollectedOnUtc >= bounds.FromUtc && p.CollectedOnUtc < bounds.BeforeUtc)
                 .Select(p => new { p.Id, p.DoctorPracticeId, p.PatientId, p.Amount, p.CollectedOnUtc, p.TransactionNumber }).ToArrayAsync(ct);
-            var refundRows = await db.Refunds.AsNoTracking().Where(r => scope.PracticeIds.Contains(r.DoctorPracticeId) && r.RefundedOnUtc <= w.AsOfUtc &&
+            var refundRows = selectedMetric == "GrossCollected" ? [] : await db.Refunds.AsNoTracking().Where(r => scope.PracticeIds.Contains(r.DoctorPracticeId) && r.RefundedOnUtc <= w.AsOfUtc &&
                 r.RefundedOnUtc >= bounds.FromUtc && r.RefundedOnUtc < bounds.BeforeUtc)
                 .Select(r => new { r.Id, r.DoctorPracticeId, r.PatientId, r.Amount, r.RefundedOnUtc, r.TransactionNumber }).ToArrayAsync(ct);
             gross = payments.Sum(p => p.Amount); refunds = refundRows.Sum(r => r.Amount);

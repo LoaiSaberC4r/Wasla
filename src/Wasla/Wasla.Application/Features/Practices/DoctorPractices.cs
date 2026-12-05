@@ -8,6 +8,7 @@ using BuildingBlock.Domain.Results;
 using FluentValidation;
 using Wasla.Application.Features.Doctors;
 using Wasla.Application.Features.PublicDiscovery;
+using Wasla.Application.Features.Reservations;
 using Wasla.Application.Media;
 using Wasla.Application.Persistence;
 using Wasla.Domain.Common;
@@ -411,7 +412,8 @@ internal sealed class UpdateDoctorPracticeCommandHandler(IWaslaDataStore dataSto
     }
 }
 
-internal sealed class ActivateDoctorPracticeCommandHandler(IWaslaDataStore dataStore, ICurrentUser currentUser)
+internal sealed class ActivateDoctorPracticeCommandHandler(IWaslaDataStore dataStore, ICurrentUser currentUser,
+    IReservationProjectionInvalidationOutbox projectionOutbox)
     : ICommandHandler<ActivateDoctorPracticeCommand, DoctorPracticeResponse>
 {
     public async Task<Result<DoctorPracticeResponse>> Handle(
@@ -445,6 +447,8 @@ internal sealed class ActivateDoctorPracticeCommandHandler(IWaslaDataStore dataS
         }
 
         dataStore.SetOriginalRowVersion(access.Value.Practice, supplied.Value);
+        await projectionOutbox.QueueAsync(new($"practice-activated:{request.PracticeId:N}:{Convert.ToHexString(supplied.Value)}",
+            request.PracticeId, access.Value.Doctor.Id, true, false, FullPracticeRefresh: true), cancellationToken);
         await dataStore.SaveChangesAsync(cancellationToken);
         return await DoctorPracticeMapper.ReloadAsync(dataStore, request.PracticeId, cancellationToken);
     }
@@ -453,7 +457,8 @@ internal sealed class ActivateDoctorPracticeCommandHandler(IWaslaDataStore dataS
 internal sealed class DeactivateDoctorPracticeCommandHandler(
     IWaslaDataStore dataStore,
     ICurrentUser currentUser,
-    IDateTimeProvider clock)
+    IDateTimeProvider clock,
+    IReservationProjectionInvalidationOutbox projectionOutbox)
     : ICommandHandler<DeactivateDoctorPracticeCommand, DoctorPracticeResponse>
 {
     public async Task<Result<DoctorPracticeResponse>> Handle(
@@ -503,6 +508,8 @@ internal sealed class DeactivateDoctorPracticeCommandHandler(
         }
 
         dataStore.SetOriginalRowVersion(access.Value.Practice, supplied.Value);
+        await projectionOutbox.QueueAsync(new($"practice-deactivated:{request.PracticeId:N}:{Convert.ToHexString(supplied.Value)}",
+            request.PracticeId, access.Value.Doctor.Id, true, false, FullPracticeRefresh: true), cancellationToken);
         await dataStore.SaveChangesAsync(cancellationToken);
         return await DoctorPracticeMapper.ReloadAsync(dataStore, request.PracticeId, cancellationToken);
     }

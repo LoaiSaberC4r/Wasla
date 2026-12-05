@@ -28,6 +28,8 @@ public sealed class OperationalKpiCalculator(IKpiDefinitionRegistry registry)
     }
     public ReportMetric Missing(string code, ReportDataStatus status, string warning)
     { var d = registry.FindDefinition(code); return new(code, d.NameAr, d.NameEn, null, d.Unit, null, null, 0, 0, status, warning); }
+
+    public ReportMetric CheckIns(long count) => Count("CheckIns", count, count);
     public ReportMetric Ratio(string code, decimal numerator, decimal denominator, long excluded = 0,
         ReportDataStatus status = ReportDataStatus.Complete)
     {
@@ -108,7 +110,7 @@ public sealed class OperationalKpiCalculator(IKpiDefinitionRegistry registry)
         if (selectedMetric is null or "ReservationToTicketConversion") metrics.Add(Ratio("ReservationToTicketConversion", matured.Count(r => ticketIds.Contains(r.Id)), matured.Length, unknownStates));
         if (selectedMetric is null or "BookingLeadTimeMinutes") metrics.Add(Ratio("BookingLeadTimeMinutes", leads.Sum(), leads.Length, booked.Length - leads.Length));
         if (selectedMetric is null or "PunctualArrival") metrics.Add(Ratio("PunctualArrival", punctual.Sum(), punctual.Count, attended.Count(t => t.ReservationId != null) - punctual.Count));
-        if (selectedMetric is null or "CheckIns") metrics.Add(Count("CheckIns", attended.Length, attended.Length));
+        if (selectedMetric is null or "CheckIns") metrics.Add(CheckIns(attended.Length));
         if (selectedMetric is null or "WalkIns") metrics.Add(Count("WalkIns", attended.Count(t => t.Source == TicketSource.WalkIn)));
         if (selectedMetric is null or "WalkInShare") metrics.Add(Ratio("WalkInShare", attended.Count(t => t.Source == TicketSource.WalkIn), attended.Length));
         if (selectedMetric is null or "Waiting") metrics.Add(Count("Waiting", attended.Count(t => t.Status == TicketStatus.Waiting), attended.Length, excluded: ticketUnknown));

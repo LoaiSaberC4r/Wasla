@@ -152,6 +152,15 @@ public interface IPublicDiscoveryRankingProjectionRefresher
     Task RefreshPracticeDatesAsync(IReadOnlyDictionary<Guid, IReadOnlyCollection<DateOnly>> practiceDates,
         CancellationToken cancellationToken) => RefreshPracticesAsync(practiceDates.Keys.ToArray(), cancellationToken);
 
+    async Task RefreshAffectedAsync(IReadOnlyCollection<Guid> fullPractices,
+        IReadOnlyDictionary<Guid, IReadOnlyCollection<DateOnly>> dates, IReadOnlyCollection<Guid> affectedDoctors,
+        CancellationToken cancellationToken)
+    {
+        if (fullPractices.Count > 0) await RefreshPracticesAsync(fullPractices, cancellationToken);
+        if (dates.Count > 0) await RefreshPracticeDatesAsync(dates, cancellationToken);
+        if (affectedDoctors.Count > 0) await RefreshDoctorsAsync(affectedDoctors, cancellationToken);
+    }
+
     Task RefreshDoctorsAsync(
         IReadOnlyCollection<Guid> doctorIds,
         CancellationToken cancellationToken);

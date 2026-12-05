@@ -2,6 +2,7 @@ using BuildingBlock.Domain.Results;
 using Wasla.Domain.Reservations;
 using Wasla.Domain.Tickets;
 using Wasla.Domain.OperatingFinance;
+using Wasla.Domain.Security;
 
 namespace Wasla.Application.Features.Reporting;
 
@@ -71,6 +72,9 @@ public sealed record KpiDefinition(string MetricCode, string NameAr, string Name
     string? Denominator, string Exclusions, string TimeZoneBasis, string Completeness,
     string AsOfBehavior, string Example, string Unit);
 
+public sealed record ReceptionAttentionAccess(ReportScope Dashboard, IReadOnlyDictionary<Guid, ReportScope> Practices,
+    ReportScope? Handovers);
+
 public interface IReportingAccessGuard
 {
     Task<Result<ReportScope>> AuthorizeAsync(ReportActor actor, string permission, Guid? practiceId,
@@ -90,6 +94,16 @@ public interface IReportingAccessGuard
             scopes.Add(practiceId, scope.Value);
         }
         return Result<IReadOnlyDictionary<Guid, ReportScope>>.Ok(scopes);
+    }
+
+    async Task<Result<ReceptionAttentionAccess>> AuthorizeReceptionAttentionAsync(Guid? practiceId, CancellationToken ct)
+    {
+        var dashboard = await AuthorizeReceptionReadAsync(Phase18PermissionNames.ReceptionDashboard, practiceId, ct);
+        if (dashboard.IsFailure) return Result<ReceptionAttentionAccess>.Fail(dashboard.Errors);
+        var practices = await AuthorizeReceptionPracticesAsync(Phase18PermissionNames.ReceptionDashboard, dashboard.Value, ct);
+        if (practices.IsFailure) return Result<ReceptionAttentionAccess>.Fail(practices.Errors);
+        var handovers = await AuthorizeReceptionReadAsync(Phase18PermissionNames.HandoverView, practiceId, ct);
+        return Result<ReceptionAttentionAccess>.Ok(new(dashboard.Value, practices.Value, handovers.IsSuccess ? handovers.Value : null));
     }
 }
 public interface IReportingQueryService

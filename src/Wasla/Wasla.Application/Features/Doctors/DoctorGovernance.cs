@@ -574,6 +574,16 @@ internal sealed class DoctorLifecycleService(
                     RefreshPopularity: true, FullPracticeRefresh: true));
             }
         }
+        // Eligibility also changes at practices without a reservation to cancel.
+        if (emailEvent is DoctorEmailEvent.Approved or DoctorEmailEvent.Suspended or DoctorEmailEvent.Reactivated)
+        {
+            var coveredPractices = invalidations.Select(invalidation => invalidation.PracticeId).ToHashSet();
+            var practices = await dataStore.ListDoctorPracticesAsync(doctor.Id, cancellationToken);
+            foreach (var item in practices.Where(item => item.Practice.IsActive && coveredPractices.Add(item.Practice.Id)))
+                invalidations.Add(new($"doctor-eligibility:{doctor.Id:N}:{item.Practice.Id:N}:{historyId:N}",
+                    item.Practice.Id, doctor.Id, true, true, FullPracticeRefresh: true));
+        }
+
         await emailOutbox.QueueManyAsync(emails, cancellationToken);
         await projectionOutbox.QueueManyAsync(invalidations, cancellationToken);
         await dataStore.SaveChangesAsync(cancellationToken);

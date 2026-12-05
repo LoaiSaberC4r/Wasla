@@ -15,13 +15,14 @@ internal sealed class ReportingAccessGuard(WaslaDbContext db, ICurrentUser curre
 {
     public Task<Result<ReportScope>> AuthorizeAsync(ReportActor actor, string permission,
         Guid? practiceId, Guid? doctorId, CancellationToken cancellationToken, SubscriptionResource? resource = null) =>
-        AuthorizeCoreAsync(actor, permission, practiceId, doctorId, resource, reuseSnapshot: false, cancellationToken);
+        AuthorizeCoreAsync(actor, permission, practiceId, doctorId, resource, reuseSnapshot: false, capture: null, cancellationToken);
 
     public Task<Result<ReportScope>> AuthorizeReceptionReadAsync(string permission, Guid? practiceId, CancellationToken ct) =>
-        AuthorizeCoreAsync(ReportActor.Reception, permission, practiceId, null, null, reuseSnapshot: true, ct);
+        AuthorizeCoreAsync(ReportActor.Reception, permission, practiceId, null, null, reuseSnapshot: true, capture: null, ct);
 
     private async Task<Result<ReportScope>> AuthorizeCoreAsync(ReportActor actor, string permission,
-        Guid? practiceId, Guid? doctorId, SubscriptionResource? resource, bool reuseSnapshot, CancellationToken cancellationToken)
+        Guid? practiceId, Guid? doctorId, SubscriptionResource? resource, bool reuseSnapshot,
+        Action<UserAccessSnapshot, IReadOnlyDictionary<string, SubscriptionPermissionDecision>>? capture, CancellationToken cancellationToken)
     {
         if (!currentUser.IsAuthenticated || currentUser.UserId is not { } userId)
             return Result<ReportScope>.Fail(ReportingErrors.Denied);
@@ -72,9 +73,35 @@ internal sealed class ReportingAccessGuard(WaslaDbContext db, ICurrentUser curre
 
         var evaluated = await subscriptions.EvaluateManyAsync(access, access.Permissions.ToArray(), cancellationToken,
             practiceId.HasValue ? new(SubscriptionResourceKind.Practice, practiceId.Value) : null);
+        capture?.Invoke(access, evaluated);
         var requested = resource is null ? evaluated[permission] :
             (await subscriptions.EvaluateManyAsync(access, [permission], cancellationToken, resource))[permission];
         return CommercialScope(actor, userId, ownDoctor, patient, practices, access.Permissions, permission, evaluated, requested);
+    }
+
+    public async Task<Result<ReceptionAttentionAccess>> AuthorizeReceptionAttentionAsync(Guid? practiceId, CancellationToken ct)
+    {
+        UserAccessSnapshot? access = null;
+        IReadOnlyDictionary<string, SubscriptionPermissionDecision>? decisions = null;
+        var dashboard = await AuthorizeCoreAsync(ReportActor.Reception, Phase18PermissionNames.ReceptionDashboard, practiceId, null, null,
+            reuseSnapshot: true, capture: (snapshot, evaluated) => { access = snapshot; decisions = evaluated; }, ct);
+        if (dashboard.IsFailure) return Result<ReceptionAttentionAccess>.Fail(dashboard.Errors);
+
+        const string handoverPermission = Phase18PermissionNames.HandoverView;
+        ReportScope? handovers = null;
+        if (access?.ReceptionId is { } reception && decisions is not null && decisions.GetValueOrDefault(handoverPermission) is { Allowed: true } handover)
+        {
+            // Both collection decisions use the same actor and resource. Practice delegations
+            // differ by permission and are retrieved independently before applying that decision.
+            var assigned = await ReceptionPracticeIdsAsync(reception, handoverPermission, practiceId, ct);
+            if (practiceId is null || assigned.Length > 0)
+                handovers = CommercialScope(ReportActor.Reception, access.User.Id, null, null, assigned, access.Permissions,
+                    handoverPermission, decisions, handover).Value;
+        }
+
+        var practices = await AuthorizeReceptionPracticesAsync(Phase18PermissionNames.ReceptionDashboard, dashboard.Value, ct);
+        return practices.IsFailure ? Result<ReceptionAttentionAccess>.Fail(practices.Errors) :
+            Result<ReceptionAttentionAccess>.Ok(new(dashboard.Value, practices.Value, handovers));
     }
 
     public async Task<Result<IReadOnlyDictionary<Guid, ReportScope>>> AuthorizeReceptionPracticesAsync(

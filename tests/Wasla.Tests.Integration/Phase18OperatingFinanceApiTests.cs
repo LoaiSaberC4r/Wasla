@@ -1,9 +1,11 @@
 using System.Net;
 using System.Net.Http.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Wasla.Application.Features.OperatingFinance;
 using Wasla.Domain.OperatingFinance;
+using Wasla.Domain.Subscriptions;
 using static Wasla.Tests.Integration.Phase13ApiFixture;
 
 namespace Wasla.Tests.Integration;
@@ -114,6 +116,98 @@ public sealed class Phase18OperatingFinanceApiTests
         obligation = await GetAsync(doctor, Base + $"/expenses/obligations/{id}");
         Assert.Equal("Unpaid", obligation.GetProperty("status").GetString()); Assert.Equal(650, obligation.GetProperty("amount").GetDecimal());
     }
+    [Fact]
+    [Trait("Category", "SQLServerConcurrency")]
+    public async Task Generator_commits_each_plan_retries_an_rolled_back_plan_and_refreshes_commercial_coverage()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var fault = new GenerationCommitFault();
+        await using var app = await Phase13ApiFixture.CreateAsync(sqlServer: true, commands: fault);
+        using var doctor = await app.ClientAsync("doctor");
+        var firstMonth = new DateOnly(app.Today.Year, app.Today.Month, 1);
+        var nextMonth = firstMonth.AddMonths(1);
+        var zone = TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo");
+        var coverageFrom = TimeZoneInfo.ConvertTimeToUtc(firstMonth.ToDateTime(TimeOnly.MinValue), zone);
+        var nextCoverageFrom = TimeZoneInfo.ConvertTimeToUtc(nextMonth.ToDateTime(TimeOnly.MinValue), zone);
+        await app.WithDbAsync(async db =>
+        {
+            var period = await db.DoctorSubscriptions.SingleAsync(p => p.DoctorId == app.DoctorId, ct);
+            var allocation = await db.PracticeSubscriptionAllocations.SingleAsync(a => a.DoctorPracticeId == app.PracticeId, ct);
+            db.Entry(period).Property(p => p.StartsAtUtc).CurrentValue = coverageFrom;
+            db.Entry(period).Property(p => p.EndsAtUtc).CurrentValue = nextCoverageFrom.AddDays(40);
+            db.Entry(allocation).Property(a => a.AllocatedFromUtc).CurrentValue = coverageFrom;
+            await db.SaveChangesAsync(ct);
+        });
+
+        foreach (var amount in new[] { 500, 700 })
+        {
+            using var created = await PostAsync(doctor, Base + "/recurring-expense-plans", new
+            {
+                amount, dueDay = 1, effectiveFrom = firstMonth, category = "Utilities", cadence = "Monthly", amountPolicy = "Fixed",
+                descriptionAr = $"مصروف {amount}", allocations = new[] { new { practiceId = app.PracticeId, percentage = 100 } }
+            }, $"generation-{amount}");
+            Assert.True(created.StatusCode == HttpStatusCode.OK, await created.Content.ReadAsStringAsync(ct));
+        }
+
+        await using var scope = app.Services.CreateAsyncScope();
+        var generator = scope.ServiceProvider.GetRequiredService<IOperatingObligationGenerator>();
+        fault.Armed = true;
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => generator.GenerateAsync(app.DoctorId, ct));
+        Assert.Equal("Synthetic failure before plan commit.", error.Message);
+        await AssertObligationsAsync(1);
+
+        await using var competitor = app.Services.CreateAsyncScope();
+        var other = competitor.ServiceProvider.GetRequiredService<IOperatingObligationGenerator>();
+        var counts = await Task.WhenAll(generator.GenerateAsync(app.DoctorId, ct), other.GenerateAsync(app.DoctorId, ct));
+        Assert.Contains(0, counts);
+        Assert.Contains(1, counts);
+        await AssertObligationsAsync(2);
+
+        await app.WithDbAsync(async db =>
+        {
+            var allocation = await db.PracticeSubscriptionAllocations.SingleAsync(a => a.DoctorPracticeId == app.PracticeId, ct);
+            Assert.True(allocation.Release(app.Clock.UtcNow, app.DoctorUserId, "Coverage change").IsSuccess);
+            await db.SaveChangesAsync(ct);
+        });
+        app.Clock.UtcNow = nextCoverageFrom.AddHours(8);
+        Assert.Equal(0, await generator.GenerateAsync(app.DoctorId, ct));
+        await AssertObligationsAsync(2);
+        await app.WithDbAsync(async db =>
+        {
+            var period = await db.DoctorSubscriptions.SingleAsync(p => p.DoctorId == app.DoctorId, ct);
+            db.PracticeSubscriptionAllocations.Add(new PracticeSubscriptionAllocation(app.PracticeId, period.SubscriptionContractId,
+                nextCoverageFrom, app.DoctorUserId));
+            await db.SaveChangesAsync(ct);
+        });
+        Assert.Equal(2, await generator.GenerateAsync(app.DoctorId, ct));
+        await AssertObligationsAsync(4);
+
+        Task AssertObligationsAsync(int expected) => app.WithDbAsync(async db =>
+        {
+            var rows = await db.OperatingObligations.Select(row => new { row.PlanId, row.OccurrenceKey }).ToArrayAsync(ct);
+            Assert.Equal(expected, rows.Length);
+            Assert.Equal(expected, rows.Distinct().Count());
+            Assert.Equal(expected, await db.OperatingFinanceHistories.CountAsync(row => row.Operation == "Generated", ct));
+        });
+    }
+
+    private sealed class GenerationCommitFault : SaveChangesInterceptor
+    {
+        public bool Armed { get; set; }
+        private int saves;
+
+        public override async ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData eventData, int result,
+            CancellationToken cancellationToken = default)
+        {
+            if (Armed && eventData.Context?.ChangeTracker.Entries<OperatingObligation>().Any() == true && ++saves == 2)
+            {
+                Armed = false;
+                throw new InvalidOperationException("Synthetic failure before plan commit.");
+            }
+            return await base.SavedChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
     [Fact]
     public async Task Sql_concurrent_full_settlements_have_one_winner_and_cross_doctor_allocations_are_rejected()
     {

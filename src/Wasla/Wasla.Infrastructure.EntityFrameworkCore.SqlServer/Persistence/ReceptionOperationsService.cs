@@ -42,14 +42,12 @@ internal sealed class ReceptionOperationsService(WaslaDbContext db, IReportingAc
 
     public async Task<Result<ReceptionAttentionResponse>> AttentionAsync(Guid? practiceId, CancellationToken ct)
     {
-        var access = await guard.AuthorizeReceptionReadAsync(Phase18PermissionNames.ReceptionDashboard, practiceId, ct);
-        if (access.IsFailure) return Result<ReceptionAttentionResponse>.Fail(access.Errors);
-        var practiceIds = access.Value.PracticeIds.ToArray();
-        var authorized = await guard.AuthorizeReceptionPracticesAsync(Phase18PermissionNames.ReceptionDashboard, access.Value, ct);
+        var authorized = await guard.AuthorizeReceptionAttentionAsync(practiceId, ct);
         if (authorized.IsFailure) return Result<ReceptionAttentionResponse>.Fail(authorized.Errors);
-        var scopes = authorized.Value;
+        var practiceIds = authorized.Value.Dashboard.PracticeIds.ToArray();
+        var scopes = authorized.Value.Practices;
 
-        var practices = await LoadPracticesAsync(practiceIds, access.Value.ActorId, ct);
+        var practices = await LoadPracticesAsync(practiceIds, authorized.Value.Dashboard.ActorId, ct);
         var now = clock.UtcNow;
         var dates = practiceIds.ToDictionary(id => id, id => OperationalKpiCalculator.LocalDate(now, practices[id].TimeZoneId));
         var order = practiceIds.Select((id, index) => (id, index)).ToDictionary(item => item.id, item => item.index);
@@ -74,10 +72,10 @@ internal sealed class ReceptionOperationsService(WaslaDbContext db, IReportingAc
             .Select(row => Map(row, practices[row.PracticeId], scopes[row.PracticeId], dates[row.PracticeId], dates[row.PracticeId], now))
             .ToArray();
         var kpis = new OperationalKpiCalculator(registry);
-        var handoverAccess = await guard.AuthorizeReceptionReadAsync(Phase18PermissionNames.HandoverView, practiceId, ct);
-        var handoversAvailable = handoverAccess.IsSuccess && practiceIds.All(p => handoverAccess.Value.PracticeIds.Contains(p));
+        var handoverAccess = authorized.Value.Handovers;
+        var handoversAvailable = handoverAccess is not null && practiceIds.All(p => handoverAccess.PracticeIds.Contains(p));
         var open = handoversAvailable ? await db.Set<ReceptionHandover>().AsNoTracking().CountAsync(h =>
-            handoverAccess.Value.PracticeIds.Contains(h.DoctorPracticeId) && h.Status != HandoverStatus.Closed, ct) : 0;
+            handoverAccess!.PracticeIds.Contains(h.DoctorPracticeId) && h.Status != HandoverStatus.Closed, ct) : 0;
         var page = new ReportPage<WorklistItem>(items, total, 1, 100);
         return Result<ReceptionAttentionResponse>.Ok(new(clock.UtcNow, [handoversAvailable ? kpis.Count("OpenHandovers", open)
                 : kpis.Missing("OpenHandovers", ReportDataStatus.NotAvailable, "Handovers.UnavailableForCurrentDelegation")], page,

@@ -10,6 +10,7 @@ using Wasla.Application.Features.Medications;
 using Wasla.Domain.Medications;
 using Wasla.Domain.Archives;
 using Wasla.Domain.Common;
+using Wasla.Domain.Doctors;
 using Wasla.Domain.Patients;
 using Wasla.Domain.Practices;
 using Wasla.Domain.Reservations;
@@ -69,8 +70,12 @@ public sealed class Phase02RuntimeSqlTests
         await app.WithDbAsync(async db =>
         {
             Assert.Equal(100, await db.Reservations.CountAsync(r => r.Status == ReservationStatus.Active, ct));
-            Assert.Equal(1, await db.ReservationProjectionInvalidations.CountAsync(i =>
-                i.IdempotencyKey.StartsWith($"reservation-expired:{readyId:N}:"), ct));
+            var invalidation = await db.ReservationProjectionInvalidations.SingleAsync(i =>
+                i.IdempotencyKey.StartsWith($"reservation-expired:{readyId:N}:"), ct);
+            Assert.Equal(date, invalidation.BusinessDate);
+            Assert.Equal(app.PracticeId, invalidation.PracticeId);
+            Assert.False(invalidation.FullPracticeRefresh);
+            Assert.Null(invalidation.PreviousBusinessDate);
         });
 
         Task AssertStatusAsync(ReservationStatus status) => app.WithDbAsync(async db =>
@@ -216,6 +221,133 @@ public sealed class Phase02RuntimeSqlTests
         }
     }
 
+    [Fact]
+    public async Task Booking_reschedule_and_cancellation_refresh_only_their_dates_and_retry_a_failed_refresh()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var app = await CreateAsync(sqlServer: true);
+        using var patient = await app.ClientAsync("patient");
+        var firstDay = app.Today.AddDays(2);
+        var secondDay = firstDay.AddDays(1);
+        var time = new TimeOnly(18, 0);
+        await FullRefreshAsync();
+        var baseline = await SlotsAsync();
+        Assert.Contains((firstDay, time), baseline);
+        Assert.Contains((secondDay, time), baseline);
+
+        using var booked = await PostAsync(patient, "/api/v1/reservations", new
+        {
+            patientId = app.PatientId, doctorPracticeId = app.PracticeId, businessDate = firstDay,
+            slotStartTime = "18:00", segmentId = app.SegmentId, visitTypeId = app.ConsultationTypeId
+        });
+        Assert.True(booked.StatusCode == System.Net.HttpStatusCode.Created, await booked.Content.ReadAsStringAsync(ct));
+        var booking = await JsonAsync(booked);
+        var id = booking.GetProperty("reservationId").GetGuid();
+        var path = $"/api/v1/reservations/mine/{id}";
+        var created = await ProcessAsync();
+        Assert.Equal(1, created.Processed);
+        Assert.Equal((firstDay, firstDay), Assert.Single(created.Reads));
+        var bookedSlots = await SlotsAsync();
+        Assert.Equal(baseline.Where(slot => slot != (firstDay, time)), bookedSlots);
+
+        using var moved = await PostAsync(patient, path + "/reschedule", new
+        { businessDate = secondDay, slotStartTime = "18:00", rowVersion = booking.GetProperty("rowVersion").GetString() });
+        Assert.True(moved.IsSuccessStatusCode, await moved.Content.ReadAsStringAsync(ct));
+        await using (var scope = app.Services.CreateAsyncScope())
+        {
+            var outbox = scope.ServiceProvider.GetRequiredService<IReservationProjectionInvalidationOutbox>();
+            await outbox.QueueAsync(new($"synthetic-overlap:{id:N}", app.PracticeId, app.DoctorId, true, false, secondDay), ct);
+            await scope.ServiceProvider.GetRequiredService<WaslaDbContext>().SaveChangesAsync(ct);
+        }
+
+        var failed = await ProcessAsync(() => throw new InvalidOperationException("Synthetic occupancy failure"));
+        Assert.Equal(2, failed.Processed);
+        Assert.Single(failed.Reads);
+        Assert.Equal(bookedSlots, await SlotsAsync());
+        await app.WithDbAsync(async db =>
+        {
+            var pending = db.ReservationProjectionInvalidations.Where(i => i.ProcessedOnUtc == null);
+            var rows = await pending.ToArrayAsync(ct);
+            Assert.Equal(2, rows.Length);
+            Assert.All(rows, row =>
+            {
+                Assert.Equal(1, row.AttemptCount);
+                Assert.Null(row.ProcessingToken);
+                Assert.Equal(nameof(InvalidOperationException), row.LastError);
+            });
+            Assert.Contains(rows, row => row.PreviousBusinessDate == firstDay && row.BusinessDate == secondDay);
+            await pending.ExecuteUpdateAsync(update => update.SetProperty(i => i.NextAttemptOnUtc, DateTime.UtcNow.AddMinutes(-1)), ct);
+        });
+
+        var retried = await ProcessAsync();
+        Assert.Equal(2, retried.Processed);
+        Assert.Equal(new[] { (firstDay, firstDay), (secondDay, secondDay) }, retried.Reads.OrderBy(r => r.From));
+        var movedSlots = await SlotsAsync();
+        Assert.Equal(baseline.Where(slot => slot != (secondDay, time)), movedSlots);
+        await FullRefreshAsync();
+        Assert.Equal(movedSlots, await SlotsAsync());
+
+        var details = await GetAsync(patient, path);
+        using var cancelled = await PostAsync(patient, path + "/cancel", new
+        { reasonCode = "PatientChangedPlans", rowVersion = details.GetProperty("rowVersion").GetString() });
+        Assert.True(cancelled.IsSuccessStatusCode, await cancelled.Content.ReadAsStringAsync(ct));
+        var cancellation = await ProcessAsync();
+        Assert.Equal(1, cancellation.Processed);
+        Assert.Equal((secondDay, secondDay), Assert.Single(cancellation.Reads));
+        Assert.Equal(baseline, await SlotsAsync());
+
+        var firstProjected = app.Today;
+        app.Clock.UtcNow = app.Clock.UtcNow.AddDays(1);
+        await FullRefreshAsync();
+        var advanced = await SlotsAsync();
+        Assert.DoesNotContain(advanced, slot => slot.Date == firstProjected);
+        Assert.Contains(advanced, slot => slot.Date == app.Today.AddDays(59));
+        Assert.Equal(baseline.Where(slot => slot.Date >= app.Today), advanced.Where(slot => slot.Date <= firstProjected.AddDays(59)));
+
+        using var root = await app.ClientAsync("root");
+        var doctorPath = $"/api/v1/admin/doctors/{app.DoctorId}";
+        string? rowVersion = null;
+        await app.WithDbAsync(async db => rowVersion = Convert.ToBase64String(await db.Doctors.Where(d => d.Id == app.DoctorId)
+            .Select(d => d.RowVersion).SingleAsync(ct)));
+        using var suspended = await PostAsync(root, doctorPath + "/suspend", new { reason = "Synthetic eligibility change", rowVersion });
+        Assert.True(suspended.IsSuccessStatusCode, await suspended.Content.ReadAsStringAsync(ct));
+        Assert.Equal(1, (await ProcessAsync()).Processed);
+        Assert.Empty(await SlotsAsync());
+        using var reactivated = await PostAsync(root, doctorPath + "/reactivate", new
+        { rowVersion = (await JsonAsync(suspended)).GetProperty("rowVersion").GetString() });
+        Assert.True(reactivated.IsSuccessStatusCode, await reactivated.Content.ReadAsStringAsync(ct));
+        var reactivation = await ProcessAsync();
+        Assert.Equal(1, reactivation.Processed);
+        Assert.Equal((app.Today, app.Today.AddDays(59)), Assert.Single(reactivation.Reads));
+        Assert.Equal(advanced, await SlotsAsync());
+
+        async Task FullRefreshAsync()
+        {
+            await using var scope = app.Services.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<IPublicDiscoveryRankingProjectionRefresher>().RefreshPracticesAsync([app.PracticeId], ct);
+        }
+
+        async Task<(int Processed, (DateOnly From, DateOnly Through)[] Reads)> ProcessAsync(Func<Task>? afterRead = null)
+        {
+            await using var scope = app.Services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<WaslaDbContext>();
+            var probe = new OccupancyProbe(scope.ServiceProvider.GetRequiredService<IPracticeReservationOccupancyReader>(), afterRead);
+            var refresher = new PublicDiscoveryRankingProjectionRefresher(db, app.Clock, probe,
+                scope.ServiceProvider.GetRequiredService<IPublicDoctorPopularityReader>());
+            var processor = new ReservationProjectionInvalidationProcessor(db, refresher, NullLogger<ReservationProjectionInvalidationProcessor>.Instance);
+            return (await processor.ProcessBatchAsync(ct), probe.Reads.ToArray());
+        }
+
+        async Task<(DateOnly Date, TimeOnly Time)[]> SlotsAsync()
+        {
+            await using var scope = app.Services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<WaslaDbContext>();
+            var slots = await db.PublicPracticeAvailabilitySlots.AsNoTracking().Where(row => row.DoctorPracticeId == app.PracticeId)
+                .OrderBy(row => row.LocalDate).ThenBy(row => row.LocalTime).Select(row => new { row.LocalDate, row.LocalTime }).ToArrayAsync(ct);
+            return slots.Select(row => (row.LocalDate, row.LocalTime)).ToArray();
+        }
+    }
+
     private sealed class OccupancyProbe(IPracticeReservationOccupancyReader inner, Func<Task>? afterRead = null) : IPracticeReservationOccupancyReader
     {
         public List<(DateOnly From, DateOnly Through)> Reads { get; } = [];
@@ -331,6 +463,17 @@ public sealed class Phase02RuntimeSqlTests
         Assert.Equal(System.Net.HttpStatusCode.OK, allowed.StatusCode);
         using var forbidden = await reception.GetAsync($"{url}?practiceId={forbiddenPractice}", ct);
         Assert.Contains(forbidden.StatusCode, new[] { System.Net.HttpStatusCode.Forbidden, System.Net.HttpStatusCode.NotFound });
+
+        await app.WithDbAsync(async db =>
+        {
+            var delegated = await db.ReceptionPracticeAssignmentPermissions.SingleAsync(grant =>
+                grant.PermissionId == SystemPermissionIds.For(Phase18PermissionNames.ReceptionDashboard) &&
+                db.ReceptionPracticeAssignments.Any(a => a.Id == grant.AssignmentId && a.DoctorPracticeId == permittedPractice), ct);
+            db.ReceptionPracticeAssignmentPermissions.Remove(delegated);
+            await db.SaveChangesAsync(ct);
+        });
+        using var revoked = await reception.GetAsync($"{url}?practiceId={permittedPractice}", ct);
+        Assert.Contains(revoked.StatusCode, new[] { System.Net.HttpStatusCode.Forbidden, System.Net.HttpStatusCode.NotFound });
     }
 
     [Fact]
@@ -386,9 +529,39 @@ public sealed class Phase02RuntimeSqlTests
         var reads = new AccessReads();
         await using var app = await CreateAsync(sqlServer: true, commands: reads);
         using var root = await app.ClientAsync("root");
-        var ids = new List<Guid>();
-        for (var day = 1; day <= 4; day++)
-            ids.Add(await Phase17NotificationFixture.ReservationAsync(app, app.Clock.UtcNow.AddDays(day)));
+        const int count = 202;
+        var ids = new List<Guid>(count);
+        var secondPracticeId = Guid.NewGuid();
+        var secondSegmentId = Guid.NewGuid();
+        var secondVisitId = Guid.NewGuid();
+        await app.WithDbAsync(async db =>
+        {
+            var second = DoctorPractice.Create(secondPracticeId, app.DoctorId, "Second practice", "Second practice",
+                1, 1, 1, "Synthetic address", 30, 31, app.DoctorUserId).Value;
+            second.Activate(true, true, true, app.DoctorUserId);
+            db.AddRange(second, DoctorPracticeConfiguration.CreateDefault(Guid.NewGuid(), second.Id, app.DoctorUserId).Value,
+                DoctorPracticeSegment.CreateDefault(secondSegmentId, second.Id, app.DoctorUserId).Value,
+                DoctorPracticeVisitType.CreateDefault(secondVisitId, second.Id, DoctorPracticeVisitTypeCode.NewConsultation, app.DoctorUserId).Value);
+            await db.SaveChangesAsync(ct);
+
+            var zone = TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo");
+            var patient = await db.PatientAccountLinks.Where(link => link.PatientId == app.PatientId).Select(link => link.ApplicationUserId).SingleAsync(ct);
+            for (var index = 0; index < count; index++)
+            {
+                var id = Guid.NewGuid();
+                var primary = index % 2 == 0;
+                var date = app.Today.AddDays(1 + index / 2);
+                var local = date.ToDateTime(new TimeOnly(18, 0));
+                db.Reservations.Add(Reservation.Create(new(id, "WSL-R-" + id.ToString("N")[..12], app.DoctorId,
+                    primary ? app.PracticeId : secondPracticeId, app.PatientId, primary ? app.SegmentId : secondSegmentId,
+                    primary ? app.ConsultationTypeId : secondVisitId, ReservationBookingSource.Patient, patient, null,
+                    TimeZoneInfo.ConvertTimeToUtc(local, zone), local, date, zone.Id, 20,
+                    "Synthetic segment", "Normal", 0, "NewConsultation", "Synthetic visit", "New consultation", 300,
+                    null, app.Clock.UtcNow)).Value);
+                ids.Add(id);
+            }
+            await db.SaveChangesAsync(ct);
+        });
         var versions = new Dictionary<Guid, string>();
         var rowVersion = "";
         await app.WithDbAsync(async db =>
@@ -398,7 +571,8 @@ public sealed class Phase02RuntimeSqlTests
             var records = await db.Reservations.Where(r => ids.Contains(r.Id)).Select(r => new { r.Id, r.AppointmentRevisionHistoryId })
                 .ToArrayAsync(ct);
             versions = records.ToDictionary(row => row.Id, row => row.AppointmentRevisionHistoryId!.Value.ToString("N"));
-            await db.Reservations.Where(r => ids.Contains(r.Id))
+            var currentRevisionReservation = ids[^1];
+            await db.Reservations.Where(r => ids.Contains(r.Id) && r.Id != currentRevisionReservation)
                 .ExecuteUpdateAsync(update => update.SetProperty(r => r.AppointmentRevisionHistoryId, (Guid?)null), ct);
         });
 
@@ -406,15 +580,20 @@ public sealed class Phase02RuntimeSqlTests
         using var response = await PostAsync(root, $"/api/v1/admin/doctors/{app.DoctorId}/suspend",
             new { reason = "Synthetic governance operation", rowVersion });
         Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(1, reads.LegacyRevisionReads - checkpoint);
+        Assert.Equal(2, reads.LegacyRevisionReads - checkpoint);
         await app.WithDbAsync(async db =>
         {
             Assert.Equal(ids.Count, await db.Reservations.CountAsync(r => ids.Contains(r.Id) && r.Status == ReservationStatus.Cancelled, ct));
             var events = await db.NotificationEvents.Where(e => ids.Contains(e.SourceId) && e.EventType == "Reservation.Cancelled").ToArrayAsync(ct);
             Assert.Equal(ids.Count, events.Length);
             Assert.All(events, item => Assert.Equal(versions[item.SourceId], item.SourceRevisionKey));
-            Assert.Equal(ids.Count, await db.ReservationProjectionInvalidations.CountAsync(i => i.FullPracticeRefresh &&
-                i.IdempotencyKey.StartsWith("reservation-doctor-suspended:"), ct));
+            var invalidations = await db.ReservationProjectionInvalidations.Where(i => i.FullPracticeRefresh &&
+                i.IdempotencyKey.StartsWith("reservation-doctor-suspended:")).GroupBy(i => i.PracticeId)
+                .Select(group => new { PracticeId = group.Key, Count = group.Count() }).ToArrayAsync(ct);
+            Assert.Equal(2, invalidations.Length);
+            Assert.All(invalidations, group => Assert.Equal(count / 2, group.Count));
+            Assert.Equal(count, await db.ReservationHistories.CountAsync(h => ids.Contains(h.ReservationId) &&
+                h.EventType == ReservationHistoryEventType.Cancelled, ct));
         });
     }
 
@@ -437,6 +616,59 @@ public sealed class Phase02RuntimeSqlTests
             if (command.CommandText.Contains("FROM [CommercialProducts]", StringComparison.Ordinal)) CatalogLoads++;
             if (command.CommandText.Contains("AS [Revision]", StringComparison.Ordinal) &&
                 command.CommandText.Contains("[ReservationHistories]", StringComparison.Ordinal)) LegacyRevisionReads++;
+            return new(result);
+        }
+    }
+
+    [Fact]
+    public async Task Suspension_save_failure_rolls_back_governance_cancellations_and_durable_work()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var failure = new SuspensionCommitFault();
+        await using var app = await CreateAsync(sqlServer: true, commands: failure);
+        using var root = await app.ClientAsync("root");
+        var id = await Phase17NotificationFixture.ReservationAsync(app, app.Clock.UtcNow.AddDays(2));
+        string? rowVersion = null;
+        await app.WithDbAsync(async db => rowVersion = Convert.ToBase64String(await db.Doctors.Where(d => d.Id == app.DoctorId)
+            .Select(d => d.RowVersion).SingleAsync(ct)));
+        var path = $"/api/v1/admin/doctors/{app.DoctorId}/suspend";
+        var body = new { reason = "Synthetic suspension rollback", rowVersion };
+        failure.Armed = true;
+        using var aborted = await PostAsync(root, path, body);
+        Assert.False(aborted.IsSuccessStatusCode);
+        Assert.True(failure.Fired);
+        await app.WithDbAsync(async db =>
+        {
+            Assert.Equal(DoctorApprovalStatus.Approved, await db.Doctors.Where(d => d.Id == app.DoctorId).Select(d => d.ApprovalStatus).SingleAsync(ct));
+            Assert.Equal(ReservationStatus.Active, await db.Reservations.Where(r => r.Id == id).Select(r => r.Status).SingleAsync(ct));
+            Assert.False(await db.ReservationHistories.AnyAsync(h => h.ReservationId == id && h.EventType == ReservationHistoryEventType.Cancelled, ct));
+            Assert.False(await db.NotificationEvents.AnyAsync(e => e.SourceId == id && e.EventType == "Reservation.Cancelled", ct));
+            Assert.Empty(await db.ReservationProjectionInvalidations.ToArrayAsync(ct));
+        });
+        using var retry = await PostAsync(root, path, body);
+        Assert.True(retry.IsSuccessStatusCode, await retry.Content.ReadAsStringAsync(ct));
+        await app.WithDbAsync(async db =>
+        {
+            Assert.Equal(1, await db.ReservationHistories.CountAsync(h => h.ReservationId == id && h.EventType == ReservationHistoryEventType.Cancelled, ct));
+            Assert.Single(await db.ReservationProjectionInvalidations.ToArrayAsync(ct));
+        });
+    }
+
+    private sealed class SuspensionCommitFault : SaveChangesInterceptor
+    {
+        public bool Armed { get; set; }
+        public bool Fired { get; private set; }
+
+        public override ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData eventData,
+            int result, CancellationToken cancellationToken = default)
+        {
+            if (Armed && eventData.Context?.ChangeTracker.Entries<DoctorStatusHistory>()
+                .Any(entry => entry.Entity.ToStatus == DoctorApprovalStatus.Suspended) == true)
+            {
+                Armed = false;
+                Fired = true;
+                throw new InvalidOperationException("Synthetic suspension failure before commit.");
+            }
             return new(result);
         }
     }
