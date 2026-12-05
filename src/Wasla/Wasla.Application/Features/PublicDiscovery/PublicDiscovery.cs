@@ -147,6 +147,11 @@ public interface IPublicDiscoveryRankingProjectionRefresher
         IReadOnlyCollection<Guid> practiceIds,
         CancellationToken cancellationToken);
 
+    Task AcquirePracticeRefreshLockAsync(Guid practiceId, CancellationToken cancellationToken) => Task.CompletedTask;
+
+    Task RefreshPracticeDatesAsync(IReadOnlyDictionary<Guid, IReadOnlyCollection<DateOnly>> practiceDates,
+        CancellationToken cancellationToken) => RefreshPracticesAsync(practiceDates.Keys.ToArray(), cancellationToken);
+
     Task RefreshDoctorsAsync(
         IReadOnlyCollection<Guid> doctorIds,
         CancellationToken cancellationToken);

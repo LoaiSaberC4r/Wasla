@@ -587,6 +587,7 @@ internal sealed class UpdateDoctorPracticeConfigurationCommandHandler(
         }
 
         dataStore.SetOriginalRowVersion(configuration, supplied.Value);
+        await projectionRefresher.AcquirePracticeRefreshLockAsync(request.PracticeId, cancellationToken);
         await dataStore.SaveChangesAsync(cancellationToken);
         await projectionRefresher.RefreshPracticesAsync([request.PracticeId], cancellationToken);
         return Result<DoctorPracticeConfigurationResponse>.Ok(DoctorPracticeMapper.Map(configuration));

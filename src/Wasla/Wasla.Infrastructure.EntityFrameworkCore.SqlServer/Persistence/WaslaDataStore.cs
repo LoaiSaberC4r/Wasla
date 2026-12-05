@@ -1437,7 +1437,6 @@ internal sealed class WaslaDataStore(WaslaDbContext dbContext) : IWaslaDataStore
         DateTime utcNow,
         CancellationToken cancellationToken)
         => await dbContext.Reservations
-            .Include(item => item.History)
             .Where(item => item.DoctorId == doctorId && item.Status == ReservationStatus.Active &&
                            item.ScheduledStartUtc > utcNow)
             .OrderBy(item => item.ScheduledStartUtc)

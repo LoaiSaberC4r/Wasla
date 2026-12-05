@@ -215,6 +215,10 @@ public sealed class DoctorPracticeScheduleException : AggregateRoot<Guid>, IAudi
     }
 }
 
+public readonly record struct RecurringPracticePeriod(DayOfWeek DayOfWeek, PracticeWorkingPeriod Period);
+public readonly record struct PracticeScheduleOverride(DateOnly Date, DoctorPracticeScheduleExceptionType Type,
+    TimeOnly? StartTime, TimeOnly? EndTime, int? SlotDurationMinutes);
+
 public static class DoctorPracticeAvailabilityCalculator
 {
     public static IReadOnlyList<PracticeWorkingPeriod> GetEffectiveWorkingPeriods(
@@ -225,6 +229,14 @@ public static class DoctorPracticeAvailabilityCalculator
         ArgumentNullException.ThrowIfNull(recurringPeriods);
         ArgumentNullException.ThrowIfNull(exceptions);
 
+        return GetEffectiveWorkingPeriods(date,
+            recurringPeriods.Select(item => new RecurringPracticePeriod(item.DayOfWeek, item.ToWorkingPeriod())),
+            exceptions.Select(item => new PracticeScheduleOverride(item.Date, item.Type, item.StartTime, item.EndTime, item.SlotDurationMinutes)));
+    }
+
+    public static IReadOnlyList<PracticeWorkingPeriod> GetEffectiveWorkingPeriods(
+        DateOnly date, IEnumerable<RecurringPracticePeriod> recurringPeriods, IEnumerable<PracticeScheduleOverride> exceptions)
+    {
         var dateExceptions = exceptions.Where(item => item.Date == date).ToArray();
         if (dateExceptions.Any(item => item.Type is
                 DoctorPracticeScheduleExceptionType.DayOff or DoctorPracticeScheduleExceptionType.Vacation))
@@ -243,7 +255,7 @@ public static class DoctorPracticeAvailabilityCalculator
             ? custom
             : recurringPeriods
                 .Where(item => item.DayOfWeek == date.DayOfWeek)
-                .Select(item => item.ToWorkingPeriod())
+                .Select(item => item.Period)
                 .ToArray();
 
         var blocked = dateExceptions
@@ -289,6 +301,14 @@ public static class DoctorPracticeAvailabilityCalculator
         ArgumentNullException.ThrowIfNull(recurringPeriods);
         ArgumentNullException.ThrowIfNull(exceptions);
 
+        return CalculateAvailableSlotStarts(date,
+            recurringPeriods.Select(item => new RecurringPracticePeriod(item.DayOfWeek, item.ToWorkingPeriod())),
+            exceptions.Select(item => new PracticeScheduleOverride(item.Date, item.Type, item.StartTime, item.EndTime, item.SlotDurationMinutes)));
+    }
+
+    public static IReadOnlyList<TimeOnly> CalculateAvailableSlotStarts(
+        DateOnly date, IEnumerable<RecurringPracticePeriod> recurringPeriods, IEnumerable<PracticeScheduleOverride> exceptions)
+    {
         var dateExceptions = exceptions.Where(item => item.Date == date).ToArray();
         if (dateExceptions.Any(item => item.Type is
                 DoctorPracticeScheduleExceptionType.DayOff or DoctorPracticeScheduleExceptionType.Vacation))
@@ -307,7 +327,7 @@ public static class DoctorPracticeAvailabilityCalculator
             ? customPeriods
             : recurringPeriods
                 .Where(item => item.DayOfWeek == date.DayOfWeek)
-                .Select(item => item.ToWorkingPeriod())
+                .Select(item => item.Period)
                 .ToArray();
         var blocked = dateExceptions
             .Where(item => item.Type == DoctorPracticeScheduleExceptionType.BlockedTimeRange)

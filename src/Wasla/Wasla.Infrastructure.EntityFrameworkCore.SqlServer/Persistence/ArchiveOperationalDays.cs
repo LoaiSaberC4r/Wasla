@@ -131,7 +131,7 @@ public sealed class ArchiveOperationalDays(WaslaDbContext db, IDateTimeProvider 
             var invalidations = reservations.Where(reservation => reservation.Expire(now).IsSuccess)
                 .Select(reservation => new QueueReservationProjectionInvalidation(
                     $"reservation-expired:{reservation.Id:N}:{reservation.History.Last().Id:N}",
-                    reservation.DoctorPracticeId, reservation.DoctorId, RefreshAvailability: true, RefreshPopularity: true))
+                    reservation.DoctorPracticeId, reservation.DoctorId, RefreshAvailability: true, RefreshPopularity: true, BusinessDate: reservation.BusinessDate))
                 .ToArray();
             await projectionOutbox.QueueManyAsync(invalidations, ct);
             var noShows = await db.Tickets.Where(x => x.DoctorPracticeId == day.DoctorPracticeId && x.BusinessDate == day.BusinessDate && x.Status == TicketStatus.NoShow && x.IsOperationallyOpen)

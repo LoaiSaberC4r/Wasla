@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore;
 using Wasla.Domain.OperatingFinance;
 using Wasla.Domain.Reporting;
@@ -7,9 +8,9 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
 public sealed partial class WaslaDbContext
 {
-    private void EnsureOperatingFinanceIsAppendOnly()
+    private static void EnsureOperatingFinanceIsAppendOnly(EntityEntry[] changes)
     {
-        foreach (var e in ChangeTracker.Entries())
+        foreach (var e in changes)
         {
             if (e.State is EntityState.Modified or EntityState.Deleted && e.Entity is OperatingPlanRevision or
                 OperatingPlanAllocation or OperatingObligationRevision or OperatingCostAllocationSnapshot or

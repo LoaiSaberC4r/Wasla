@@ -117,13 +117,33 @@ public sealed partial class SubscriptionDataStore
         db.ReservationCommercialProvenances.SingleOrDefaultAsync(p => p.Id == reservationId, ct);
     public Task<SubscriptionAllocationSelection?> AllocationSelectionAsync(Guid periodId, CancellationToken ct) =>
         db.SubscriptionAllocationSelections.SingleOrDefaultAsync(s => s.SubscriptionId == periodId, ct);
+    private IQueryable<Guid> NonRetainedReceptionPractices(Guid receptionId, DateTime now) =>
+        from allocation in db.PracticeSubscriptionAllocations
+        join period in db.DoctorSubscriptions on allocation.SubscriptionContractId equals period.SubscriptionContractId
+        join selection in db.SubscriptionAllocationSelections on period.Id equals selection.SubscriptionId
+        where allocation.ReleasedAtUtc == null && period.StartsAtUtc <= now && selection.AppliedOnUtc == null &&
+            !db.SubscriptionRetainedReceptions.Any(r => r.SubscriptionId == period.Id &&
+                r.DoctorPracticeId == allocation.DoctorPracticeId && r.ReceptionId == receptionId)
+        select allocation.DoctorPracticeId;
+
     public async Task<bool> ReceptionRetainedAsync(Guid practiceId, Guid receptionId, DateTime now, CancellationToken ct) =>
-        !await (from a in db.PracticeSubscriptionAllocations
-                join period in db.DoctorSubscriptions on a.SubscriptionContractId equals period.SubscriptionContractId
-                join selection in db.SubscriptionAllocationSelections on period.Id equals selection.SubscriptionId
-                where a.DoctorPracticeId == practiceId && a.ReleasedAtUtc == null && period.StartsAtUtc <= now && selection.AppliedOnUtc == null &&
-                    !db.SubscriptionRetainedReceptions.Any(r => r.SubscriptionId == period.Id && r.DoctorPracticeId == practiceId && r.ReceptionId == receptionId)
-                select selection.Id).AnyAsync(ct);
+        !await NonRetainedReceptionPractices(receptionId, now).AnyAsync(id => id == practiceId, ct);
+
+    public async Task<IReadOnlyDictionary<Guid, IReadOnlySet<string>>> ReadReceptionPracticePermissionsAsync(Guid doctorId,
+        Guid receptionId, IReadOnlyCollection<Guid> practiceIds, DateTime now, CancellationToken ct)
+    {
+        var ids = practiceIds.Distinct().ToArray();
+        var notRetained = NonRetainedReceptionPractices(receptionId, now);
+        var rows = await (from assignment in db.ReceptionPracticeAssignments.AsNoTracking()
+            join practice in db.DoctorPractices.AsNoTracking() on assignment.DoctorPracticeId equals practice.Id
+            join link in db.ReceptionPracticeAssignmentPermissions.AsNoTracking() on assignment.Id equals link.AssignmentId
+            join permission in db.Permissions.AsNoTracking() on link.PermissionId equals permission.Id
+            where assignment.ReceptionId == receptionId && assignment.IsActive && practice.IsActive && practice.DoctorId == doctorId &&
+                EF.Parameter(ids).Contains(practice.Id) && !notRetained.Contains(practice.Id)
+            select new { practice.Id, permission.Name }).ToArrayAsync(ct);
+        return rows.GroupBy(row => row.Id).ToDictionary(group => group.Key,
+            group => (IReadOnlySet<string>)group.Select(row => row.Name).ToHashSet(StringComparer.OrdinalIgnoreCase));
+    }
     public async Task ApplyDueSelectionsAsync(Guid doctorId, DateTime now, Guid actorId, CancellationToken ct)
     {
         var due = await (from selection in db.SubscriptionAllocationSelections

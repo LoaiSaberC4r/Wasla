@@ -152,22 +152,28 @@ public sealed class DoctorPracticeSegment : AggregateRoot<Guid>, IAuditableEntit
         DateTimeOffset now,
         TimeZoneInfo practiceTimeZone,
         bool advancedScheduling = true)
+        => ProtectedCapacity(IsActive, ReservedDailyQuota, QuotaReleaseBeforeMinutes, alreadyUsedReservedCapacity,
+            workingDate, effectiveWorkingPeriods, now, practiceTimeZone, advancedScheduling);
+
+    public static int ProtectedCapacity(bool isActive, int? reservedDailyQuota, int? quotaReleaseBeforeMinutes,
+        int alreadyUsedReservedCapacity, DateOnly workingDate, IReadOnlyCollection<PracticeWorkingPeriod> effectiveWorkingPeriods,
+        DateTimeOffset now, TimeZoneInfo practiceTimeZone, bool advancedScheduling = true)
     {
-        if (!advancedScheduling || !IsActive || ReservedDailyQuota is null || ReservedDailyQuota <= alreadyUsedReservedCapacity)
+        if (!advancedScheduling || !isActive || reservedDailyQuota is null || reservedDailyQuota <= alreadyUsedReservedCapacity)
         {
             return 0;
         }
 
-        if (QuotaReleaseBeforeMinutes is null || effectiveWorkingPeriods.Count == 0)
+        if (quotaReleaseBeforeMinutes is null || effectiveWorkingPeriods.Count == 0)
         {
-            return ReservedDailyQuota.Value - alreadyUsedReservedCapacity;
+            return reservedDailyQuota.Value - alreadyUsedReservedCapacity;
         }
 
         var endOfWorkingDay = effectiveWorkingPeriods.Max(period => period.EndTime);
         var localCutoff = workingDate.ToDateTime(endOfWorkingDay)
-            .AddMinutes(-QuotaReleaseBeforeMinutes.Value);
+            .AddMinutes(-quotaReleaseBeforeMinutes.Value);
         var cutoff = new DateTimeOffset(localCutoff, practiceTimeZone.GetUtcOffset(localCutoff));
-        return now >= cutoff ? 0 : ReservedDailyQuota.Value - alreadyUsedReservedCapacity;
+        return now >= cutoff ? 0 : reservedDailyQuota.Value - alreadyUsedReservedCapacity;
     }
 
     private static bool IsValid(

@@ -75,6 +75,22 @@ public interface IReportingAccessGuard
 {
     Task<Result<ReportScope>> AuthorizeAsync(ReportActor actor, string permission, Guid? practiceId,
         Guid? doctorId, CancellationToken cancellationToken, Wasla.Application.Features.Subscriptions.SubscriptionResource? resource = null);
+
+    Task<Result<ReportScope>> AuthorizeReceptionReadAsync(string permission, Guid? practiceId, CancellationToken ct) =>
+        AuthorizeAsync(ReportActor.Reception, permission, practiceId, null, ct);
+
+    async Task<Result<IReadOnlyDictionary<Guid, ReportScope>>> AuthorizeReceptionPracticesAsync(
+        string permission, ReportScope collection, CancellationToken ct)
+    {
+        var scopes = new Dictionary<Guid, ReportScope>();
+        foreach (var practiceId in collection.PracticeIds)
+        {
+            var scope = await AuthorizeReceptionReadAsync(permission, practiceId, ct);
+            if (scope.IsFailure) return Result<IReadOnlyDictionary<Guid, ReportScope>>.Fail(scope.Errors);
+            scopes.Add(practiceId, scope.Value);
+        }
+        return Result<IReadOnlyDictionary<Guid, ReportScope>>.Ok(scopes);
+    }
 }
 public interface IReportingQueryService
 {

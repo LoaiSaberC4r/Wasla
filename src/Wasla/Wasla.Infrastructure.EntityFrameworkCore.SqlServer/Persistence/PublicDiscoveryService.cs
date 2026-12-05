@@ -18,7 +18,8 @@ internal sealed class PublicDiscoveryService(
         SearchPublicDoctorsQuery request,
         CancellationToken cancellationToken)
     {
-        var query = EligibleDoctorQuery();
+        var nowUtc = EnsureUtc(clock.UtcNow);
+        var query = EligibleDoctorQuery(nowUtc);
         var searchText = request.SearchText?.Trim();
         if (!string.IsNullOrWhiteSpace(searchText))
         {
@@ -48,7 +49,7 @@ internal sealed class PublicDiscoveryService(
 
         if (request.GovernorateId.HasValue || request.CityId.HasValue || request.AreaId.HasValue)
         {
-            query = query.Where(doctor => dbContext.PubliclyCoveredPractices(clock.UtcNow).Any(practice =>
+            query = query.Where(doctor => dbContext.PubliclyCoveredPractices(nowUtc).Any(practice =>
                 practice.DoctorId == doctor.Id && practice.IsActive &&
                 (!request.GovernorateId.HasValue || practice.GovernorateId == request.GovernorateId.Value) &&
                 (!request.CityId.HasValue || practice.CityId == request.CityId.Value) &&
@@ -62,7 +63,6 @@ internal sealed class PublicDiscoveryService(
                 [], 0, request.PageNumber, request.PageSize);
         }
 
-        var nowUtc = EnsureUtc(clock.UtcNow);
         var rankedQuery = query.Select(doctor => new
         {
             DoctorId = doctor.Id,
@@ -76,7 +76,7 @@ internal sealed class PublicDiscoveryService(
                     slot.IsAvailable &&
                     slot.VisibleFromUtc <= nowUtc &&
                     slot.SlotStartUtc > nowUtc)
-                .Where(slot => dbContext.PubliclyCoveredPractices(clock.UtcNow).Any(practice =>
+                .Where(slot => dbContext.PubliclyCoveredPractices(nowUtc).Any(practice =>
                     practice.Id == slot.DoctorPracticeId && practice.IsActive))
                 .Where(slot => dbContext.DoctorPracticeConfigurations.Any(configuration =>
                     configuration.DoctorPracticeId == slot.DoctorPracticeId &&
@@ -112,8 +112,8 @@ internal sealed class PublicDiscoveryService(
                 [], totalCount, request.PageNumber, request.PageSize);
         }
 
-        var catalog = await LoadCatalogAsync(pageDoctorIds, cancellationToken);
-        var occupancy = await ReadOccupancyAsync(catalog.Practices.Select(item => item.Id), cancellationToken);
+        var catalog = await LoadCatalogAsync(pageDoctorIds, nowUtc, includeBio: false, cancellationToken);
+        var occupancy = await ReadOccupancyAsync(catalog.Practices.Select(item => item.Id), catalog.NowUtc, cancellationToken);
         var items = pageDoctorIds.Select(doctorId =>
         {
             var doctor = catalog.Doctors[doctorId];
@@ -140,18 +140,19 @@ internal sealed class PublicDiscoveryService(
         Guid doctorId,
         CancellationToken cancellationToken)
     {
-        if (!await EligibleDoctorQuery().AnyAsync(item => item.Id == doctorId, cancellationToken))
+        var nowUtc = EnsureUtc(clock.UtcNow);
+        if (!await EligibleDoctorQuery(nowUtc).AnyAsync(item => item.Id == doctorId, cancellationToken))
         {
             return null;
         }
 
-        var catalog = await LoadCatalogAsync([doctorId], cancellationToken);
+        var catalog = await LoadCatalogAsync([doctorId], nowUtc, includeBio: true, cancellationToken);
         var qualifications = await dbContext.DoctorQualifications.AsNoTracking()
             .Where(item => item.DoctorId == doctorId)
             .OrderBy(item => item.DisplayOrder).ThenBy(item => item.Id)
             .Select(item => new PublicDoctorQualificationResponse(item.Id, item.NameAr, item.NameEn, item.DisplayOrder))
             .ToArrayAsync(cancellationToken);
-        var occupancy = await ReadOccupancyAsync(catalog.Practices.Select(item => item.Id), cancellationToken);
+        var occupancy = await ReadOccupancyAsync(catalog.Practices.Select(item => item.Id), catalog.NowUtc, cancellationToken);
         var doctor = catalog.Doctors[doctorId];
         var practices = BuildPractices(catalog, doctorId, null, occupancy)
             .OrderBy(item => item.Response.NameAr)
@@ -332,7 +333,7 @@ internal sealed class PublicDiscoveryService(
     public Task<string?> GetDoctorProfileImageKeyAsync(
         Guid doctorId,
         CancellationToken cancellationToken)
-        => EligibleDoctorQuery()
+        => EligibleDoctorQuery(clock.UtcNow)
             .Where(item => item.Id == doctorId)
             .Select(item => item.ProfileImageMediaKey)
             .SingleOrDefaultAsync(cancellationToken);
@@ -349,24 +350,26 @@ internal sealed class PublicDiscoveryService(
                   doctor.ApprovalStatus == DoctorApprovalStatus.Approved && user.IsActive
             select branding.LogoMediaKey).SingleOrDefaultAsync(cancellationToken);
 
-    private IQueryable<Doctor> EligibleDoctorQuery()
+    private IQueryable<Doctor> EligibleDoctorQuery(DateTime now)
         => from doctor in dbContext.Doctors.AsNoTracking()
            join user in dbContext.ApplicationUsers.AsNoTracking()
                on doctor.ApplicationUserId equals user.Id
            where doctor.ApprovalStatus == DoctorApprovalStatus.Approved && user.IsActive &&
-                 dbContext.PubliclyCoveredPractices(clock.UtcNow).Any(practice =>
+                 dbContext.PubliclyCoveredPractices(now).Any(practice =>
                      practice.DoctorId == doctor.Id && practice.IsActive && dbContext.DoctorPracticeConfigurations.Any(c => c.DoctorPracticeId == practice.Id && c.AllowOnlineBooking))
            select doctor;
 
     private async Task<PublicCatalog> LoadCatalogAsync(
         IReadOnlyCollection<Guid> doctorIds,
+        DateTime now,
+        bool includeBio,
         CancellationToken cancellationToken)
     {
-        var doctors = await dbContext.Doctors.AsNoTracking()
-            .Where(item => doctorIds.Contains(item.Id))
-            .Select(item => new PublicDoctorRecord(item.Id, item.NameAr, item.NameEn, item.ProfileImageMediaKey, item.Bio))
+        var doctorQuery = dbContext.Doctors.AsNoTracking().Where(item => doctorIds.Contains(item.Id));
+        var doctors = await (includeBio
+            ? doctorQuery.Select(item => new PublicDoctorRecord(item.Id, item.NameAr, item.NameEn, item.ProfileImageMediaKey, item.Bio))
+            : doctorQuery.Select(item => new PublicDoctorRecord(item.Id, item.NameAr, item.NameEn, item.ProfileImageMediaKey, null)))
             .ToDictionaryAsync(item => item.Id, cancellationToken);
-        var now = clock.UtcNow;
         var advanced = dbContext.PracticesWithAdvancedScheduling(now);
         var practices = await (from practice in dbContext.PubliclyCoveredPractices(now)
             join governorate in dbContext.Governorates.AsNoTracking()
@@ -395,27 +398,37 @@ internal sealed class PublicDiscoveryService(
         var practiceIds = practices.Select(item => item.Id).ToArray();
         var configurations = await dbContext.DoctorPracticeConfigurations.AsNoTracking()
             .Where(item => practiceIds.Contains(item.DoctorPracticeId))
-            .ToDictionaryAsync(item => item.DoctorPracticeId, cancellationToken);
-        var brandings = await dbContext.DoctorPracticeBrandings.AsNoTracking()
-            .Where(item => practiceIds.Contains(item.DoctorPracticeId))
-            .ToDictionaryAsync(item => item.DoctorPracticeId, cancellationToken);
-        var periods = await dbContext.DoctorPracticeSchedulePeriods.AsNoTracking()
-            .Where(item => practiceIds.Contains(item.DoctorPracticeId))
-            .ToListAsync(cancellationToken);
+            .Select(item => new SearchConfiguration(item.DoctorPracticeId, item.TimeZoneId, item.AllowOnlineBooking, item.MaximumDailyPatients))
+            .ToDictionaryAsync(item => item.PracticeId, cancellationToken);
+        var logos = await dbContext.DoctorPracticeBrandings.AsNoTracking()
+            .Where(item => practiceIds.Contains(item.DoctorPracticeId) && item.LogoMediaKey != null)
+            .Select(item => item.DoctorPracticeId).ToArrayAsync(cancellationToken);
+        var bookable = configurations.Values.Where(item => item.AllowOnlineBooking).Select(item => item.PracticeId).ToArray();
+        var advancedPractices = practices.Where(item => item.AdvancedScheduling).Select(item => item.Id).ToArray();
+        var periods = await dbContext.DoctorPracticeSchedulePeriods.AsNoTracking().Where(item => bookable.Contains(item.DoctorPracticeId))
+            .Select(item => new { item.DoctorPracticeId, Value = new RecurringPracticePeriod(item.DayOfWeek,
+                new PracticeWorkingPeriod(item.StartTime, item.EndTime, item.SlotDurationMinutes)) }).ToListAsync(cancellationToken);
         var utcToday = DateOnly.FromDateTime(now);
         var firstPossibleDate = utcToday.AddDays(-1);
         var lastPossibleDate = utcToday.AddDays(PublicDiscoveryPolicy.PublicBookingHorizonDays);
         var exceptions = await dbContext.DoctorPracticeScheduleExceptions.AsNoTracking()
-            .Where(item => practiceIds.Contains(item.DoctorPracticeId) && item.Date >= firstPossibleDate && item.Date <= lastPossibleDate)
-            .ToListAsync(cancellationToken);
+            .Where(item => bookable.Contains(item.DoctorPracticeId) && item.Date >= firstPossibleDate && item.Date <= lastPossibleDate)
+            .Select(item => new { item.DoctorPracticeId, Value = new PracticeScheduleOverride(item.Date, item.Type,
+                item.StartTime, item.EndTime, item.SlotDurationMinutes) }).ToListAsync(cancellationToken);
         var segments = await dbContext.DoctorPracticeSegments.AsNoTracking()
-            .Where(item => practiceIds.Contains(item.DoctorPracticeId))
-            .ToListAsync(cancellationToken);
+            .Where(item => practiceIds.Contains(item.DoctorPracticeId) && item.IsActive &&
+                (item.IsDefault || bookable.Contains(item.DoctorPracticeId) && advancedPractices.Contains(item.DoctorPracticeId) &&
+                    item.ReservedDailyQuota != null))
+            .Select(item => new SearchSegment(item.DoctorPracticeId, item.Id, item.IsDefault, item.ReservedDailyQuota,
+                item.QuotaReleaseBeforeMinutes)).ToListAsync(cancellationToken);
         var visitTypes = await dbContext.DoctorPracticeVisitTypes.AsNoTracking()
-            .Where(item => practiceIds.Contains(item.DoctorPracticeId))
-            .ToListAsync(cancellationToken);
+            .Where(item => practiceIds.Contains(item.DoctorPracticeId) && item.IsActive && item.Type != DoctorPracticeVisitTypeCode.FollowUp)
+            .Select(item => new { item.DoctorPracticeId, Value = new SearchVisitType(item.Id, item.Type) }).ToListAsync(cancellationToken);
+        var segmentIds = segments.Select(segment => segment.Id).ToArray();
+        var visitTypeIds = visitTypes.Select(visit => visit.Value.Id).ToArray();
         var prices = await dbContext.DoctorPracticeSegmentVisitTypePrices.AsNoTracking()
-            .Where(item => practiceIds.Contains(item.DoctorPracticeId))
+            .Where(item => EF.Parameter(segmentIds).Contains(item.SegmentId) && EF.Parameter(visitTypeIds).Contains(item.VisitTypeId))
+            .Select(item => new { item.DoctorPracticeId, Value = new SearchPrice(item.SegmentId, item.VisitTypeId, item.Price) })
             .ToListAsync(cancellationToken);
         var specializations = await (from selected in dbContext.DoctorSpecializations.AsNoTracking()
             join specialization in dbContext.MedicalSpecializations.AsNoTracking()
@@ -435,12 +448,13 @@ internal sealed class PublicDiscoveryService(
             doctors,
             practices,
             configurations,
-            brandings,
-            periods.ToLookup(item => item.DoctorPracticeId),
-            exceptions.ToLookup(item => item.DoctorPracticeId),
-            segments.ToLookup(item => item.DoctorPracticeId),
-            visitTypes.ToLookup(item => item.DoctorPracticeId),
-            prices.ToLookup(item => item.DoctorPracticeId),
+            logos.ToHashSet(),
+            periods.ToLookup(item => item.DoctorPracticeId, item => item.Value),
+            exceptions.ToLookup(item => item.DoctorPracticeId, item => item.Value),
+            segments.ToLookup(item => item.PracticeId),
+            visitTypes.ToLookup(item => item.DoctorPracticeId, item => item.Value),
+            prices.ToLookup(item => item.DoctorPracticeId, item => item.Value),
+            now,
             specializations.GroupBy(item => item.DoctorId)
                 .ToDictionary(group => group.Key, group => (IReadOnlyList<PublicDoctorSpecializationResponse>)group.Select(item => item.Response).ToArray()));
     }
@@ -477,7 +491,7 @@ internal sealed class PublicDiscoveryService(
         return new PracticeSnapshot(practiceId, configuration, periods, exceptions, segments, visitTypes, prices, eligible.Advanced);
     }
 
-    private BuiltPractice[] BuildPractices(
+    private static BuiltPractice[] BuildPractices(
         PublicCatalog catalog,
         Guid doctorId,
         SearchPublicDoctorsQuery? request,
@@ -485,23 +499,13 @@ internal sealed class PublicDiscoveryService(
         => catalog.Practices.Where(item => item.DoctorId == doctorId).Select(practice =>
         {
             catalog.Configurations.TryGetValue(practice.Id, out var configuration);
-            var snapshot = new PracticeSnapshot(
-                practice.Id,
-                configuration,
-                catalog.Periods[practice.Id].ToArray(),
-                catalog.Exceptions[practice.Id].ToArray(),
-                catalog.Segments[practice.Id].ToArray(),
-                catalog.VisitTypes[practice.Id].ToArray(),
-                catalog.Prices[practice.Id].ToArray(),
-                practice.AdvancedScheduling);
-            var price = PublicSearchPrice(snapshot);
-            var (next, disabledReason) = NextAvailability(snapshot, price, occupancy);
-            catalog.Brandings.TryGetValue(practice.Id, out var branding);
+            var price = PublicSearchPrice(catalog.Segments[practice.Id], catalog.VisitTypes[practice.Id], catalog.Prices[practice.Id]);
+            var (next, disabledReason) = NextAvailability(catalog, practice, configuration, price, occupancy);
             var response = new PublicPracticeResponse(
                 practice.Id,
                 practice.NameAr,
                 practice.NameEn,
-                branding?.LogoMediaKey is null ? null : PracticeLogoUrl(practice.Id),
+                catalog.LogoPractices.Contains(practice.Id) ? PracticeLogoUrl(practice.Id) : null,
                 new PublicLocationResponse(practice.GovernorateId, practice.GovernorateNameAr, practice.GovernorateNameEn),
                 new PublicLocationResponse(practice.CityId, practice.CityNameAr, practice.CityNameEn),
                 new PublicLocationResponse(practice.AreaId, practice.AreaNameAr, practice.AreaNameEn),
@@ -522,27 +526,58 @@ internal sealed class PublicDiscoveryService(
             return new BuiltPractice(response, next?.Utc, matches);
         }).ToArray();
 
-    private (NextSlot? Slot, string? DisabledReason) NextAvailability(
-        PracticeSnapshot snapshot,
+    private static (NextSlot? Slot, string? DisabledReason) NextAvailability(
+        PublicCatalog catalog, PracticeRecord practice, SearchConfiguration? config,
         decimal? price,
         IReadOnlyDictionary<(Guid PracticeId, DateOnly Date), PracticeOccupancySnapshot> occupancy)
     {
-        if (snapshot.Configuration?.AllowOnlineBooking != true) return (null, "OnlineBookingDisabled");
+        if (config?.AllowOnlineBooking != true) return (null, "OnlineBookingDisabled");
         if (!price.HasValue) return (null, "NoPricing");
 
-        var (today, _, timeZone) = LocalWindow(snapshot.Configuration.TimeZoneId);
-        var now = new DateTimeOffset(EnsureUtc(clock.UtcNow));
+        var now = new DateTimeOffset(catalog.NowUtc);
+        var timeZone = TimeZoneInfo.FindSystemTimeZoneById(config.TimeZoneId);
+        var localNow = TimeZoneInfo.ConvertTime(now, timeZone);
+        var today = DateOnly.FromDateTime(localNow.DateTime);
+        var localTime = TimeOnly.FromDateTime(localNow.DateTime);
+        var periods = catalog.Periods[practice.Id].ToLookup(period => period.DayOfWeek);
+        var exceptions = catalog.Exceptions[practice.Id].ToLookup(item => item.Date);
+        var segments = catalog.Segments[practice.Id].ToArray();
+        var visitTypes = catalog.VisitTypes[practice.Id].Select(visit => visit.Id).ToHashSet();
+        var pricedSegments = catalog.Prices[practice.Id].Where(priceRow => visitTypes.Contains(priceRow.VisitTypeId))
+            .Select(priceRow => priceRow.SegmentId).ToHashSet();
+        var regularSlots = new Dictionary<DayOfWeek, IReadOnlyList<TimeOnly>>();
         var hasSchedule = false;
         for (var offset = 0; offset < PublicDiscoveryPolicy.PublicBookingHorizonDays; offset++)
         {
             var date = today.AddDays(offset);
-            var generated = DoctorPracticeAvailabilityCalculator.CalculateAvailableSlotStarts(date, snapshot.Periods, snapshot.Exceptions);
+            var dayPeriods = periods[date.DayOfWeek];
+            var dayExceptions = exceptions[date];
+            IReadOnlyList<TimeOnly> generated;
+            if (dayExceptions.Any())
+                generated = DoctorPracticeAvailabilityCalculator.CalculateAvailableSlotStarts(date, dayPeriods, dayExceptions);
+            else if (!regularSlots.TryGetValue(date.DayOfWeek, out generated!))
+            {
+                generated = DoctorPracticeAvailabilityCalculator.CalculateAvailableSlotStarts(date, dayPeriods, dayExceptions);
+                regularSlots.Add(date.DayOfWeek, generated);
+            }
             if (generated.Count == 0) continue;
             hasSchedule = true;
-            var slots = FilterSlots(snapshot, date, occupancy, generated, today, timeZone, now);
-            if (slots.Length == 0) continue;
+            var day = occupancy.GetValueOrDefault((practice.Id, date), PracticeOccupancySnapshot.Empty);
+            var remaining = Math.Min(generated.Count, config.MaximumDailyPatients ?? generated.Count) - day.TotalReservations;
+            if (remaining <= 0) continue;
+            if (practice.AdvancedScheduling && segments.Any(segment => segment.ReservedDailyQuota.HasValue))
+            {
+                var effective = DoctorPracticeAvailabilityCalculator.GetEffectiveWorkingPeriods(date, dayPeriods, dayExceptions);
+                var protectedSlots = segments.Select(segment => (Segment: segment, Slots: DoctorPracticeSegment.ProtectedCapacity(
+                    true, segment.ReservedDailyQuota, segment.QuotaReleaseBeforeMinutes,
+                    day.SegmentReservationCounts.GetValueOrDefault(segment.Id), date, effective, now, timeZone))).ToArray();
+                if (remaining <= protectedSlots.Where(item => !item.Segment.IsDefault).Sum(item => item.Slots) &&
+                    !protectedSlots.Any(item => item.Slots > 0 && pricedSegments.Contains(item.Segment.Id))) continue;
+            }
 
-            var time = slots[0];
+            var first = generated.Where(time => (date != today || time > localTime) && !day.OccupiedSlots.Contains(time))
+                .Select(time => (TimeOnly?)time).FirstOrDefault();
+            if (first is not { } time) continue;
             var localDateTime = date.ToDateTime(time, DateTimeKind.Unspecified);
             return (new NextSlot(
                 date,
@@ -614,6 +649,15 @@ internal sealed class PublicDiscoveryService(
         => snapshot.Configuration?.AllowOnlineBooking == true &&
            PublicSearchPrice(snapshot).HasValue;
 
+    private static decimal? PublicSearchPrice(IEnumerable<SearchSegment> segments, IEnumerable<SearchVisitType> visits,
+        IEnumerable<SearchPrice> prices)
+    {
+        var normal = segments.SingleOrDefault(segment => segment.IsDefault);
+        var consultation = visits.SingleOrDefault(visit => visit.Type == DoctorPracticeVisitTypeCode.NewConsultation);
+        return normal is null || consultation is null ? null :
+            prices.SingleOrDefault(price => price.SegmentId == normal.Id && price.VisitTypeId == consultation.Id)?.Price;
+    }
+
     private static decimal? PublicSearchPrice(PracticeSnapshot snapshot)
     {
         var normal = snapshot.Segments.SingleOrDefault(item => item.IsDefault && item.IsActive);
@@ -651,7 +695,7 @@ internal sealed class PublicDiscoveryService(
     }
 
     private async Task<IReadOnlyDictionary<(Guid PracticeId, DateOnly Date), PracticeOccupancySnapshot>> ReadOccupancyAsync(
-        IEnumerable<Guid> practiceIds,
+        IEnumerable<Guid> practiceIds, DateTime nowUtc,
         CancellationToken cancellationToken)
     {
         var ids = practiceIds.Distinct().ToArray();
@@ -660,7 +704,7 @@ internal sealed class PublicDiscoveryService(
             return new Dictionary<(Guid, DateOnly), PracticeOccupancySnapshot>();
         }
 
-        var utcToday = DateOnly.FromDateTime(EnsureUtc(clock.UtcNow));
+        var utcToday = DateOnly.FromDateTime(nowUtc);
         return await occupancyReader.ReadAsync(
             ids,
             utcToday.AddDays(-1),
@@ -719,14 +763,20 @@ internal sealed class PublicDiscoveryService(
     private sealed record PublicCatalog(
         IReadOnlyDictionary<Guid, PublicDoctorRecord> Doctors,
         IReadOnlyList<PracticeRecord> Practices,
-        IReadOnlyDictionary<Guid, DoctorPracticeConfiguration> Configurations,
-        IReadOnlyDictionary<Guid, DoctorPracticeBranding> Brandings,
-        ILookup<Guid, DoctorPracticeSchedulePeriod> Periods,
-        ILookup<Guid, DoctorPracticeScheduleException> Exceptions,
-        ILookup<Guid, DoctorPracticeSegment> Segments,
-        ILookup<Guid, DoctorPracticeVisitType> VisitTypes,
-        ILookup<Guid, DoctorPracticeSegmentVisitTypePrice> Prices,
+        IReadOnlyDictionary<Guid, SearchConfiguration> Configurations,
+        IReadOnlySet<Guid> LogoPractices,
+        ILookup<Guid, RecurringPracticePeriod> Periods,
+        ILookup<Guid, PracticeScheduleOverride> Exceptions,
+        ILookup<Guid, SearchSegment> Segments,
+        ILookup<Guid, SearchVisitType> VisitTypes,
+        ILookup<Guid, SearchPrice> Prices,
+        DateTime NowUtc,
         IReadOnlyDictionary<Guid, IReadOnlyList<PublicDoctorSpecializationResponse>> Specializations);
+
+    private sealed record SearchConfiguration(Guid PracticeId, string TimeZoneId, bool AllowOnlineBooking, int? MaximumDailyPatients);
+    private sealed record SearchSegment(Guid PracticeId, Guid Id, bool IsDefault, int? ReservedDailyQuota, int? QuotaReleaseBeforeMinutes);
+    private sealed record SearchVisitType(Guid Id, DoctorPracticeVisitTypeCode Type);
+    private sealed record SearchPrice(Guid SegmentId, Guid VisitTypeId, decimal Price);
 
     private sealed record BuiltPractice(
         PublicPracticeResponse Response,

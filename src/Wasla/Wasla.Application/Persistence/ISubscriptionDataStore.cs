@@ -34,6 +34,8 @@ public interface ISubscriptionDataStore
     Task<ReservationCommercialProvenance?> ProvenanceAsync(Guid reservationId, CancellationToken ct);
     Task<SubscriptionAllocationSelection?> AllocationSelectionAsync(Guid periodId, CancellationToken ct);
     Task ApplyDueSelectionsAsync(Guid doctorId, DateTime now, Guid actorId, CancellationToken ct);
+    Task<IReadOnlyDictionary<Guid, IReadOnlySet<string>>> ReadReceptionPracticePermissionsAsync(Guid doctorId,
+        Guid receptionId, IReadOnlyCollection<Guid> practiceIds, DateTime now, CancellationToken ct);
     Task<bool> ReceptionRetainedAsync(Guid practiceId, Guid receptionId, DateTime now, CancellationToken ct);
     Task<IReadOnlyList<Wasla.Application.Features.Subscriptions.SubscriptionPermissionRule>> PermissionRulesAsync(IReadOnlyCollection<string> permissions, CancellationToken ct);
     Task<IReadOnlyList<Wasla.Application.Features.Subscriptions.SubscriptionReadWindow>> ReadWindowsAsync(Guid doctorId, DateTime now, CancellationToken ct);

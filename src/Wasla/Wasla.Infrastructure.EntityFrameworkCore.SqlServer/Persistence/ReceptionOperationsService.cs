@@ -15,7 +15,7 @@ internal sealed class ReceptionOperationsService(WaslaDbContext db, IReportingAc
 {
     public async Task<Result<ReportPage<WorklistItem>>> WorklistAsync(Guid practiceId, WorklistFilter f, CancellationToken ct)
     {
-        var access = await guard.AuthorizeAsync(ReportActor.Reception, Phase18PermissionNames.ReceptionDashboard, practiceId, null, ct);
+        var access = await guard.AuthorizeReceptionReadAsync(Phase18PermissionNames.ReceptionDashboard, practiceId, ct);
         if (access.IsFailure) return Result<ReportPage<WorklistItem>>.Fail(access.Errors);
         if (f.PageNumber is < 1 or > 1_000_000 || f.PageSize is < 1 or > 100 || f.Category is { } category && !Enum.IsDefined(category) ||
             f.ReservationStatus is { } rs && !Enum.IsDefined(rs) || f.TicketStatus is { } ts && !Enum.IsDefined(ts))
@@ -42,17 +42,12 @@ internal sealed class ReceptionOperationsService(WaslaDbContext db, IReportingAc
 
     public async Task<Result<ReceptionAttentionResponse>> AttentionAsync(Guid? practiceId, CancellationToken ct)
     {
-        var access = await guard.AuthorizeAsync(ReportActor.Reception, Phase18PermissionNames.ReceptionDashboard, practiceId, null, ct);
+        var access = await guard.AuthorizeReceptionReadAsync(Phase18PermissionNames.ReceptionDashboard, practiceId, ct);
         if (access.IsFailure) return Result<ReceptionAttentionResponse>.Fail(access.Errors);
         var practiceIds = access.Value.PracticeIds.ToArray();
-        var scopes = new Dictionary<Guid, ReportScope>();
-        foreach (var id in practiceIds)
-        {
-            // A multi-practice commercial grant can differ from a grant for a particular practice.
-            var scoped = await guard.AuthorizeAsync(ReportActor.Reception, Phase18PermissionNames.ReceptionDashboard, id, null, ct);
-            if (scoped.IsFailure) return Result<ReceptionAttentionResponse>.Fail(scoped.Errors);
-            scopes.Add(id, scoped.Value);
-        }
+        var authorized = await guard.AuthorizeReceptionPracticesAsync(Phase18PermissionNames.ReceptionDashboard, access.Value, ct);
+        if (authorized.IsFailure) return Result<ReceptionAttentionResponse>.Fail(authorized.Errors);
+        var scopes = authorized.Value;
 
         var practices = await LoadPracticesAsync(practiceIds, access.Value.ActorId, ct);
         var now = clock.UtcNow;
@@ -79,7 +74,7 @@ internal sealed class ReceptionOperationsService(WaslaDbContext db, IReportingAc
             .Select(row => Map(row, practices[row.PracticeId], scopes[row.PracticeId], dates[row.PracticeId], dates[row.PracticeId], now))
             .ToArray();
         var kpis = new OperationalKpiCalculator(registry);
-        var handoverAccess = await guard.AuthorizeAsync(ReportActor.Reception, Phase18PermissionNames.HandoverView, practiceId, null, ct);
+        var handoverAccess = await guard.AuthorizeReceptionReadAsync(Phase18PermissionNames.HandoverView, practiceId, ct);
         var handoversAvailable = handoverAccess.IsSuccess && practiceIds.All(p => handoverAccess.Value.PracticeIds.Contains(p));
         var open = handoversAvailable ? await db.Set<ReceptionHandover>().AsNoTracking().CountAsync(h =>
             handoverAccess.Value.PracticeIds.Contains(h.DoctorPracticeId) && h.Status != HandoverStatus.Closed, ct) : 0;

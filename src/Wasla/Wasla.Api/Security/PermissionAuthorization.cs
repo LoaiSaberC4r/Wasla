@@ -45,7 +45,7 @@ internal sealed class PermissionPolicyProvider(IOptions<AuthorizationOptions> op
 
 internal sealed class PermissionAuthorizationHandler(
     ICurrentUser currentUser,
-    IWaslaDataStore dataStore,
+    IRequestAccessSnapshot accessSnapshots,
     ISubscriptionPermissionGuard subscriptionGuard,
     Wasla.Application.Features.Notifications.INotificationAuthorizationAudit notificationAudit)
     : IAuthorizationHandler
@@ -65,7 +65,7 @@ internal sealed class PermissionAuthorizationHandler(
             _ => CancellationToken.None
         };
         requestAborted.ThrowIfCancellationRequested();
-        var snapshot = await dataStore.GetAccessSnapshotAsync(userId, requestAborted);
+        var snapshot = await accessSnapshots.ReadAsync(userId, requestAborted);
         if (snapshot is null || !snapshot.User.IsActive || snapshot.User.IsFirstLogin)
         {
             if (requirements.Any(requirement => requirement.Permission == PermissionNames.NotificationsDeliveriesRetry))

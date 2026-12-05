@@ -27,7 +27,7 @@ internal sealed partial class ReportingQueryService
         var fromDate = windows.Min(p => p.End).AddDays(-13);
         var toDate = windows.Max(p => p.End);
         var allWindow = resolved.Value with { FromDate = fromDate, ToDate = toDate };
-        var source = await OperationalSourcesAsync(scope.Value, new(fromDate, toDate, PracticeId: practiceId), allWindow, cancellationToken);
+        var source = await OperationalSourcesAsync(scope.Value, new(fromDate, toDate, PracticeId: practiceId), allWindow, includeBreakdownReasons: false, cancellationToken);
         return Result<IReadOnlyList<PracticeInsightEvidence>>.Ok(windows.Select(p =>
         {
             var current = allWindow with { FromDate = p.End.AddDays(-6), ToDate = p.End };

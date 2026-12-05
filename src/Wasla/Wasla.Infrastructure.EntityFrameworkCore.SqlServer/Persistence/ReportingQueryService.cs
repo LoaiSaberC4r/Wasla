@@ -15,8 +15,9 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
 {
     private readonly OperationalKpiCalculator calculator = new(registry);
     // Owned by one drilldown call only; never retained on the scoped service or shared across requests.
-    private sealed class DrilldownSources
+    private sealed class DrilldownSources(string? metric = null)
     {
+        public string? Metric { get; } = metric;
         public OperationalSources Operational { get; set; } = new([], []);
         public FinancialSources? Financial { get; set; }
     }
@@ -29,20 +30,27 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         => BuildAsync(ReportActor.Doctor, "queue", new(fromDate, toDate, PracticeId: practiceId), false, null, Phase18PermissionNames.InsightsView, cancellationToken);
 
     private async Task<Result<ReportModel>> BuildAsync(ReportActor actor, string code, ReportFilter filter,
+        bool export, string? format, string? accessPermission, CancellationToken ct, DrilldownSources? drilldownSources = null)
+    {
+        var prepared = await PrepareReportAsync(actor, code, filter, export, format, accessPermission, ct, drilldownSources);
+        return prepared.IsFailure ? Result<ReportModel>.Fail(prepared.Errors) : Result<ReportModel>.Ok(prepared.Value());
+    }
+
+    private async Task<Result<Func<ReportModel>>> PrepareReportAsync(ReportActor actor, string code, ReportFilter filter,
         bool export, string? format, string? accessPermission, CancellationToken ct, DrilldownSources? drilldownSources = null,
         ReportDataScope? dataScope = null)
     {
         var definition = ReportDefinitionCatalog.Definitions.SingleOrDefault(d => d.Code == code && d.Actors.Contains(actor));
-        if (definition is null) return Result<ReportModel>.Fail(ReportingErrors.NotFound);
+        if (definition is null) return Result<Func<ReportModel>>.Fail(ReportingErrors.NotFound);
         if (!definition.Financial && (filter.ExpenseCategory != null || filter.ReceptionId != null || filter.PlanId != null))
-            return Result<ReportModel>.Fail(ReportingErrors.InvalidFilter);
+            return Result<Func<ReportModel>>.Fail(ReportingErrors.InvalidFilter);
         if (definition.Financial && (filter.SegmentId != null || filter.VisitTypeId != null || filter.BookingSource != null || filter.ReservationStatus != null || filter.TicketStatus != null))
-            return Result<ReportModel>.Fail(ReportingErrors.InvalidFilter);
-        if (export && format is not ("pdf" or "xlsx")) return Result<ReportModel>.Fail(ReportingErrors.InvalidFilter);
+            return Result<Func<ReportModel>>.Fail(ReportingErrors.InvalidFilter);
+        if (export && format is not ("pdf" or "xlsx")) return Result<Func<ReportModel>>.Fail(ReportingErrors.InvalidFilter);
         if (dataScope is null)
         {
             var authorized = await ResolveDataScopeAsync(actor, code, definition.Financial, filter, export, accessPermission, ct);
-            if (authorized.IsFailure) return Result<ReportModel>.Fail(authorized.Errors);
+            if (authorized.IsFailure) return Result<Func<ReportModel>>.Fail(authorized.Errors);
             dataScope = authorized.Value;
         }
         var scope = dataScope.Scope;
@@ -53,55 +61,57 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
             {
                 var bounded = time.Resolve(filter with { FromDate = null });
                 if (bounded.IsSuccess && bounded.Value.ToDate.DayNumber - from.DayNumber >= 366)
-                    return Result<ReportModel>.Fail(ExportTooLarge());
+                    return Result<Func<ReportModel>>.Fail(ExportTooLarge());
             }
-            return Result<ReportModel>.Fail(resolved.Errors);
+            return Result<Func<ReportModel>>.Fail(resolved.Errors);
         }
         var window = resolved.Value;
-        if (!await ValidDimensionFiltersAsync(scope, filter, ct)) return Result<ReportModel>.Fail(ReportingErrors.NotFound);
+        if (!await ValidDimensionFiltersAsync(scope, filter, ct)) return Result<Func<ReportModel>>.Fail(ReportingErrors.NotFound);
         await using var transaction = db.Database.IsSqlServer() && db.Database.CurrentTransaction is null
             ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct) : null;
-        var source = definition.Financial ? new OperationalSources([], []) : await OperationalSourcesAsync(scope, filter, window, ct);
-        var metrics = definition.Financial ? new List<ReportMetric>() : calculator.Calculate(source.Reservations, source.Tickets, window).ToList();
-        var policySnapshots = definition.Financial ? [] : await CapacitySnapshotsAsync(scope, window, ct);
-        if (!definition.Financial)
-        {
-            var capacity = CapacityMetrics(policySnapshots, scope, source, window, filter).ToDictionary(m => m.MetricCode);
-            metrics = metrics.Select(m => capacity.GetValueOrDefault(m.MetricCode) ?? m).ToList();
-        }
-        var warnings = new List<string>();
-        if (source.ExcludedSourceCount > 0) warnings.Add("Report.SourceHistoryIncomplete");
-        if (filter.ExpenseCategory != null || filter.ReceptionId != null || filter.PlanId != null) warnings.Add("Report.ExpenseFiltersApplyOutgoingCosts");
-        if (IncludesDoctorPatientMetrics(actor, code))
-            metrics.AddRange(await PatientMetricsAsync(scope, source.Tickets, window, dataScope.Features.ClinicalPracticeIds, export, ct));
-        if (actor == ReportActor.SuperAdmin) metrics.AddRange(await PlatformMetricsAsync(scope, code, window, ct));
-        if (IncludesHandovers(actor, code)) metrics.AddRange(await HandoverMetricsAsync(dataScope.Features.HandoverPracticeIds, window, ct));
-        if (actor == ReportActor.Reception)
-        {
-            var receptionUsers = await db.Receptions.AsNoTracking().Where(r => db.DoctorPractices.Any(p => p.DoctorId == r.OwnerDoctorId && scope.PracticeIds.Contains(p.Id)))
-                .Select(r => r.ApplicationUserId).ToArrayAsync(ct);
-            var count = source.Reservations.Sum(r => r.Events.Count(e => e.ActorId != null && receptionUsers.Contains(e.ActorId.Value) &&
-                OperationalKpiCalculator.InWindow(OperationalKpiCalculator.LocalDate(e.RecordedAtUtc, r.TimeZoneId), window))) +
-                source.Tickets.Sum(t => t.Events.Count(e => e.ActorId != null && receptionUsers.Contains(e.ActorId.Value) &&
-                OperationalKpiCalculator.InWindow(OperationalKpiCalculator.LocalDate(e.RecordedAtUtc, t.TimeZoneId), window)));
-            metrics.Add(calculator.Count("ReceptionActivity", count));
-        }
-        if (export && IncludesOptionalFinance(actor, code) && dataScope.Features.FinancialPracticeIds is null)
-            warnings.Add("Report.FinancialColumnsExcludedForExport");
+        var exportLimit = export ? format == "pdf" ? new ExportLimits().PdfMaximumRows : new ExportLimits().ExcelMaximumRows : (int?)null;
+        var operational = drilldownSources is null && !definition.Financial && actor != ReportActor.SuperAdmin && code != "activity";
+        var selectedMetric = drilldownSources?.Metric;
+        var needsOperational = !definition.Financial && (selectedMetric is null ||
+            actor != ReportActor.SuperAdmin && !FinancialDrilldownMetrics.Contains(selectedMetric));
+        var canCountTicketsInSql = operational && code is ("queue" or "patients") && !filter.TicketStatus.HasValue;
+        if (exportLimit is { } earlyLimit && canCountTicketsInSql &&
+            await ReportDetailTickets(scope, filter, window).Skip(earlyLimit).AnyAsync(ct))
+            return Result<Func<ReportModel>>.Fail(ExportTooLarge());
+        var source = needsOperational ? await OperationalSourcesAsync(scope, filter, window, includeBreakdownReasons: drilldownSources is null, ct)
+            : new OperationalSources([], []);
+        // Exact historical eligibility is available now, before policy lookups, enrichment, or report composition.
+        if (exportLimit is { } limit && operational && OperationalDetailCount(code, source, window) > limit)
+            return Result<Func<ReportModel>>.Fail(ExportTooLarge());
+        var needsCapacity = needsOperational && (selectedMetric is null || CapacityDrilldownMetrics.Contains(selectedMetric));
+        var policySnapshots = needsCapacity ? await CapacitySnapshotsAsync(scope, window, ct) : [];
+        var patientMetrics = IncludesDoctorPatientMetrics(actor, code) && (selectedMetric is null ||
+            selectedMetric is "UniqueDoctorPatients" or "NewToDoctorPatients" or "ReturningDoctorPatients" or "PatientRetention90d" or "ClinicalWorkflowCompleted")
+            ? await PatientMetricsAsync(scope, source.Tickets, window, dataScope.Features.ClinicalPracticeIds, export, ct) : [];
+        var platformMetrics = actor == ReportActor.SuperAdmin ? await PlatformMetricsAsync(scope, code, window, ct) : [];
+        var handoverMetrics = selectedMetric is null && IncludesHandovers(actor, code)
+            ? await HandoverMetricsAsync(dataScope.Features.HandoverPracticeIds, window, ct) : [];
+        var receptionUsers = actor == ReportActor.Reception && (selectedMetric is null || selectedMetric == "ReceptionActivity")
+            ? (await db.Receptions.AsNoTracking().Where(r => db.DoctorPractices.Any(p => p.DoctorId == r.OwnerDoctorId && scope.PracticeIds.Contains(p.Id)))
+                .Select(r => r.ApplicationUserId).ToArrayAsync(ct)).ToHashSet()
+            : [];
+
         FinancialSources? financial = null;
-        if (dataScope.Features.FinancialPracticeIds is { } financialPractices)
+        if (dataScope.Features.FinancialPracticeIds is { } financialPractices &&
+            (selectedMetric is null || FinancialDrilldownMetrics.Contains(selectedMetric)))
         {
             var financialScope = scope with { PracticeIds = financialPractices };
             financial = await FinancialSourcesAsync(financialScope, definition.Financial ? code : "operating-finance", window, ct, filter);
-            metrics.AddRange(FinancialMetrics(financial, window, definition.Financial ? code : "operating-finance"));
+            if (definition.Financial && exportLimit is { } maxRecords &&
+                financial.Obligations.Count(row => OperationalKpiCalculator.InWindow(row.DueDate, window)) +
+                    financial.Movements.Count + financial.Collections.Count > maxRecords)
+                return Result<Func<ReportModel>>.Fail(ExportTooLarge());
         }
         if (drilldownSources != null)
         {
             drilldownSources.Operational = source;
             drilldownSources.Financial = financial;
         }
-        var exportLimit = export ? format == "pdf" ? 5_000 : 25_000 : (int?)null;
-        var operational = drilldownSources is null && !definition.Financial && actor != ReportActor.SuperAdmin && code != "activity";
         IReadOnlyList<ReportRecord> records;
         int recordCount;
         if (operational)
@@ -116,7 +126,7 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
             recordCount = records.Count;
         }
         if (exportLimit.HasValue && recordCount > exportLimit.Value)
-            return Result<ReportModel>.Fail(ExportTooLarge());
+            return Result<Func<ReportModel>>.Fail(ExportTooLarge());
         var buildBreakdowns = drilldownSources != null ? null : await LoadBreakdownsAsync(scope, source, window,
             filter.Grouping, financial, dataScope.Features.FinancialPracticeIds, definition.Financial, code, policySnapshots, filter, export, ct);
         var platformBreakdowns = actor == ReportActor.SuperAdmin && drilldownSources is null
@@ -124,78 +134,113 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         var sorted = operational ? records : OrderRecords(records, filter);
         var visible = await ArchiveLinksAsync(operational || export ? sorted : sorted.Skip((filter.PageNumber - 1) * filter.PageSize).Take(filter.PageSize), scope, ct);
 
-        ReportModel? previousReport = null;
+        Func<ReportModel>? finishPreviousReport = null;
         if (filter.ComparePreviousPeriod)
         {
             var length = window.ToDate.DayNumber - window.FromDate.DayNumber + 1;
-            if (window.FromDate.DayNumber <= length) return Result<ReportModel>.Fail(ReportingErrors.InvalidFilter);
+            if (window.FromDate.DayNumber <= length) return Result<Func<ReportModel>>.Fail(ReportingErrors.InvalidFilter);
             var previousFilter = filter with { FromDate = window.FromDate.AddDays(-length), ToDate = window.FromDate.AddDays(-1),
                 AsOfUtc = window.AsOfUtc, ReportTimeZoneId = window.ReportTimeZoneId, ComparePreviousPeriod = false };
             // Comparisons consume metrics only; do not project/enrich an unused previous-period detail page.
-            var previous = await BuildAsync(actor, code, previousFilter, export, format, accessPermission, ct, new DrilldownSources(), dataScope);
-            if (previous.IsFailure) return Result<ReportModel>.Fail(previous.Errors);
-            previousReport = previous.Value;
+            var previous = await PrepareReportAsync(actor, code, previousFilter, export, format, accessPermission, ct, new DrilldownSources(), dataScope);
+            if (previous.IsFailure) return Result<Func<ReportModel>>.Fail(previous.Errors);
+            finishPreviousReport = previous.Value;
         }
         if (transaction != null) await transaction.CommitAsync(ct);
-        var series = drilldownSources != null ? [] : definition.Financial
-            ? FinancialSeries(financial!, window, code, filter.Grouping) : BuildSeries(source, filter.Grouping, window);
-        var breakdowns = buildBreakdowns?.Invoke() ?? [];
-        if (actor == ReportActor.SuperAdmin && drilldownSources is null)
+
+        return Result<Func<ReportModel>>.Ok(Finish);
+
+        ReportModel Finish()
         {
-            // A small operational slice suppresses the slice family to prevent subtraction attacks.
-            var smallSlice = source.Reservations.GroupBy(r => (r.PracticeId, r.ScheduledBusinessDate))
-                .Any(g => g.Select(r => r.PatientId).Distinct().Count() < 5) || source.Tickets.GroupBy(t => (t.PracticeId, t.BusinessDate))
-                .Any(g => g.Select(t => t.PatientId).Distinct().Count() < 5);
-            if (smallSlice) { series = []; breakdowns = []; warnings.Add("Report.SmallGroupAndComplementarySuppression"); }
-            breakdowns = breakdowns.Concat(platformBreakdowns).ToArray();
-        }
-        var uniquePatients = source.Tickets.Select(t => t.PatientId).Concat(source.Reservations.Select(r => r.PatientId)).Distinct().Count();
-        var patientCohortSizes = new[] { uniquePatients,
-            source.Reservations.Where(r => OperationalKpiCalculator.InWindow(r.CreatedBusinessDate, window)).Select(r => r.PatientId).Distinct().Count(),
-            source.Reservations.Where(r => OperationalKpiCalculator.InWindow(r.ScheduledBusinessDate, window) && r.ScheduledStartUtc <= window.AsOfUtc).Select(r => r.PatientId).Distinct().Count(),
-            source.Tickets.Where(t => OperationalKpiCalculator.InWindow(t.BusinessDate, window)).Select(t => t.PatientId).Distinct().Count() };
-        var privacySuppressed = actor == ReportActor.SuperAdmin && (patientCohortSizes.Any(size => size is > 0 and < 5) ||
-            metrics.Any(m => IsPatientActivity(m.MetricCode) && (m.WarningCode == "Report.SmallGroupSuppressed" ||
-                m.EligibleSampleCount is > 0 and < 5 || m.Unit == "count" && m.Value is > 0 and < 5 ||
-                m.Unit == "percent" && m.Numerator is > 0 and < 5)));
-        if (privacySuppressed)
-        {
-            warnings.Add("Report.SmallGroupAndComplementarySuppression");
-            metrics = metrics.Select(m => IsPatientActivity(m.MetricCode) ? m with { Value = null, Numerator = null, Denominator = null,
-                EligibleSampleCount = 0, ExcludedSampleCount = 0, DataStatus = ReportDataStatus.NotAvailable, WarningCode = "Report.SmallGroupSuppressed" } : m).ToList();
-            series = []; breakdowns = [];
-        }
-        if (source.Reservations.Select(r => r.TimeZoneId).Concat(source.Tickets.Select(t => t.TimeZoneId)).Distinct().Skip(1).Any()) warnings.Add("Report.MixedPracticeTimeZones");
-        warnings.AddRange(metrics.Where(m => m.WarningCode != null).Select(m => m.WarningCode!).Distinct());
-        var normalized = filter with { FromDate = window.FromDate, ToDate = window.ToDate, AsOfUtc = window.AsOfUtc, ReportTimeZoneId = window.ReportTimeZoneId };
-        var quality = source.ExcludedSourceCount > 0 || metrics.Any(m => m.DataStatus != ReportDataStatus.Complete) ? ReportDataStatus.Partial : ReportDataStatus.Complete;
-        metrics = metrics.Select(m =>
-        {
-            var allowed = definition.Drilldown && SupportsDrilldown(scope, m.MetricCode) && m.Value != null;
-            return m with { AvailableActions = [new("Drilldown", allowed,
-                allowed ? DrilldownRoute(actor, code, m.MetricCode, normalized) : null,
-                allowed ? null : "Report.NoPermittedIndividualDetail")] };
-        }).ToList();
-        List<ReportComparison> comparisons = [];
-        if (previousReport is not null)
-        {
-            foreach (var current in metrics)
+            ct.ThrowIfCancellationRequested();
+            var metrics = needsOperational ? calculator.Calculate(source.Reservations, source.Tickets, window, selectedMetric).ToList() : [];
+            if (needsCapacity)
             {
-                var earlier = previousReport.Metrics.SingleOrDefault(m => m.MetricCode == current.MetricCode);
-                var comparable = current.Value != null && earlier?.Value != null;
-                comparisons.Add(new(current.MetricCode, previousReport.Window.FromDate, previousReport.Window.ToDate,
-                    current.Value, earlier?.Value, comparable ? current.Value - earlier!.Value : null,
-                    comparable && earlier!.Value != 0 ? (current.Value - earlier.Value) / Math.Abs(earlier.Value!.Value) * 100 : null,
-                    comparable ? current.DataStatus == ReportDataStatus.Complete && earlier!.DataStatus == ReportDataStatus.Complete ? ReportDataStatus.Complete : ReportDataStatus.Partial : ReportDataStatus.NotAvailable,
-                    !comparable ? "Report.PreviousPeriodNotComparable" : earlier!.Value == 0 ? "Report.PreviousPeriodZeroBaseline" : null));
+                var capacity = CapacityMetrics(policySnapshots, scope, source, window, filter).ToDictionary(metric => metric.MetricCode);
+                metrics = metrics.Select(metric => capacity.GetValueOrDefault(metric.MetricCode) ?? metric).ToList();
             }
+            var warnings = new List<string>();
+            if (source.ExcludedSourceCount > 0) warnings.Add("Report.SourceHistoryIncomplete");
+            if (filter.ExpenseCategory != null || filter.ReceptionId != null || filter.PlanId != null)
+                warnings.Add("Report.ExpenseFiltersApplyOutgoingCosts");
+            metrics.AddRange(patientMetrics);
+            metrics.AddRange(platformMetrics);
+            metrics.AddRange(handoverMetrics);
+            if (actor == ReportActor.Reception && (selectedMetric is null || selectedMetric == "ReceptionActivity"))
+            {
+                var count = source.Reservations.Sum(r => r.Events.Count(e => e.ActorId is { } actorId && receptionUsers.Contains(actorId) &&
+                    OperationalKpiCalculator.InWindow(OperationalKpiCalculator.LocalDate(e.RecordedAtUtc, r.TimeZoneId), window))) +
+                    source.Tickets.Sum(t => t.Events.Count(e => e.ActorId is { } actorId && receptionUsers.Contains(actorId) &&
+                    OperationalKpiCalculator.InWindow(OperationalKpiCalculator.LocalDate(e.RecordedAtUtc, t.TimeZoneId), window)));
+                metrics.Add(calculator.Count("ReceptionActivity", count));
+            }
+            if (export && IncludesOptionalFinance(actor, code) && dataScope.Features.FinancialPracticeIds is null)
+                warnings.Add("Report.FinancialColumnsExcludedForExport");
+            if (financial is not null)
+                metrics.AddRange(FinancialMetrics(financial, window, definition.Financial ? code : "operating-finance"));
+            if (selectedMetric is not null)
+                metrics.RemoveAll(metric => metric.MetricCode != selectedMetric);
+            var previousReport = finishPreviousReport?.Invoke();
+            var series = drilldownSources != null ? [] : definition.Financial
+                ? FinancialSeries(financial!, window, code, filter.Grouping) : BuildSeries(source, filter.Grouping, window);
+            var breakdowns = buildBreakdowns?.Invoke() ?? [];
+            if (actor == ReportActor.SuperAdmin && drilldownSources is null)
+            {
+                // A small operational slice suppresses the slice family to prevent subtraction attacks.
+                var smallSlice = source.Reservations.GroupBy(r => (r.PracticeId, r.ScheduledBusinessDate))
+                    .Any(g => g.Select(r => r.PatientId).Distinct().Count() < 5) || source.Tickets.GroupBy(t => (t.PracticeId, t.BusinessDate))
+                    .Any(g => g.Select(t => t.PatientId).Distinct().Count() < 5);
+                if (smallSlice) { series = []; breakdowns = []; warnings.Add("Report.SmallGroupAndComplementarySuppression"); }
+                breakdowns = breakdowns.Concat(platformBreakdowns).ToArray();
+            }
+            var uniquePatients = actor != ReportActor.SuperAdmin ? 0 : source.Tickets.Select(t => t.PatientId).Concat(source.Reservations.Select(r => r.PatientId)).Distinct().Count();
+            var patientCohortSizes = actor != ReportActor.SuperAdmin ? [] : new[] { uniquePatients,
+                source.Reservations.Where(r => OperationalKpiCalculator.InWindow(r.CreatedBusinessDate, window)).Select(r => r.PatientId).Distinct().Count(),
+                source.Reservations.Where(r => OperationalKpiCalculator.InWindow(r.ScheduledBusinessDate, window) && r.ScheduledStartUtc <= window.AsOfUtc).Select(r => r.PatientId).Distinct().Count(),
+                source.Tickets.Where(t => OperationalKpiCalculator.InWindow(t.BusinessDate, window)).Select(t => t.PatientId).Distinct().Count() };
+            var privacySuppressed = actor == ReportActor.SuperAdmin && (patientCohortSizes.Any(size => size is > 0 and < 5) ||
+                metrics.Any(m => IsPatientActivity(m.MetricCode) && (m.WarningCode == "Report.SmallGroupSuppressed" ||
+                    m.EligibleSampleCount is > 0 and < 5 || m.Unit == "count" && m.Value is > 0 and < 5 ||
+                    m.Unit == "percent" && m.Numerator is > 0 and < 5)));
+            if (privacySuppressed)
+            {
+                warnings.Add("Report.SmallGroupAndComplementarySuppression");
+                metrics = metrics.Select(m => IsPatientActivity(m.MetricCode) ? m with { Value = null, Numerator = null, Denominator = null,
+                    EligibleSampleCount = 0, ExcludedSampleCount = 0, DataStatus = ReportDataStatus.NotAvailable, WarningCode = "Report.SmallGroupSuppressed" } : m).ToList();
+                series = []; breakdowns = [];
+            }
+            if (source.Reservations.Select(r => r.TimeZoneId).Concat(source.Tickets.Select(t => t.TimeZoneId)).Distinct().Skip(1).Any()) warnings.Add("Report.MixedPracticeTimeZones");
+            warnings.AddRange(metrics.Where(m => m.WarningCode != null).Select(m => m.WarningCode!).Distinct());
+            var normalized = filter with { FromDate = window.FromDate, ToDate = window.ToDate, AsOfUtc = window.AsOfUtc, ReportTimeZoneId = window.ReportTimeZoneId };
+            var quality = source.ExcludedSourceCount > 0 || metrics.Any(m => m.DataStatus != ReportDataStatus.Complete) ? ReportDataStatus.Partial : ReportDataStatus.Complete;
+            metrics = metrics.Select(m =>
+            {
+                var allowed = definition.Drilldown && SupportsDrilldown(scope, m.MetricCode) && m.Value != null;
+                return m with { AvailableActions = [new("Drilldown", allowed,
+                    allowed ? DrilldownRoute(actor, code, m.MetricCode, normalized) : null,
+                    allowed ? null : "Report.NoPermittedIndividualDetail")] };
+            }).ToList();
+            List<ReportComparison> comparisons = [];
+            if (previousReport is not null)
+            {
+                foreach (var current in metrics)
+                {
+                    var earlier = previousReport.Metrics.SingleOrDefault(m => m.MetricCode == current.MetricCode);
+                    var comparable = current.Value != null && earlier?.Value != null;
+                    comparisons.Add(new(current.MetricCode, previousReport.Window.FromDate, previousReport.Window.ToDate,
+                        current.Value, earlier?.Value, comparable ? current.Value - earlier!.Value : null,
+                        comparable && earlier!.Value != 0 ? (current.Value - earlier.Value) / Math.Abs(earlier.Value!.Value) * 100 : null,
+                        comparable ? current.DataStatus == ReportDataStatus.Complete && earlier!.DataStatus == ReportDataStatus.Complete ? ReportDataStatus.Complete : ReportDataStatus.Partial : ReportDataStatus.NotAvailable,
+                        !comparable ? "Report.PreviousPeriodNotComparable" : earlier!.Value == 0 ? "Report.PreviousPeriodZeroBaseline" : null));
+                }
+            }
+            return new ReportModel(code, definition.TitleAr, definition.TitleEn, definition.TitleEn, normalized, scope,
+                window, window.GeneratedAtUtc, quality, metrics, series, breakdowns,
+                [new("Drilldown", definition.Drilldown), new("ExportPdf", scope.Permissions.Contains(ReportDefinitionCatalog.ExportPermission(actor, definition.Financial))),
+                 new("ExportExcel", scope.Permissions.Contains(ReportDefinitionCatalog.ExportPermission(actor, definition.Financial)))],
+                warnings.Distinct().ToArray(), privacySuppressed ? 0 : source.Reservations.Count + source.Tickets.Count,
+                privacySuppressed ? 0 : source.ExcludedSourceCount, visible, recordCount, comparisons, export ? dataScope.Features : null);
         }
-        return Result<ReportModel>.Ok(new(code, definition.TitleAr, definition.TitleEn, definition.TitleEn, normalized, scope,
-            window, window.GeneratedAtUtc, quality, metrics, series, breakdowns,
-            [new("Drilldown", definition.Drilldown), new("ExportPdf", scope.Permissions.Contains(ReportDefinitionCatalog.ExportPermission(actor, definition.Financial))),
-             new("ExportExcel", scope.Permissions.Contains(ReportDefinitionCatalog.ExportPermission(actor, definition.Financial)))],
-            warnings.Distinct().ToArray(), privacySuppressed ? 0 : source.Reservations.Count + source.Tickets.Count,
-            privacySuppressed ? 0 : source.ExcludedSourceCount, visible, recordCount, comparisons, export ? dataScope.Features : null));
     }
 
     private async Task<Result<ReportDataScope>> ResolveDataScopeAsync(ReportActor actor, string code, bool financial,
@@ -385,16 +430,17 @@ internal sealed partial class ReportingQueryService(WaslaDbContext db, IReportin
         if (!registry.Definitions.Any(d => d.MetricCode == metric)) return Result<ReportPage<ReportRecord>>.Fail(ReportingErrors.InvalidFilter);
         var definition = ReportDefinitionCatalog.Definitions.SingleOrDefault(d => d.Code == code && d.Actors.Contains(actor));
         if (definition is null || !definition.Drilldown) return Result<ReportPage<ReportRecord>>.Fail(ReportingErrors.NotFound);
-        var sources = new DrilldownSources();
-        var result = await BuildAsync(actor, code, filter, false, null, null, ct, sources);
+        // Capture the metric facts, drilldown evidence and archive links under the same consistent read.
+        await using var transaction = db.Database.IsSqlServer() && db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct) : null;
+        var sources = new DrilldownSources(metric);
+        var result = await BuildAsync(actor, code, filter with { ComparePreviousPeriod = false }, false, null, null, ct, sources);
         if (result.IsFailure) return Result<ReportPage<ReportRecord>>.Fail(result.Errors);
         var report = result.Value;
         if (!report.Metrics.Any(m => m.MetricCode == metric && m.Value != null) || !SupportsDrilldown(report.Scope, metric))
             return Result<ReportPage<ReportRecord>>.Fail(ReportingErrors.InvalidFilter);
         if (FinancialDrilldownMetrics.Contains(metric) && sources.Financial is null)
             return Result<ReportPage<ReportRecord>>.Fail(ReportingErrors.InvalidFilter);
-        await using var transaction = db.Database.IsSqlServer() && db.Database.CurrentTransaction is null
-            ? await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct) : null;
         var rows = FinancialDrilldownMetrics.Contains(metric) ? FinancialDrilldown(sources.Financial!, report.Scope, report.Window, metric)
             : actor == ReportActor.SuperAdmin ? await PlatformDrilldownAsync(report.Scope, code, report.Window, metric, ct)
             : await OperationalDrilldownAsync(report.Scope, metric, sources.Operational, report.AppliedFilters, report.Window, ct);

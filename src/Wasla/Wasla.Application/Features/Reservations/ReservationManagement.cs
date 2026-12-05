@@ -647,7 +647,7 @@ internal static class ReservationProjectionInvalidations
             reservation.DoctorPracticeId,
             reservation.DoctorId,
             refreshAvailability,
-            RefreshPopularity: true), cancellationToken);
+            RefreshPopularity: true, BusinessDate: reservation.BusinessDate), cancellationToken);
 }
 
 internal enum ReservationOperationScope
@@ -2800,7 +2800,8 @@ internal sealed partial class ReservationApplicationService(
             reservation.DoctorPracticeId,
             reservation.DoctorId,
             RefreshAvailability: true,
-            RefreshPopularity: true), cancellationToken);
+            RefreshPopularity: true, BusinessDate: reservation.BusinessDate,
+            PreviousBusinessDate: reservation.History.Last().OldBusinessDate), cancellationToken);
 
     private static string Fingerprint(params object?[] values)
     {

@@ -152,7 +152,7 @@ public sealed partial class NotificationDispatchProcessor(WaslaDbContext db, Not
                 delivery.Queue(clock.UtcNow);
             }
             await email.QueueManyAsync(emails, ct);
-            var whatsAppQueued = await TryQueueWhatsAppAsync(source, intent, LoadReservationAsync, ct);
+            var whatsAppQueued = await TryQueueWhatsAppAsync(source, intent, recipients, LoadReservationAsync, ct);
             intent.Finish(NotificationIntentStatus.Dispatched, clock.UtcNow, recipients.Count == 0 && !whatsAppQueued ? "Recipient.NoneEligible" : null);
         }
         await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
@@ -178,7 +178,7 @@ public sealed partial class NotificationDispatchProcessor(WaslaDbContext db, Not
     }
 
     private async Task<bool> TryQueueWhatsAppAsync(NotificationEvent source, NotificationIntent intent,
-        Func<Task<Reservation?>> loadReservation, CancellationToken ct)
+        IReadOnlyList<NotificationRecipient> resolvedRecipients, Func<Task<Reservation?>> loadReservation, CancellationToken ct)
     {
         if (!whatsAppGuard.NotificationsEnabled || !NotificationPolicy.WhatsAppAllowed(source.EventType)) return false;
         WhatsAppOptions? whatsapp;
@@ -190,8 +190,9 @@ public sealed partial class NotificationDispatchProcessor(WaslaDbContext db, Not
             return false;
         }
         if (whatsapp is null || !WhatsAppDeliveryGuard.SourceAllowed(source, whatsapp) ||
-            await whatsAppGuard.SourceDenialAsync(source, intent, ct) is not null) return false;
-        var recipients = await whatsAppGuard.RecipientsAsync(source, ct);
+            await whatsAppGuard.SourceDenialAsync(source, intent, sourceValidated: true, ct) is not null) return false;
+        var recipients = source.SourceType == "Reservation" || NotificationPolicy.Clinical(source.EventType)
+            ? resolvedRecipients : await whatsAppGuard.RecipientsAsync(source, ct);
         if (recipients.Count == 0) return false;
         var reactivated = source.EventType == "Doctor.Approved" &&
             (await whatsAppGuard.CurrentDoctorHistoryAsync(source, ct))?.FromStatus == Wasla.Domain.Common.DoctorApprovalStatus.Suspended;
@@ -209,11 +210,14 @@ public sealed partial class NotificationDispatchProcessor(WaslaDbContext db, Not
             .OrderByDescending(p => p.UpdatedAtUtc).ThenBy(p => p.Category).ThenBy(p => p.Channel).ToArrayAsync(ct);
         var languages = preferences.GroupBy(p => p.ApplicationUserId)
             .ToDictionary(group => group.Key, group => group.First().PreferredLanguage);
+        var destinations = await whatsAppGuard.DestinationsAsync(source,
+            candidates.Where(candidate => !existing.Contains(candidate.Delivery.LogicalDeliveryKey))
+                .Select(candidate => candidate.Recipient).ToArray(), ct);
         var queued = false;
         foreach (var (recipient, delivery) in candidates)
         {
             if (existing.Contains(delivery.LogicalDeliveryKey) ||
-                await whatsAppGuard.DestinationAsync(source, recipient, ct) is not { } destination) continue;
+                !destinations.TryGetValue(recipient, out var destination)) continue;
             var now = clock.UtcNow;
             var language = recipient.UserId is { } user ? languages.GetValueOrDefault(user) : null;
             try { whatsAppOutbox.Queue(delivery, destination.Phone, destination.Revision, NotificationPolicy.Language(language), data, now); }

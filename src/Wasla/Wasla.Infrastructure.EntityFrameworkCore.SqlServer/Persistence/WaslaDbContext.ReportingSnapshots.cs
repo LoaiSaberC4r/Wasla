@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using System.Text.Json;
 using BuildingBlock.Domain.EntitiesHelper;
 using Microsoft.EntityFrameworkCore;
@@ -20,7 +21,7 @@ public sealed partial class WaslaDbContext
         var count = ChangeTracker.Entries<PracticeReportingPolicySnapshot>().Count(e => e.State == EntityState.Added);
         await SaveChangesAsync(ct); if (transaction != null) await transaction.CommitAsync(ct); return count;
     }
-    private Guid[] ChangedReportingPractices() => ChangeTracker.Entries()
+    private static Guid[] ChangedReportingPractices(EntityEntry[] changes) => changes
         .Where(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted &&
             e.Entity is DoctorPractice or DoctorPracticeConfiguration or DoctorPracticeSchedulePeriod or
                 DoctorPracticeScheduleException or DoctorPracticeSegment or DoctorPracticeVisitType)

@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Wasla.Application.Features.OperatingFinance;
 using Wasla.Application.Features.Reporting;
+using Wasla.Application.Features.Subscriptions;
 using Wasla.Application.Features.Tickets.Common;
 using Wasla.Application.Persistence;
 using Wasla.Domain.Common;
@@ -36,19 +37,25 @@ internal sealed class OperatingObligationGenerator(WaslaDbContext db, ITicketQue
                 var doctor = candidate.DoctorId;
                 await subscriptions.AcquireSubscriptionCapacityLockAsync(doctor, ct);
                 await coordination.AcquireIdempotencyAsync(Guid.Empty, "OperatingFinanceDoctor", doctor.ToString("N"), ct);
-                if (!await db.Doctors.AnyAsync(d => d.Id == doctor && d.ApprovalStatus == DoctorApprovalStatus.Approved &&
-                    db.ApplicationUsers.Any(u => u.Id == d.ApplicationUserId && u.IsActive), ct)) continue;
                 var effectiveNow = clock.UtcNow;
-                var windows = await subscriptions.ReadWindowsAsync(doctor, effectiveNow, ct);
                 var plan = await db.OperatingFinancialPlans.AsNoTracking().Include(p => p.Revisions).ThenInclude(r => r.Allocations)
-                    .AsSplitQuery().SingleAsync(p => p.Id == id, ct);
+                    .AsSplitQuery().SingleOrDefaultAsync(p => p.Id == id && p.DoctorId == doctor &&
+                        db.Doctors.Any(d => d.Id == doctor && d.ApprovalStatus == DoctorApprovalStatus.Approved &&
+                            db.ApplicationUsers.Any(u => u.Id == d.ApplicationUserId && u.IsActive)), ct);
+                if (plan is null) continue;
                 var generated = (await db.OperatingObligations.AsNoTracking().Where(o => o.PlanId == id)
                     .Select(o => o.OccurrenceKey!).ToArrayAsync(ct)).ToHashSet(StringComparer.Ordinal);
                 var assigned = plan.Kind == OperatingPlanKind.Salary
-                    ? await db.ReceptionPracticeAssignments.AsNoTracking().Where(a => a.ReceptionId == plan.ReceptionId && a.IsActive)
-                        .Select(a => a.DoctorPracticeId).ToArrayAsync(ct) : [];
-                var receptionActive = plan.Kind != OperatingPlanKind.Salary || await db.Receptions.AnyAsync(r => r.Id == plan.ReceptionId &&
-                    r.OwnerDoctorId == doctor && db.ApplicationUsers.Any(u => u.Id == r.ApplicationUserId && u.IsActive), ct);
+                    ? await (from reception in db.Receptions.AsNoTracking()
+                        join assignedPractice in db.ReceptionPracticeAssignments.AsNoTracking().Where(a => a.IsActive)
+                            on reception.Id equals assignedPractice.ReceptionId into receptionPractices
+                        from assignment in receptionPractices.DefaultIfEmpty()
+                        where reception.Id == plan.ReceptionId && reception.OwnerDoctorId == doctor &&
+                            db.ApplicationUsers.Any(u => u.Id == reception.ApplicationUserId && u.IsActive)
+                        select (Guid?)assignment.DoctorPracticeId).ToArrayAsync(ct)
+                    : [];
+                if (plan.Kind == OperatingPlanKind.Salary && assigned.Length == 0) continue;
+                IReadOnlyList<SubscriptionReadWindow>? windows = null;
                 var assignedIds = assigned.ToHashSet();
                 var revisions = plan.Revisions.OrderByDescending(r => r.EffectiveFrom).ThenByDescending(r => r.RevisionNumber)
                     .ToLookup(r => r.IsLifecycleChange);
@@ -73,7 +80,7 @@ internal sealed class OperatingObligationGenerator(WaslaDbContext db, ITicketQue
                     if (plan.Kind == OperatingPlanKind.Salary)
                     {
                         var endOfMonth = month.AddMonths(1).AddDays(-1);
-                        if (!receptionActive || terms.EffectiveTo < endOfMonth ||
+                        if (terms.EffectiveTo < endOfMonth ||
                             endedFrom < endOfMonth ||
                             terms.Allocations.Any(a => !assignedIds.Contains(a.PracticeId))) continue;
                     }
@@ -92,6 +99,9 @@ internal sealed class OperatingObligationGenerator(WaslaDbContext db, ITicketQue
                         terms.DescriptionAr, terms.DescriptionEn, terms.Allocations.Select(a => new PracticeAllocationPercentage(a.PracticeId, a.Percentage)).ToArray(),
                         plan.CreatedByApplicationUserId, effectiveNow);
                     if (created.IsFailure) throw new InvalidOperationException("OperatingFinance.InvalidStoredPlan");
+                    // Read once for generating occurrences in this transaction. The next plan
+                    // reacquires both locks and observes the then-current commercial windows.
+                    windows ??= await subscriptions.ReadWindowsAsync(doctor, effectiveNow, ct);
                     var proof = OperatingCommercialCoverage.Prove(created.Value.Revisions.Single().Id, terms.Allocations.Select(a => a.PracticeId),
                         windows, plan.Kind == OperatingPlanKind.Salary, occurrenceUtc, currentOnly: false);
                     if (proof is null) continue;

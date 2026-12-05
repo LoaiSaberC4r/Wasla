@@ -112,7 +112,7 @@ internal sealed class ReservationExpirationBackgroundService(
 
             if (eligible && reservation.Expire(nowUtc).IsSuccess)
                 invalidations.Add(new($"reservation-expired:{reservation.Id:N}:{reservation.History.Last().Id:N}",
-                    reservation.DoctorPracticeId, reservation.DoctorId, RefreshAvailability: true, RefreshPopularity: true));
+                    reservation.DoctorPracticeId, reservation.DoctorId, RefreshAvailability: true, RefreshPopularity: true, BusinessDate: reservation.BusinessDate));
         }
 
         if (invalidations.Count > 0)

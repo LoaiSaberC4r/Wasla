@@ -26,6 +26,8 @@ public sealed partial class WaslaDbContext
         if (!NotificationCaptureEnabled) return;
         var sources = entries.Where(e => e.State is EntityState.Added or EntityState.Modified).Select(e => e.Entity).ToArray();
         // Acquire in a stable order. Workers take the identical resource before source revalidation.
+        var histories = entries.Where(e => e.State == EntityState.Added).Select(e => e.Entity)
+            .OfType<ReservationHistory>().ToLookup(h => h.ReservationId);
         var reservations = sources.OfType<Reservation>().OrderBy(r => r.Id).ToArray();
         foreach (var r in reservations)
             await NotificationSourceLock.AcquireAsync(this, NotificationSourceLock.Resource("Reservation", r.Id), "Transaction", ct);
@@ -40,8 +42,24 @@ public sealed partial class WaslaDbContext
             candidates.Add((notification, due, appointment, lead, settings));
         }
 
-        var histories = ChangeTracker.Entries<ReservationHistory>().Where(e => e.State == EntityState.Added)
-            .ToLookup(e => e.Entity.ReservationId, e => e.Entity);
+        var withNewHistory = reservations.Where(r => histories.Contains(r.Id)).ToArray();
+        var revisions = withNewHistory.ToDictionary(r => r.Id,
+            Wasla.Application.Features.Notifications.AppointmentRevisionIdentity.Current);
+        foreach (var ids in withNewHistory.Where(r => revisions[r.Id] is null).Select(r => r.Id).Chunk(200))
+        {
+            var legacy = await Reservations.AsNoTracking().Where(r => ids.Contains(r.Id)).Select(r => new
+            {
+                r.Id,
+                Revision = Set<ReservationHistory>().Where(h => h.ReservationId == r.Id &&
+                    (h.EventType == ReservationHistoryEventType.Created ||
+                        h.EventType == ReservationHistoryEventType.Rescheduled && h.NewScheduledStartUtc == r.ScheduledStartUtc))
+                    .OrderByDescending(h => h.EventType).ThenByDescending(h => h.OccurredOnUtc).ThenByDescending(h => h.Id)
+                    .Select(h => (Guid?)h.Id).FirstOrDefault()
+            }).ToArrayAsync(ct);
+            foreach (var item in legacy)
+                revisions[item.Id] = item.Revision?.ToString("N");
+        }
+
         var reminderSources = reservations.Where(r => histories[r.Id].Any(h => h.EventType is
             ReservationHistoryEventType.Cancelled or ReservationHistoryEventType.Rescheduled or ReservationHistoryEventType.Expired or
             ReservationHistoryEventType.ConvertedToTicket or ReservationHistoryEventType.RestoredFromNoShow))
@@ -61,14 +79,11 @@ public sealed partial class WaslaDbContext
                 h.EventType is ReservationHistoryEventType.Created or ReservationHistoryEventType.Rescheduled))
             ? await PlatformNotificationSettings.AsNoTracking().SingleOrDefaultAsync(ct) ?? new PlatformNotificationSettings()
             : null;
-        foreach (var r in reservations)
+        foreach (var r in withNewHistory)
         {
-            var revision = Wasla.Application.Features.Notifications.AppointmentRevisionIdentity.Current(r);
-            revision ??= (await Set<ReservationHistory>().Where(h => h.ReservationId == r.Id &&
-                (h.EventType == ReservationHistoryEventType.Created || h.EventType == ReservationHistoryEventType.Rescheduled && h.NewScheduledStartUtc == r.ScheduledStartUtc))
-                .OrderByDescending(h => h.EventType).ThenByDescending(h => h.OccurredOnUtc).ThenByDescending(h => h.Id).Select(h => (Guid?)h.Id).FirstOrDefaultAsync(ct))?.ToString("N");
+            var revision = revisions[r.Id];
             if (revision is null) continue;
-            foreach (var history in r.History.Where(h => Entry(h).State == EntityState.Added))
+            foreach (var history in histories[r.Id])
             {
                 var type = history.EventType == ReservationHistoryEventType.ConvertedToTicket ? "Patient.CheckedIn" : $"Reservation.{history.EventType}";
                 var legacy = history.EventType is ReservationHistoryEventType.Created or ReservationHistoryEventType.Cancelled or ReservationHistoryEventType.Rescheduled &&
@@ -99,8 +114,10 @@ public sealed partial class WaslaDbContext
                 }
             }
         }
+        var doctorHistories = entries.Where(e => e.State == EntityState.Added).Select(e => e.Entity)
+            .OfType<DoctorStatusHistory>().ToLookup(h => h.DoctorId);
         foreach (var doctor in sources.OfType<Doctor>())
-            foreach (var h in ChangeTracker.Entries<DoctorStatusHistory>().Where(e => e.State == EntityState.Added && e.Entity.DoctorId == doctor.Id).Select(e => e.Entity).ToArray())
+            foreach (var h in doctorHistories[doctor.Id])
             {
                 var type = h.ToStatus switch
                 {

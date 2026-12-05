@@ -11,14 +11,22 @@ using Wasla.Application.Features.Subscriptions;
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
 internal sealed class ReportingAccessGuard(WaslaDbContext db, ICurrentUser currentUser,
-    IWaslaDataStore store, ISubscriptionPermissionGuard subscriptions, IDateTimeProvider clock) : IReportingAccessGuard
+    IWaslaDataStore store, ISubscriptionPermissionGuard subscriptions, IDateTimeProvider clock, IRequestAccessSnapshot snapshots) : IReportingAccessGuard
 {
-    public async Task<Result<ReportScope>> AuthorizeAsync(ReportActor actor, string permission,
-        Guid? practiceId, Guid? doctorId, CancellationToken cancellationToken, SubscriptionResource? resource = null)
+    public Task<Result<ReportScope>> AuthorizeAsync(ReportActor actor, string permission,
+        Guid? practiceId, Guid? doctorId, CancellationToken cancellationToken, SubscriptionResource? resource = null) =>
+        AuthorizeCoreAsync(actor, permission, practiceId, doctorId, resource, reuseSnapshot: false, cancellationToken);
+
+    public Task<Result<ReportScope>> AuthorizeReceptionReadAsync(string permission, Guid? practiceId, CancellationToken ct) =>
+        AuthorizeCoreAsync(ReportActor.Reception, permission, practiceId, null, null, reuseSnapshot: true, ct);
+
+    private async Task<Result<ReportScope>> AuthorizeCoreAsync(ReportActor actor, string permission,
+        Guid? practiceId, Guid? doctorId, SubscriptionResource? resource, bool reuseSnapshot, CancellationToken cancellationToken)
     {
         if (!currentUser.IsAuthenticated || currentUser.UserId is not { } userId)
             return Result<ReportScope>.Fail(ReportingErrors.Denied);
-        var access = await store.GetAccessSnapshotAsync(userId, cancellationToken);
+        var access = reuseSnapshot ? await snapshots.ReadAsync(userId, cancellationToken) :
+            await store.GetAccessSnapshotAsync(userId, cancellationToken);
         if (access is null || !access.User.IsActive || access.User.IsFirstLogin || !access.Permissions.Contains(permission, StringComparer.Ordinal))
             return Result<ReportScope>.Fail(ReportingErrors.Denied);
         Guid? ownDoctor = null;
@@ -37,26 +45,7 @@ internal sealed class ReportingAccessGuard(WaslaDbContext db, ICurrentUser curre
             case ReportActor.Reception:
                 if (access.User.UserType != UserType.Reception || access.ReceptionId is not { } reception || !access.Roles.Contains(SystemRoleNames.Reception) || doctorId != null)
                     return Result<ReportScope>.Fail(ReportingErrors.Denied);
-                var permissionId = SystemPermissionIds.For(permission);
-                var now = clock.UtcNow;
-                practices = await (from assignment in db.ReceptionPracticeAssignments.AsNoTracking()
-                    join delegated in db.ReceptionPracticeAssignmentPermissions.AsNoTracking() on assignment.Id equals delegated.AssignmentId
-                    join r in db.Receptions.AsNoTracking() on assignment.ReceptionId equals r.Id
-                    join p in db.DoctorPractices.AsNoTracking() on assignment.DoctorPracticeId equals p.Id
-                    join owner in db.Doctors.AsNoTracking() on p.DoctorId equals owner.Id
-                    join ownerAccount in db.ApplicationUsers.AsNoTracking() on owner.ApplicationUserId equals ownerAccount.Id
-                    where assignment.ReceptionId == reception && assignment.IsActive &&
-                        delegated.PermissionId == permissionId && p.DoctorId == r.OwnerDoctorId && p.IsActive &&
-                        owner.ApprovalStatus == DoctorApprovalStatus.Approved && ownerAccount.IsActive &&
-                        (practiceId == null || p.Id == practiceId) &&
-                        !(from allocation in db.PracticeSubscriptionAllocations
-                          join period in db.DoctorSubscriptions on allocation.SubscriptionContractId equals period.SubscriptionContractId
-                          join selection in db.SubscriptionAllocationSelections on period.Id equals selection.SubscriptionId
-                          where allocation.DoctorPracticeId == p.Id && allocation.ReleasedAtUtc == null && period.StartsAtUtc <= now &&
-                              selection.AppliedOnUtc == null && !db.SubscriptionRetainedReceptions.Any(retained =>
-                                  retained.SubscriptionId == period.Id && retained.DoctorPracticeId == p.Id && retained.ReceptionId == r.Id)
-                          select selection.Id).Any()
-                    select p.Id).Distinct().ToArrayAsync(cancellationToken);
+                practices = await ReceptionPracticeIdsAsync(reception, permission, practiceId, cancellationToken);
                 break;
             case ReportActor.SuperAdmin:
                 if (access.User.UserType != UserType.SuperAdmin || access.SuperAdminId == null || !access.Roles.Contains(SystemRoleNames.SuperAdmin))
@@ -78,30 +67,83 @@ internal sealed class ReportingAccessGuard(WaslaDbContext db, ICurrentUser curre
                 return Result<ReportScope>.Fail(ReportingErrors.Denied);
         }
         if (practiceId != null && practices.Length == 0) return Result<ReportScope>.Fail(ReportingErrors.NotFound);
-        var effectivePermissions = access.Permissions;
-        SubscriptionReadScope? readScope = null;
-        IReadOnlyDictionary<string, SubscriptionReadScope>? readScopes = null;
-        if (actor is ReportActor.Doctor or ReportActor.Reception)
+        if (actor is not (ReportActor.Doctor or ReportActor.Reception))
+            return Result<ReportScope>.Ok(new(actor, userId, ownDoctor, patient, practices, access.Permissions, RolePermissions: access.Permissions.ToArray()));
+
+        var evaluated = await subscriptions.EvaluateManyAsync(access, access.Permissions.ToArray(), cancellationToken,
+            practiceId.HasValue ? new(SubscriptionResourceKind.Practice, practiceId.Value) : null);
+        var requested = resource is null ? evaluated[permission] :
+            (await subscriptions.EvaluateManyAsync(access, [permission], cancellationToken, resource))[permission];
+        return CommercialScope(actor, userId, ownDoctor, patient, practices, access.Permissions, permission, evaluated, requested);
+    }
+
+    public async Task<Result<IReadOnlyDictionary<Guid, ReportScope>>> AuthorizeReceptionPracticesAsync(
+        string permission, ReportScope collection, CancellationToken ct)
+    {
+        var scopes = new Dictionary<Guid, ReportScope>();
+        if (collection.PracticeIds.Count == 0) return Result<IReadOnlyDictionary<Guid, ReportScope>>.Ok(scopes);
+        if (!currentUser.IsAuthenticated || currentUser.UserId != collection.ActorId ||
+            await snapshots.ReadAsync(collection.ActorId, ct) is not { User.IsActive: true, User.IsFirstLogin: false, ReceptionId: { } receptionId } access ||
+            access.User.UserType != UserType.Reception || !access.Roles.Contains(SystemRoleNames.Reception) ||
+            !access.Permissions.Contains(permission, StringComparer.Ordinal))
+            return Result<IReadOnlyDictionary<Guid, ReportScope>>.Fail(ReportingErrors.Denied);
+
+        var assigned = (await ReceptionPracticeIdsAsync(receptionId, permission, null, ct)).ToHashSet();
+        var evaluated = await subscriptions.EvaluateReceptionPracticesAsync(access, collection.PracticeIds, access.Permissions, ct);
+        foreach (var id in collection.PracticeIds)
         {
-            var evaluated = await subscriptions.EvaluateManyAsync(access, access.Permissions.ToArray(), cancellationToken, practiceId.HasValue ? new(SubscriptionResourceKind.Practice, practiceId.Value) : null);
-            var requested = evaluated[permission];
-            if (resource is not null)
-                requested = (await subscriptions.EvaluateManyAsync(access, [permission], cancellationToken, resource))[permission];
-            if (!requested.Allowed) return Result<ReportScope>.Fail(ReportingErrors.Denied);
-            readScope = requested.ReadScope;
-            if (readScope is { CurrentEntitlement: false })
-            {
-                var historical = CommercialFeatures.RequiredAccess(permission) == Wasla.Domain.Subscriptions.FeatureAccessLevel.ReadOnly &&
-                    CommercialFeatures.FeatureForPermission(permission) is "RECEPTION_HANDOVER" or "ADVANCED_RULE_BASED_INSIGHTS" or "OPERATING_EXPENSES" or "SALARY_MANAGEMENT"
-                    || CommercialFeatures.IsArchivePermission(permission);
-                practices = practices.Where(p => readScope.CurrentPracticeIds?.Contains(p) == true || historical && readScope.Windows.Any(w => w.PracticeId == p)).ToArray();
-            }
-            readScopes = evaluated.Where(p => p.Value.ReadScope?.HasAccess == true)
-                .GroupBy(p => CommercialFeatures.FeatureForPermission(p.Key)!, StringComparer.Ordinal)
-                .OrderBy(g => g.Key, StringComparer.Ordinal)
-                .ToDictionary(g => g.Key, g => g.First().Value.ReadScope!, StringComparer.Ordinal);
-            effectivePermissions = evaluated.Where(p => p.Value.Allowed).Select(p => p.Key).Append(permission).Distinct(StringComparer.Ordinal).ToArray();
+            if (!assigned.Contains(id)) return Result<IReadOnlyDictionary<Guid, ReportScope>>.Fail(ReportingErrors.NotFound);
+            var decisions = evaluated[id];
+            var scope = CommercialScope(ReportActor.Reception, access.User.Id, null, null, [id], access.Permissions, permission,
+                decisions, decisions[permission]);
+            if (scope.IsFailure) return Result<IReadOnlyDictionary<Guid, ReportScope>>.Fail(scope.Errors);
+            scopes.Add(id, scope.Value);
         }
-        return Result<ReportScope>.Ok(new(actor, userId, ownDoctor, patient, practices, effectivePermissions, readScope, readScopes, access.Permissions.ToArray()));
+        return Result<IReadOnlyDictionary<Guid, ReportScope>>.Ok(scopes);
+    }
+
+    private async Task<Guid[]> ReceptionPracticeIdsAsync(Guid reception, string permission, Guid? practiceId, CancellationToken cancellationToken)
+    {
+        var permissionId = SystemPermissionIds.For(permission);
+        var now = clock.UtcNow;
+        return await (from assignment in db.ReceptionPracticeAssignments.AsNoTracking()
+            join delegated in db.ReceptionPracticeAssignmentPermissions.AsNoTracking() on assignment.Id equals delegated.AssignmentId
+            join r in db.Receptions.AsNoTracking() on assignment.ReceptionId equals r.Id
+            join p in db.DoctorPractices.AsNoTracking() on assignment.DoctorPracticeId equals p.Id
+            join owner in db.Doctors.AsNoTracking() on p.DoctorId equals owner.Id
+            join ownerAccount in db.ApplicationUsers.AsNoTracking() on owner.ApplicationUserId equals ownerAccount.Id
+            where assignment.ReceptionId == reception && assignment.IsActive &&
+                delegated.PermissionId == permissionId && p.DoctorId == r.OwnerDoctorId && p.IsActive &&
+                owner.ApprovalStatus == DoctorApprovalStatus.Approved && ownerAccount.IsActive &&
+                (practiceId == null || p.Id == practiceId) &&
+                !(from allocation in db.PracticeSubscriptionAllocations
+                  join period in db.DoctorSubscriptions on allocation.SubscriptionContractId equals period.SubscriptionContractId
+                  join selection in db.SubscriptionAllocationSelections on period.Id equals selection.SubscriptionId
+                  where allocation.DoctorPracticeId == p.Id && allocation.ReleasedAtUtc == null && period.StartsAtUtc <= now &&
+                      selection.AppliedOnUtc == null && !db.SubscriptionRetainedReceptions.Any(retained =>
+                  retained.SubscriptionId == period.Id && retained.DoctorPracticeId == p.Id && retained.ReceptionId == r.Id)
+                  select selection.Id).Any()
+            select p.Id).Distinct().ToArrayAsync(cancellationToken);
+    }
+
+    private static Result<ReportScope> CommercialScope(ReportActor actor, Guid userId, Guid? ownDoctor, Guid? patient,
+        Guid[] practices, IReadOnlyList<string> rolePermissions, string permission,
+        IReadOnlyDictionary<string, SubscriptionPermissionDecision> evaluated, SubscriptionPermissionDecision requested)
+    {
+        if (!requested.Allowed) return Result<ReportScope>.Fail(ReportingErrors.Denied);
+        var readScope = requested.ReadScope;
+        if (readScope is { CurrentEntitlement: false })
+        {
+            var historical = CommercialFeatures.RequiredAccess(permission) == Wasla.Domain.Subscriptions.FeatureAccessLevel.ReadOnly &&
+                CommercialFeatures.FeatureForPermission(permission) is "RECEPTION_HANDOVER" or "ADVANCED_RULE_BASED_INSIGHTS" or "OPERATING_EXPENSES" or "SALARY_MANAGEMENT"
+                || CommercialFeatures.IsArchivePermission(permission);
+            practices = practices.Where(p => readScope.CurrentPracticeIds?.Contains(p) == true || historical && readScope.Windows.Any(w => w.PracticeId == p)).ToArray();
+        }
+        var readScopes = evaluated.Where(p => p.Value.ReadScope?.HasAccess == true)
+            .GroupBy(p => CommercialFeatures.FeatureForPermission(p.Key)!, StringComparer.Ordinal)
+            .OrderBy(g => g.Key, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First().Value.ReadScope!, StringComparer.Ordinal);
+        var effectivePermissions = evaluated.Where(p => p.Value.Allowed).Select(p => p.Key).Append(permission).Distinct(StringComparer.Ordinal).ToArray();
+        return Result<ReportScope>.Ok(new(actor, userId, ownDoctor, patient, practices, effectivePermissions, readScope, readScopes, rolePermissions.ToArray()));
     }
 }

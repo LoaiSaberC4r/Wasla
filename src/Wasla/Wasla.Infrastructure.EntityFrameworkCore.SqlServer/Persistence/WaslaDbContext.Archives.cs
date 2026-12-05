@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Wasla.Domain.Archives;
@@ -21,18 +22,26 @@ public sealed partial class WaslaDbContext
     public DbSet<ArchiveControlRequest> ArchiveControlRequests => Set<ArchiveControlRequest>();
     public DbSet<ArchiveProgress> ArchiveProgress => Set<ArchiveProgress>();
 
-    private bool HasNewArchiveIdentities => ChangeTracker.Entries().Any(x => x.State == EntityState.Added && x.Entity is Ticket or Reservation);
-    private void PrepareArchiveIdentities()
+    private void PrepareArchiveIdentities(EntityEntry[] tracked, EntityEntry[] changes)
     {
-        // DbSet.Local triggers change detection. Snapshot IDs once rather than
-        // rescanning the tracked graph for every admission in a bulk command.
-        var reservationIds = ReservationRegistry.Local.Select(x => x.Id).ToHashSet();
-        foreach (var reservation in ChangeTracker.Entries<Reservation>().Where(x => x.State == EntityState.Added).Select(x => x.Entity).ToArray())
-            if (reservationIds.Add(reservation.Id)) ReservationRegistry.Add(Domain.Archives.ReservationRegistry.Register(reservation));
-        var ticketIds = TicketRegistry.Local.Select(x => x.Id).ToHashSet();
-        foreach (var ticket in ChangeTracker.Entries<Ticket>().Where(x => x.State == EntityState.Added).Select(x => x.Entity).ToArray())
-            if (ticketIds.Add(ticket.Id)) TicketRegistry.Add(Domain.Archives.TicketRegistry.Register(ticket));
-        foreach (var entry in ChangeTracker.Entries())
+        var added = changes.Where(entry => entry.State == EntityState.Added).Select(entry => entry.Entity);
+        var reservations = added.OfType<Reservation>().ToArray();
+        if (reservations.Length > 0)
+        {
+            var reservationIds = tracked.Where(entry => entry.State != EntityState.Deleted)
+                .Select(entry => entry.Entity).OfType<ReservationRegistry>().Select(row => row.Id).ToHashSet();
+            foreach (var reservation in reservations)
+                if (reservationIds.Add(reservation.Id)) ReservationRegistry.Add(Domain.Archives.ReservationRegistry.Register(reservation));
+        }
+        var tickets = added.OfType<Ticket>().ToArray();
+        if (tickets.Length > 0)
+        {
+            var ticketIds = tracked.Where(entry => entry.State != EntityState.Deleted)
+                .Select(entry => entry.Entity).OfType<TicketRegistry>().Select(row => row.Id).ToHashSet();
+            foreach (var ticket in tickets)
+                if (ticketIds.Add(ticket.Id)) TicketRegistry.Add(Domain.Archives.TicketRegistry.Register(ticket));
+        }
+        foreach (var entry in changes)
         {
             if (entry.State is EntityState.Modified or EntityState.Deleted &&
                 (entry.Entity is ArchiveAuditEvent or ArchiveControlRequest or ArchiveIntegrityIssue || entry.Metadata.ClrType.Name.StartsWith("Archived", StringComparison.Ordinal)))

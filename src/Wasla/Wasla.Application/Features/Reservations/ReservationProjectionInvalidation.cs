@@ -5,7 +5,10 @@ public sealed record QueueReservationProjectionInvalidation(
     Guid PracticeId,
     Guid DoctorId,
     bool RefreshAvailability,
-    bool RefreshPopularity);
+    bool RefreshPopularity,
+    DateOnly? BusinessDate = null,
+    DateOnly? PreviousBusinessDate = null,
+    bool FullPracticeRefresh = false);
 
 /// <summary>
 /// Stores projection work in the current reservation transaction. A separate

@@ -19,6 +19,72 @@ namespace Wasla.Tests.Integration;
 public sealed class Phase18DoctorReportingApiTests
 {
     private const string Base = "/api/v1/doctors/me";
+
+    [Fact]
+    public async Task Sql_export_checks_exact_pdf_and_xlsx_limits_before_enriching_oversized_queue_details()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var app = await Phase13ApiFixture.CreateAsync(sqlServer: true);
+        var date = app.Today.AddDays(-1);
+        var recorded = app.Clock.UtcNow.AddDays(-1);
+        var filter = new ReportFilter(date, date, PracticeId: app.PracticeId);
+        var commands = new ReportingCommands();
+        var scope = new ReportScope(ReportActor.Doctor, app.DoctorUserId, app.DoctorId, null, [app.PracticeId],
+            [Phase18PermissionNames.DoctorReports, PermissionNames.DoctorPracticeTicketsViewOwn]);
+        var time = new ReportingTimeScope(app.Clock, Options.Create(new Phase18Options()));
+        await app.WithDbAsync(async db =>
+        {
+            await using var observed = Observe(db, app, commands);
+            var service = QueryService(observed, new FixedReportingGuard(scope), time);
+            var seeded = 0;
+            foreach (var (format, limit) in new[] { ("pdf", 5_000), ("xlsx", 25_000) })
+            {
+                await SeedThroughAsync(limit);
+                var accepted = await service.BuildExportAsync(ReportActor.Doctor, "queue", filter, format, ct);
+                Assert.True(accepted.IsSuccess);
+                Assert.Equal(limit, accepted.Value.DetailRowCount);
+                Assert.Equal(limit, accepted.Value.Records.Count);
+
+                await SeedThroughAsync(limit + 1);
+                commands.Texts.Clear();
+                var rejected = await service.BuildExportAsync(ReportActor.Doctor, "queue", filter, format, ct);
+                Assert.True(rejected.IsFailure);
+                Assert.Contains(rejected.Errors, error => error.Code == "Report.ExportTooLarge");
+                Assert.DoesNotContain(commands.Texts, sql => sql.Contains("[TicketHistories]", StringComparison.Ordinal));
+                Assert.Equal(0, commands.ArchiveLookups);
+            }
+
+            commands.Texts.Clear();
+            var page = await service.GetAsync(ReportActor.Doctor, "queue", filter with { PageNumber = 2, PageSize = 3 }, ct);
+            Assert.True(page.IsSuccess);
+            Assert.Equal(25_001, page.Value.DetailRowCount);
+            Assert.Equal(3, page.Value.Records.Count);
+            Assert.Contains(commands.Texts, sql => sql.Contains("FETCH NEXT", StringComparison.Ordinal));
+
+            async Task SeedThroughAsync(int total)
+            {
+                // The fixtures are terminal tickets with immutable timestamps and without a reservation.
+                // Seed the live reporting source in one statement for each boundary.
+                var rows = await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO [Tickets] ([Id], [DoctorId], [DoctorPracticeId], [PatientId], [BusinessDate], [TicketNumber],
+                        [Source], [SegmentId], [SegmentNameArSnapshot], [SegmentPrioritySnapshot], [VisitTypeId],
+                        [VisitTypeCodeSnapshot], [VisitTypeNameArSnapshot], [PriceSnapshot], [PracticeTimeZoneIdSnapshot],
+                        [CheckInTimeUtc], [QueueOrderTimeUtc], [CheckInMode], [Status], [IsOperationallyOpen], [IsFastTrack],
+                        [CallCycle], [CompletedOnUtc], [CreatedByApplicationUserId], [LastUpdatedOnUtc], [CreatedOnUtc])
+                    SELECT TOP ({total - seeded}) NEWID(), {app.DoctorId}, {app.PracticeId}, {app.PatientId}, {date},
+                        {seeded} + ROW_NUMBER() OVER (ORDER BY a.object_id, b.object_id), {(int)TicketSource.WalkIn},
+                        {app.SegmentId}, N'Synthetic segment', 0, {app.ConsultationTypeId}, N'NewConsultation', N'Synthetic visit',
+                        300, N'Africa/Cairo', {recorded}, {recorded}, {(int)CheckInMode.WalkIn}, {(int)TicketStatus.Completed},
+                        0, 0, 1, {recorded}, {app.DoctorUserId}, {recorded}, {recorded}
+                    FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b
+                    ORDER BY a.object_id, b.object_id
+                    """, ct);
+                Assert.Equal(total - seeded, rows);
+                seeded = total;
+            }
+        });
+    }
+
     [Theory] [InlineData(false)] [InlineData(true)]
     public async Task ReportingCritical_Financial_asof_preserves_old_amounts_and_excludes_later_settlements(bool sql)
     {

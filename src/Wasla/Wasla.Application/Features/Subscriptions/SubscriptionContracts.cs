@@ -287,6 +287,7 @@ public sealed partial class SubscriptionManager
         var doctorInfo = new SubscriptionDoctorInfo(doctor.Id, doctor.NameAr, doctor.NameEn, user.Email!, doctor.ApprovalStatus);
         var now = clock.UtcNow;
         var result = new List<SubscriptionContractDetails>();
+        SubscriptionCatalogData? renewalCatalog = null;
         foreach (var group in groups)
         {
             var allocations = data.Allocations[group.Key].ToArray();
@@ -314,7 +315,10 @@ public sealed partial class SubscriptionManager
                 renewalPreview = confirmedNext?.Terms ?? acceptedIntent?.TargetTerms;
                 if (renewalPreview is null)
                 {
-                    var quote = await resolver.ResolveAsync(new(latest.Terms.ProductCode, latest.Terms.PlanCode, latest.BillingCycle, SelectedPracticeCount: latest.SelectedPracticeCount), ct);
+                    renewalCatalog ??= await store.CatalogAsync(ct);
+                    var quote = await resolver.ResolveAsync(
+                        new(latest.Terms.ProductCode, latest.Terms.PlanCode, latest.BillingCycle,
+                            SelectedPracticeCount: latest.SelectedPracticeCount), ct, renewalCatalog);
                     if (quote.IsSuccess) renewalPreview = quote.Value;
                 }
             }

@@ -10,7 +10,7 @@ internal sealed partial class ReportingQueryService
     private static bool SupportsDrilldown(ReportScope scope, string metric) => scope.Actor == ReportActor.SuperAdmin
         ? metric is "RegisteredDoctors" or "PendingDoctors" or "ApprovedDoctors" or "RejectedDoctors" or "SuspendedDoctors" or "DoctorAcquisition"
         : OperationalDrilldownMetrics.Contains(metric) || FinancialDrilldownMetrics.Contains(metric) ||
-            metric is "CapacityMinutes" or "UnusedCapacityMinutes" or "MaximumDailyPatientCapacity" or "BookedUtilization" or "ActualServiceUtilization" or "SegmentQuotaUtilization" ||
+            CapacityDrilldownMetrics.Contains(metric) ||
             scope.Actor == ReportActor.Doctor && scope.Permissions.Contains(Wasla.Domain.Security.PermissionNames.MedicalEncountersViewOwn) && metric == "ClinicalWorkflowCompleted" || scope.Actor == ReportActor.Doctor &&
             metric is "UniqueDoctorPatients" or "NewToDoctorPatients" or "ReturningDoctorPatients" or "PatientRetention90d";
     private static readonly HashSet<string> FinancialDrilldownMetrics = ["GrossCollected", "Refunds", "NetCollected", "PaidOperatingExpenses",
@@ -44,6 +44,8 @@ internal sealed partial class ReportingQueryService
             "RejectedDoctors" => r.Status == "Rejected", _ => r.Status == "Suspended"
         }).Select(r => r with { MetricValue = 1, SourceRecordId = r.Id }).ToArray();
     }
+    private static readonly HashSet<string> CapacityDrilldownMetrics = ["CapacityMinutes", "UnusedCapacityMinutes",
+        "MaximumDailyPatientCapacity", "BookedUtilization", "ActualServiceUtilization", "SegmentQuotaUtilization"];
     private static readonly HashSet<string> OperationalDrilldownMetrics =
     ["BookingsCreated", "AppointmentsScheduled", "CancellationsByEvent", "CancellationRateScheduledCohort", "ReservationNoShowRate", "TicketNoShowRate",
         "RescheduleEvents", "RescheduledReservations", "ReservationToTicketConversion", "BookingLeadTimeMinutes", "PunctualArrival",
@@ -51,7 +53,7 @@ internal sealed partial class ReportingQueryService
         "WaitToFirstCall", "WaitToServiceStart", "CallToStart", "ServiceDuration", "CallAttempts", "Recalls", "OperationalExceptions", "FollowUpActivity", "ReceptionActivity"];
     private async Task<ReportRecord[]> OperationalDrilldownAsync(ReportScope scope, string metric, OperationalSources source, ReportFilter filter, ReportingWindow w, CancellationToken ct)
     {
-        if (metric is "CapacityMinutes" or "UnusedCapacityMinutes" or "MaximumDailyPatientCapacity" or "BookedUtilization" or "ActualServiceUtilization" or "SegmentQuotaUtilization")
+        if (CapacityDrilldownMetrics.Contains(metric))
             return await CapacityDrilldownAsync(scope, source, filter, w, metric, ct);
         if (metric == "ClinicalWorkflowCompleted") return await ClinicalDrilldownAsync(scope, w, ct);
         var original = (scope.Actor == ReportActor.SuperAdmin

@@ -571,7 +571,7 @@ internal sealed class DoctorLifecycleService(
                     reservation.DoctorPracticeId,
                     reservation.DoctorId,
                     RefreshAvailability: true,
-                    RefreshPopularity: true));
+                    RefreshPopularity: true, FullPracticeRefresh: true));
             }
         }
         await emailOutbox.QueueManyAsync(emails, cancellationToken);

@@ -30,7 +30,7 @@ internal sealed class ReservationProjectionInvalidationOutbox(
             invalidation.DoctorId,
             invalidation.RefreshAvailability,
             invalidation.RefreshPopularity,
-            EnsureUtc(clock.UtcNow)));
+            EnsureUtc(clock.UtcNow), invalidation.BusinessDate, invalidation.PreviousBusinessDate, invalidation.FullPracticeRefresh));
     }
 
     public async Task QueueManyAsync(
@@ -53,7 +53,7 @@ internal sealed class ReservationProjectionInvalidationOutbox(
                 if (known.Add(item.IdempotencyKey))
                     dbContext.ReservationProjectionInvalidations.Add(new ReservationProjectionInvalidation(
                         Guid.NewGuid(), item.IdempotencyKey, item.PracticeId, item.DoctorId,
-                        item.RefreshAvailability, item.RefreshPopularity, EnsureUtc(clock.UtcNow)));
+                        item.RefreshAvailability, item.RefreshPopularity, EnsureUtc(clock.UtcNow), item.BusinessDate, item.PreviousBusinessDate, item.FullPracticeRefresh));
         }
     }
 

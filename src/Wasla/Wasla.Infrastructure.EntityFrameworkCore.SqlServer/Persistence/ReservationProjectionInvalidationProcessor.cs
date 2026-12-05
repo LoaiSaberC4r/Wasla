@@ -47,13 +47,17 @@ internal sealed partial class ReservationProjectionInvalidationProcessor(
 
         try
         {
-            var practiceIds = claimed.Where(item => item.RefreshAvailability)
-                .Select(item => item.PracticeId).Distinct().ToArray();
-            if (practiceIds.Length != 0)
-            {
-                // RefreshPractices also refreshes the affected doctors' ranking.
-                await projectionRefresher.RefreshPracticesAsync(practiceIds, cancellationToken);
-            }
+            var availability = claimed.Where(item => item.RefreshAvailability).ToLookup(item => item.PracticeId);
+            var full = availability.Where(group => group.Any(item => item.FullPracticeRefresh || item.BusinessDate == null))
+                .Select(group => group.Key).ToHashSet();
+            if (full.Count > 0)
+                await projectionRefresher.RefreshPracticesAsync(full, cancellationToken);
+
+            var dates = availability.Where(group => !full.Contains(group.Key)).ToDictionary(group => group.Key,
+                group => (IReadOnlyCollection<DateOnly>)group.SelectMany(item => new[] { item.BusinessDate, item.PreviousBusinessDate })
+                    .OfType<DateOnly>().Distinct().Order().ToArray());
+            if (dates.Count > 0)
+                await projectionRefresher.RefreshPracticeDatesAsync(dates, cancellationToken);
 
             var practiceDoctors = claimed.Where(item => item.RefreshAvailability)
                 .Select(item => item.DoctorId).ToHashSet();

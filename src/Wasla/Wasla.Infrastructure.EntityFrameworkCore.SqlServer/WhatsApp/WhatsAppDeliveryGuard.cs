@@ -40,64 +40,96 @@ public sealed class WhatsAppDeliveryGuard(WaslaDbContext db, NotificationEligibi
     internal async Task<(string Phone, Guid? Revision)?> DestinationAsync(NotificationEvent source,
         NotificationRecipient recipient, CancellationToken ct)
     {
-        if (recipient.UserId is not { } userId) return null;
-
-        var account = await db.ApplicationUsers.AsNoTracking().SingleOrDefaultAsync(user => user.Id == userId, ct);
-        if (account is null) return null;
-        var legacy = source.SourceType == "Reservation" && account.UserType == UserType.Patient;
-        var phone = WhatsAppPhoneNumber.Destination(account.PhoneNumber, legacy);
-        if (phone is null) return null;
-
-        var clinical = NotificationPolicy.Clinical(source.EventType);
-        var eligible = account.UserType switch
-        {
-            UserType.Patient => account.IsActive && !account.IsFirstLogin && recipient.PatientId != Guid.Empty &&
-                account.MobileVerifiedOnUtc.HasValue && phone == WhatsAppPhoneNumber.Destination(account.VerifiedMobileNumber, legacy) &&
-                (clinical ? source.PatientId == recipient.PatientId :
-                    source.SourceType is "Reservation" or "FamilyRelationship" or "PatientClaim") &&
-                await db.PatientAccountLinks.AnyAsync(l => l.ApplicationUserId == account.Id && l.PatientId == recipient.PatientId, ct),
-            UserType.Doctor => !clinical && source.DoctorId.HasValue && source.TargetApplicationUserId == account.Id &&
-                source.SourceType is "Doctor" or "DoctorSpecialization" or "Subscription" &&
-                (account.IsActive || source.SourceType == "Doctor" && source.EventType is "Doctor.Rejected" or "Doctor.Suspended") &&
-                !account.IsFirstLogin && await db.Doctors.AnyAsync(d => d.Id == source.DoctorId && d.ApplicationUserId == account.Id, ct),
-            UserType.Reception => !clinical && source.SourceType == "Reception" && account.IsActive &&
-                source.TargetApplicationUserId == account.Id &&
-                await db.Receptions.AnyAsync(r => r.Id == source.SourceId && r.ApplicationUserId == account.Id, ct),
-            _ => false
-        };
-        return eligible && !await DestinationSharedAsync(account.Id, phone, ct) ? (phone, account.PhoneRevision) : null;
+        var destinations = await DestinationsAsync(source, [recipient], ct);
+        return destinations.TryGetValue(recipient, out var destination) ? destination : null;
     }
 
-    private async Task<bool> DestinationSharedAsync(Guid userId, string phone, CancellationToken ct)
+    internal async Task<Dictionary<NotificationRecipient, (string Phone, Guid? Revision)>> DestinationsAsync(
+        NotificationEvent source, IReadOnlyList<NotificationRecipient> recipients, CancellationToken ct)
     {
-        var representations = PhoneNumberPolicy.EgyptianRepresentations(phone);
-        if (representations.Length == 0) representations = [phone, "00" + phone[1..]];
+        var destinations = new Dictionary<NotificationRecipient, (string Phone, Guid? Revision)>();
+        var users = recipients.Where(recipient => recipient.UserId.HasValue).Select(recipient => recipient.UserId!.Value).Distinct().ToArray();
+        if (users.Length == 0) return destinations;
 
-        // SQL narrows candidates using the characters PhoneNumberPolicy permits. Revalidate the original
-        // numbers so malformed strings that happen to strip to the same digits do not block delivery.
+        var accounts = await db.ApplicationUsers.AsNoTracking().Where(account => EF.Parameter(users).Contains(account.Id))
+            .Select(account => new
+            {
+                account.Id, account.UserType, account.IsActive, account.IsFirstLogin, account.PhoneNumber,
+                account.MobileVerifiedOnUtc, account.VerifiedMobileNumber, account.PhoneRevision,
+                DoctorLinked = db.Doctors.Any(d => d.Id == source.DoctorId && d.ApplicationUserId == account.Id),
+                ReceptionLinked = db.Receptions.Any(r => r.Id == source.SourceId && r.ApplicationUserId == account.Id)
+            }).ToDictionaryAsync(account => account.Id, ct);
+        var patients = recipients.Where(recipient => recipient.PatientId != Guid.Empty && recipient.UserId is { } userId &&
+                accounts.GetValueOrDefault(userId)?.UserType == UserType.Patient)
+            .Select(recipient => recipient.PatientId).Distinct().ToArray();
+        var links = patients.Length == 0 ? [] : await db.PatientAccountLinks.AsNoTracking()
+            .Where(link => EF.Parameter(users).Contains(link.ApplicationUserId) && EF.Parameter(patients).Contains(link.PatientId))
+            .Select(link => new { link.ApplicationUserId, link.PatientId }).ToArrayAsync(ct);
+        var patientLinks = links.Select(link => (link.ApplicationUserId, link.PatientId)).ToHashSet();
+
+        var clinical = NotificationPolicy.Clinical(source.EventType);
+        foreach (var recipient in recipients)
+        {
+            if (recipient.UserId is not { } userId || !accounts.TryGetValue(userId, out var account)) continue;
+            var legacy = source.SourceType == "Reservation" && account.UserType == UserType.Patient;
+            var phone = WhatsAppPhoneNumber.Destination(account.PhoneNumber, legacy);
+            if (phone is null) continue;
+            var eligible = account.UserType switch
+            {
+                UserType.Patient => account.IsActive && !account.IsFirstLogin && recipient.PatientId != Guid.Empty &&
+                    account.MobileVerifiedOnUtc.HasValue && phone == WhatsAppPhoneNumber.Destination(account.VerifiedMobileNumber, legacy) &&
+                    (clinical ? source.PatientId == recipient.PatientId : source.SourceType is "Reservation" or "FamilyRelationship" or "PatientClaim") &&
+                    patientLinks.Contains((account.Id, recipient.PatientId)),
+                UserType.Doctor => !clinical && source.DoctorId.HasValue && source.TargetApplicationUserId == account.Id &&
+                    source.SourceType is "Doctor" or "DoctorSpecialization" or "Subscription" &&
+                    (account.IsActive || source.SourceType == "Doctor" && source.EventType is "Doctor.Rejected" or "Doctor.Suspended") &&
+                    !account.IsFirstLogin && account.DoctorLinked,
+                UserType.Reception => !clinical && source.SourceType == "Reception" && account.IsActive &&
+                    source.TargetApplicationUserId == account.Id && account.ReceptionLinked,
+                _ => false
+            };
+            if (eligible) destinations[recipient] = (phone, account.PhoneRevision);
+        }
+
+        if (destinations.Count == 0) return destinations;
+        var representations = destinations.Values.Select(destination => destination.Phone).Distinct(StringComparer.Ordinal)
+            .SelectMany(phone =>
+            {
+                var forms = PhoneNumberPolicy.EgyptianRepresentations(phone);
+                return forms.Length == 0 ? [phone, "00" + phone[1..]] : forms;
+            }).Distinct(StringComparer.Ordinal).ToArray();
+
+        // Look across all accounts and recheck the original numbers using existing normalization.
         var candidates = await (from user in db.ApplicationUsers.AsNoTracking()
-            where user.Id != userId && user.PhoneNumber != null
+            where user.PhoneNumber != null
             let digits = user.PhoneNumber!.Replace(" ", "").Replace("-", "").Replace(".", "").Replace("(", "").Replace(")", "")
-            where representations.Contains(digits)
+            where EF.Parameter(representations).Contains(digits)
             where user.UserType == UserType.Patient && user.IsActive && !user.IsFirstLogin &&
                   user.MobileVerifiedOnUtc != null && db.PatientAccountLinks.Any(l => l.ApplicationUserId == user.Id) ||
                   user.UserType == UserType.Doctor && !user.IsFirstLogin && db.Doctors.Any(d => d.ApplicationUserId == user.Id &&
                       (user.IsActive || d.ApprovalStatus == DoctorApprovalStatus.Rejected || d.ApprovalStatus == DoctorApprovalStatus.Suspended)) ||
                   user.UserType == UserType.Reception && user.IsActive && db.Receptions.Any(r => r.ApplicationUserId == user.Id)
-            select new { user.PhoneNumber, user.UserType, user.VerifiedMobileNumber }).ToArrayAsync(ct);
-
-        return candidates.Any(candidate =>
+            select new { user.Id, user.PhoneNumber, user.UserType, user.VerifiedMobileNumber }).ToArrayAsync(ct);
+        var owners = candidates.Select(candidate =>
         {
             var patient = candidate.UserType == UserType.Patient;
-            return WhatsAppPhoneNumber.Destination(candidate.PhoneNumber, patient) == phone &&
-                (!patient || WhatsAppPhoneNumber.Destination(candidate.VerifiedMobileNumber, allowLegacyInternational: true) == phone);
-        });
+            var phone = WhatsAppPhoneNumber.Destination(candidate.PhoneNumber, patient);
+            if (patient && WhatsAppPhoneNumber.Destination(candidate.VerifiedMobileNumber, allowLegacyInternational: true) != phone)
+                phone = null;
+            return (candidate.Id, Phone: phone);
+        }).Where(owner => owner.Phone is not null).ToLookup(owner => owner.Phone!, owner => owner.Id, StringComparer.Ordinal);
+        foreach (var recipient in destinations.Keys.ToArray())
+            if (owners[destinations[recipient].Phone].Any(id => id != recipient.UserId))
+                destinations.Remove(recipient);
+        return destinations;
     }
 
-    internal async Task<string?> SourceDenialAsync(NotificationEvent source, NotificationIntent intent, CancellationToken ct)
+    internal Task<string?> SourceDenialAsync(NotificationEvent source, NotificationIntent intent, CancellationToken ct) =>
+        SourceDenialAsync(source, intent, sourceValidated: false, ct);
+
+    internal async Task<string?> SourceDenialAsync(NotificationEvent source, NotificationIntent intent, bool sourceValidated, CancellationToken ct)
     {
-        var denial = await eligibility.SourceDenialAsync(source, intent, ct);
-        if (denial is not null) return denial;
+        if (!sourceValidated && await eligibility.SourceDenialAsync(source, intent, ct) is { } denial) return denial;
         if (source.SourceType == "Reservation" || NotificationPolicy.Clinical(source.EventType)) return null;
 
         Guid.TryParseExact(source.SourceEventKey, "N", out var historyId);

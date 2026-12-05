@@ -10,7 +10,7 @@ internal sealed partial class ReportingQueryService
 {
     private sealed record OperationalSources(IReadOnlyList<ReservationReportingFact> Reservations, IReadOnlyList<TicketReportingFact> Tickets, long ExcludedSourceCount = 0);
 
-    private async Task<OperationalSources> OperationalSourcesAsync(ReportScope scope, ReportFilter f, ReportingWindow w, CancellationToken ct)
+    private async Task<OperationalSources> OperationalSourcesAsync(ReportScope scope, ReportFilter f, ReportingWindow w, bool includeBreakdownReasons, CancellationToken ct)
     {
         var lower = DateOnly.FromDayNumber(Math.Max(0, w.FromDate.DayNumber - 2)).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
         var upper = DateOnly.FromDayNumber(Math.Min(DateOnly.MaxValue.DayNumber, w.ToDate.DayNumber + 2)).ToDateTime(TimeOnly.MaxValue, DateTimeKind.Utc);
@@ -49,7 +49,7 @@ internal sealed partial class ReportingQueryService
                     h.ReservationId,
                     Event = new ReservationReportingEvent(h.EventType, h.OccurredOnUtc, h.ToStatus, h.OldBusinessDate,
                         h.OldScheduledStartUtc, h.NewBusinessDate, h.NewScheduledStartUtc, h.ActionInitiator,
-                        h.PerformedByApplicationUserId, h.ReasonCode, h.Reason, h.Id)
+                        h.PerformedByApplicationUserId, includeBreakdownReasons ? h.ReasonCode : null, null, h.Id)
                 }).ToArrayAsync(ct);
             reservationEvents.AddRange(events.Select(h => (h.ReservationId, h.Event)));
         }
@@ -208,6 +208,19 @@ internal sealed partial class ReportingQueryService
             return result;
         };
     }
+    private IQueryable<Ticket> ReportDetailTickets(ReportScope scope, ReportFilter filter, ReportingWindow window) =>
+        db.AllTickets.AsNoTracking().Where(t => scope.PracticeIds.Contains(t.DoctorPracticeId) &&
+            t.CheckInTimeUtc <= window.AsOfUtc && t.BusinessDate >= window.FromDate && t.BusinessDate <= window.ToDate &&
+            (filter.SegmentId == null || t.SegmentId == filter.SegmentId) &&
+            (filter.VisitTypeId == null || t.VisitTypeId == filter.VisitTypeId) &&
+            (filter.BookingSource == null || t.ReservationId != null &&
+                db.AllReservations.Any(r => r.Id == t.ReservationId && r.BookingSource == filter.BookingSource)));
+
+    private static int OperationalDetailCount(string code, OperationalSources source, ReportingWindow w) =>
+        (code is "queue" or "patients" ? 0 : source.Reservations.Count(r =>
+            OperationalKpiCalculator.InWindow(r.ScheduledBusinessDate, w) || OperationalKpiCalculator.InWindow(r.CreatedBusinessDate, w))) +
+        (code == "reservations" ? 0 : source.Tickets.Count(t => OperationalKpiCalculator.InWindow(t.BusinessDate, w)));
+
     private async Task<(IReadOnlyList<ReportRecord> Items, int Total)> OperationalDetailsAsync(
         ReportScope scope, string code, OperationalSources source, ReportFilter f, ReportingWindow w, int? exportLimit, CancellationToken ct)
     {
@@ -231,7 +244,22 @@ internal sealed partial class ReportingQueryService
             "Amount" => candidates.OrderBy(r => r.Id),
             _ => (ascending ? candidates.OrderBy(r => r.BusinessDate) : candidates.OrderByDescending(r => r.BusinessDate)).ThenBy(r => r.Id)
         };
-        var page = exportLimit.HasValue ? sorted : sorted.Skip((f.PageNumber - 1) * f.PageSize).Take(f.PageSize);
+        IEnumerable<OperationalDetail> page;
+        if (exportLimit is null && code is ("queue" or "patients") && f.TicketStatus is null &&
+            f.SortBy is ("Date" or "Amount") && db.Database.IsSqlServer())
+        {
+            // Ticket business dates, identifiers, and dimensional snapshots are immutable.
+            // Reconstructed status is still taken from the captured facts for the selected page.
+            var query = ReportDetailTickets(scope, f, w);
+            var ordered = f.SortBy == "Amount" ? query.OrderBy(t => t.Id.ToString()) :
+                (ascending ? query.OrderBy(t => t.BusinessDate) : query.OrderByDescending(t => t.BusinessDate))
+                    .ThenBy(t => t.Id.ToString());
+            var ids = await ordered.Skip((f.PageNumber - 1) * f.PageSize).Take(f.PageSize).Select(t => t.Id).ToArrayAsync(ct);
+            var selected = ids.ToHashSet();
+            var byId = candidates.Where(candidate => selected.Contains(candidate.Id)).ToDictionary(candidate => candidate.Id);
+            page = ids.Select(id => byId[id]);
+        }
+        else page = exportLimit.HasValue ? sorted : sorted.Skip((f.PageNumber - 1) * f.PageSize).Take(f.PageSize);
         var reservationView = scope.Permissions.Contains(PermissionNames.DoctorPracticeReservationsViewOwn);
         var ticketView = scope.Permissions.Contains(PermissionNames.DoctorPracticeTicketsViewOwn);
         var receptionReservationPractices = scope.Actor == ReportActor.Reception ? await DelegatedPracticesAsync(scope, PermissionNames.PracticeReservationsView, ct) : [];

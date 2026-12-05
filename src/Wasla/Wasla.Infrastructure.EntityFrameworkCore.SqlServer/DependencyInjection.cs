@@ -151,6 +151,7 @@ public static class DependencyInjection
                 o.ReportingPolicyRefreshIntervalSeconds is >= 30 and <= 86400 &&
                 o.PdfTimeoutSeconds is >= 5 and <= 120 && o.MaximumConcurrentPdfRenders is >= 1 and <= 4,
                 "Invalid Phase 18 reporting configuration.").ValidateOnStart();
+        services.AddScoped<IRequestAccessSnapshot, RequestAccessSnapshot>();
         services.AddScoped<IReportingAccessGuard, ReportingAccessGuard>();
         services.AddScoped<IReportingTimeScope, ReportingTimeScope>();
         services.AddScoped<ReportingQueryService>();

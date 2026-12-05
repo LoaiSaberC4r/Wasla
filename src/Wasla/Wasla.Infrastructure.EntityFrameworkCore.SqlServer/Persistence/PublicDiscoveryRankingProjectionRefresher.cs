@@ -19,10 +19,39 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
     public Task RefreshPracticesAsync(
         IReadOnlyCollection<Guid> practiceIds,
         CancellationToken cancellationToken) =>
-        RefreshPracticesAsync(practiceIds, refreshDoctors: true, cancellationToken);
+        RefreshPracticesAsync(practiceIds, null, refreshDoctors: true, cancellationToken);
+
+    public Task RefreshPracticeDatesAsync(IReadOnlyDictionary<Guid, IReadOnlyCollection<DateOnly>> practiceDates,
+        CancellationToken cancellationToken) =>
+        RefreshPracticesAsync(practiceDates.Keys.ToArray(), practiceDates, refreshDoctors: true, cancellationToken);
+
+    public Task AcquirePracticeRefreshLockAsync(Guid practiceId, CancellationToken cancellationToken) =>
+        AcquirePracticeRefreshLocksAsync([practiceId], cancellationToken);
+
+    private Task AcquirePracticeRefreshLocksAsync(Guid[] practiceIds, CancellationToken ct)
+    {
+        if (dbContext.Database.CurrentTransaction is null || !dbContext.Database.IsSqlServer()) return Task.CompletedTask;
+        var resources = System.Text.Json.JsonSerializer.Serialize(practiceIds.Order().Select(id => $"Wasla:PublicAvailability:{id:N}"));
+        return dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+            DECLARE @resource nvarchar(255), @rc int;
+            DECLARE practice_locks CURSOR LOCAL FAST_FORWARD FOR
+                SELECT [value] FROM OPENJSON({resources}) ORDER BY CONVERT(int, [key]);
+            OPEN practice_locks;
+            FETCH NEXT FROM practice_locks INTO @resource;
+            WHILE @@FETCH_STATUS = 0
+            BEGIN
+                EXEC @rc = sys.sp_getapplock @Resource=@resource, @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=15000;
+                IF @rc < 0 THROW 51021, 'Public availability refresh coordination is unavailable.', 1;
+                FETCH NEXT FROM practice_locks INTO @resource;
+            END;
+            CLOSE practice_locks;
+            DEALLOCATE practice_locks;
+            """, ct);
+    }
 
     private async Task RefreshPracticesAsync(
         IReadOnlyCollection<Guid> practiceIds,
+        IReadOnlyDictionary<Guid, IReadOnlyCollection<DateOnly>>? practiceDates,
         bool refreshDoctors,
         CancellationToken cancellationToken)
     {
@@ -32,6 +61,14 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
             return;
         }
 
+        await using var transaction = dbContext.Database.CurrentTransaction is null
+            ? await dbContext.Database.BeginTransactionAsync(cancellationToken) : null;
+        // Source reads and writes share the same lock. Schedule/configuration writers acquire
+        // it before their first save so the refresher can never publish an older calculation last.
+        await AcquirePracticeRefreshLocksAsync(ids, cancellationToken);
+        if (dbContext.ChangeTracker.HasChanges()) await dbContext.SaveChangesAsync(cancellationToken);
+
+        var dates = practiceDates?.Values.SelectMany(values => values).Distinct().ToArray();
         var practices = await (
             from practice in dbContext.DoctorPractices.AsNoTracking()
             join configuration in dbContext.DoctorPracticeConfigurations.AsNoTracking()
@@ -47,21 +84,34 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
         var periods = await dbContext.DoctorPracticeSchedulePeriods.AsNoTracking()
             .Where(item => ids.Contains(item.DoctorPracticeId))
             .ToListAsync(cancellationToken);
-        var exceptions = await dbContext.DoctorPracticeScheduleExceptions.AsNoTracking()
-            .Where(item => ids.Contains(item.DoctorPracticeId))
-            .ToListAsync(cancellationToken);
+        var exceptionQuery = dbContext.DoctorPracticeScheduleExceptions.AsNoTracking()
+            .Where(item => ids.Contains(item.DoctorPracticeId));
+        if (dates is not null)
+            exceptionQuery = exceptionQuery.Where(item => dates.Contains(item.Date));
+        var exceptions = await exceptionQuery.ToListAsync(cancellationToken);
 
         var nowUtc = EnsureUtc(clock.UtcNow);
         var windows = practices.ToDictionary(
             item => item.Id,
             item => LocalWindow(item.TimeZoneId, nowUtc));
-        var occupancy = practices.Count == 0
-            ? new Dictionary<(Guid, DateOnly), PracticeOccupancySnapshot>()
-            : await occupancyReader.ReadAsync(
-                practices.Select(item => item.Id).ToArray(),
-                windows.Values.Min(item => item.Today),
-                windows.Values.Max(item => item.ThroughDate),
-                cancellationToken);
+        var occupancy = new Dictionary<(Guid PracticeId, DateOnly Date), PracticeOccupancySnapshot>();
+        if (practiceDates is null && practices.Count != 0)
+        {
+            var all = await occupancyReader.ReadAsync(practices.Select(item => item.Id).ToArray(),
+                windows.Values.Min(item => item.Today), windows.Values.Max(item => item.ThroughDate), cancellationToken);
+            foreach (var entry in all) occupancy.Add(entry.Key, entry.Value);
+        }
+        else if (practiceDates is not null)
+        {
+            var affected = practices.SelectMany(practice => practiceDates[practice.Id]
+                    .Where(date => date >= windows[practice.Id].Today && date <= windows[practice.Id].ThroughDate)
+                    .Distinct().Select(date => (date, practice.Id))).ToLookup(item => item.date, item => item.Id);
+            foreach (var day in affected.OrderBy(group => group.Key))
+            {
+                var rows = await occupancyReader.ReadAsync(day.ToArray(), day.Key, day.Key, cancellationToken);
+                foreach (var entry in rows) occupancy.Add(entry.Key, entry.Value);
+            }
+        }
 
         var periodLookup = periods.ToLookup(item => item.DoctorPracticeId);
         var exceptionLookup = exceptions.ToLookup(item => item.DoctorPracticeId);
@@ -72,9 +122,12 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
             var window = windows[practice.Id];
             var practicePeriods = periodLookup[practice.Id].ToArray();
             var practiceExceptions = exceptionLookup[practice.Id].ToLookup(item => item.Date);
-            for (var offset = 0; offset < ProjectionCoverageDays; offset++)
+            var calculationDates = practiceDates is null
+                ? Enumerable.Range(0, ProjectionCoverageDays).Select(offset => window.Today.AddDays(offset))
+                : practiceDates[practice.Id].Where(date => date >= window.Today && date <= window.ThroughDate).Distinct();
+            foreach (var date in calculationDates)
             {
-                var date = window.Today.AddDays(offset);
+                cancellationToken.ThrowIfCancellationRequested();
                 var generated = DoctorPracticeAvailabilityCalculator.CalculateAvailableSlotStarts(
                     date,
                     practicePeriods,
@@ -107,15 +160,13 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
             }
         }
 
-        await using var transaction = dbContext.Database.CurrentTransaction is null
-            ? await dbContext.Database.BeginTransactionAsync(cancellationToken) : null;
-        if (dbContext.ChangeTracker.HasChanges()) await dbContext.SaveChangesAsync(cancellationToken);
-        // Serialize reconciliation of overlapping projection keys, including gaps for new slots.
-        var slots = dbContext.PublicPracticeAvailabilitySlots;
-        var currentQuery = dbContext.Database.IsSqlServer() ?
-            slots.FromSqlRaw("SELECT * FROM [PublicPracticeAvailabilitySlots] WITH (UPDLOCK, HOLDLOCK)") : slots;
-        var current = await currentQuery.AsNoTracking().Where(item => ids.Contains(item.DoctorPracticeId))
-            .ToDictionaryAsync(item => (item.DoctorPracticeId, item.LocalDate, item.LocalTime), cancellationToken);
+        var currentQuery = dbContext.PublicPracticeAvailabilitySlots.AsNoTracking()
+            .Where(item => ids.Contains(item.DoctorPracticeId));
+        if (dates is not null)
+            currentQuery = currentQuery.Where(item => dates.Contains(item.LocalDate));
+        var currentRows = await currentQuery.ToArrayAsync(cancellationToken);
+        var current = currentRows.Where(item => practiceDates is null || practiceDates[item.DoctorPracticeId].Contains(item.LocalDate))
+            .ToDictionary(item => (item.DoctorPracticeId, item.LocalDate, item.LocalTime));
         var inserted = new List<PublicPracticeAvailabilitySlot>();
         var removed = new List<PublicPracticeAvailabilitySlot>();
         foreach (var slot in projected)
@@ -191,14 +242,16 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
             return;
         }
 
+        await using var transaction = dbContext.Database.CurrentTransaction is null
+            ? await dbContext.Database.BeginTransactionAsync(cancellationToken) : null;
+        var ranks = dbContext.PublicDoctorSearchRanks;
+        var query = dbContext.Database.IsSqlServer()
+            ? ranks.FromSqlRaw("SELECT * FROM [PublicDoctorSearchRanks] WITH (UPDLOCK, HOLDLOCK)") : ranks;
+        var existing = await query.Where(item => ids.Contains(item.DoctorId))
+            .ToDictionaryAsync(item => item.DoctorId, cancellationToken);
         var nowUtc = EnsureUtc(clock.UtcNow);
         var popularity = await popularityReader.ReadSuccessfulReservationCountsAsync(
-            ids,
-            nowUtc.AddDays(-90),
-            cancellationToken);
-        var existing = await dbContext.PublicDoctorSearchRanks
-            .Where(item => ids.Contains(item.DoctorId))
-            .ToDictionaryAsync(item => item.DoctorId, cancellationToken);
+            ids, nowUtc.AddDays(-90), cancellationToken);
         foreach (var doctorId in ids)
         {
             var score = popularity.GetValueOrDefault(doctorId);
@@ -214,6 +267,7 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
         }
 
         await dbContext.SaveChangesAsync(cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
     }
 
     public async Task RefreshAllAsync(CancellationToken cancellationToken)
@@ -224,7 +278,7 @@ internal sealed class PublicDiscoveryRankingProjectionRefresher(
             .ToArrayAsync(cancellationToken);
         foreach (var batch in practiceIds.Chunk(RefreshBatchSize))
         {
-            await RefreshPracticesAsync(batch, refreshDoctors: false, cancellationToken);
+            await RefreshPracticesAsync(batch, null, refreshDoctors: false, cancellationToken);
         }
 
         var doctorIds = await dbContext.Doctors.AsNoTracking()
