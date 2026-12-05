@@ -13,7 +13,10 @@ public sealed class ReservationProjectionInvalidation
         Guid doctorId,
         bool refreshAvailability,
         bool refreshPopularity,
-        DateTime createdOnUtc)
+        DateTime createdOnUtc,
+        DateOnly? businessDate = null,
+        DateOnly? previousBusinessDate = null,
+        bool fullPracticeRefresh = false)
     {
         Id = id;
         IdempotencyKey = idempotencyKey;
@@ -22,6 +25,9 @@ public sealed class ReservationProjectionInvalidation
         RefreshAvailability = refreshAvailability;
         RefreshPopularity = refreshPopularity;
         CreatedOnUtc = createdOnUtc;
+        BusinessDate = businessDate;
+        PreviousBusinessDate = previousBusinessDate;
+        FullPracticeRefresh = fullPracticeRefresh;
     }
 
     public Guid Id { get; private set; }
@@ -30,6 +36,9 @@ public sealed class ReservationProjectionInvalidation
     public Guid DoctorId { get; private set; }
     public bool RefreshAvailability { get; private set; }
     public bool RefreshPopularity { get; private set; }
+    public bool FullPracticeRefresh { get; private set; }
+    public DateOnly? BusinessDate { get; private set; }
+    public DateOnly? PreviousBusinessDate { get; private set; }
     public DateTime CreatedOnUtc { get; private set; }
     public DateTime? ProcessedOnUtc { get; private set; }
     public int AttemptCount { get; private set; }

@@ -73,6 +73,29 @@ public sealed class ReportDocumentRenderer : IReportDocumentRenderer
     }
     public byte[] RenderExcel(ReportPresentation p)
     {
+        using var stream = RenderExcelStream(p, CancellationToken.None);
+        return stream.ToArray();
+    }
+
+    public MemoryStream RenderExcelStream(ReportPresentation p, CancellationToken ct)
+    {
+        var stream = new MemoryStream();
+        try
+        {
+            WriteExcel(p, stream, ct);
+            stream.Position = 0;
+            return stream;
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+    }
+
+    private static void WriteExcel(ReportPresentation p, Stream stream, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
         using var book = new XLWorkbook(); book.Properties.Author = p.GeneratedBy; book.Properties.Title = p.IsArabic ? p.Report.TitleAr : p.Report.TitleEn;
         var summary = Sheet(book, "01 Summary", p.IsArabic);
         Text(summary.Cell(1, 1), p.IsArabic ? p.Report.TitleAr : p.Report.TitleEn); summary.Range(1, 1, 1, 10).Merge();
@@ -92,28 +115,34 @@ public sealed class ReportDocumentRenderer : IReportDocumentRenderer
         summary.Cell(8, 2).Value = p.Report.Window.AsOfUtc; summary.Cell(8, 2).Style.NumberFormat.Format = "yyyy-mm-dd hh:mm:ss";
         summary.Cell(9, 2).Value = p.Report.Window.GeneratedAtUtc; summary.Cell(9, 2).Style.NumberFormat.Format = "yyyy-mm-dd hh:mm:ss";
         summary.Column(2).Width = 32;
-        MetricTable(summary, p, p.Report.Metrics.Select(m => ("", m)), 14);
+        MetricTable(summary, p, p.Report.Metrics.Select(m => ("", m)), 14, ct);
         var warnings = Sheet(book, "02 Filters and Quality", p.IsArabic); Header(warnings, 1, [T(p, "Filter / warning", "الفلتر أو التنبيه"), T(p, "Value", "القيمة")]);
         var filterRow = 2;
         foreach (var f in ReportPresentationText.Filters(p)) { Text(warnings.Cell(filterRow, 1), f.Label); Text(warnings.Cell(filterRow++, 2), f.Value); }
         foreach (var warning in p.Report.Warnings) { Text(warnings.Cell(filterRow, 1), T(p, "Data quality warning", "تنبيه جودة البيانات")); Text(warnings.Cell(filterRow++, 2), warning); }
         warnings.Column(1).Width = 36; warnings.Column(2).Width = 70; warnings.Range(1, 1, filterRow - 1, 2).SetAutoFilter();
         var trends = Sheet(book, "03 Trends", p.IsArabic);
-        MetricTable(trends, p, p.Report.Series.SelectMany(s => s.Metrics.Select(m => (p.IsArabic ? s.NameAr : s.NameEn ?? s.Key, m))), 1);
+        MetricTable(trends, p, p.Report.Series.SelectMany(s => s.Metrics.Select(m => (p.IsArabic ? s.NameAr : s.NameEn ?? s.Key, m))), 1, ct);
         var groups = Sheet(book, "04 Breakdowns", p.IsArabic);
-        MetricTable(groups, p, p.Report.Breakdowns.SelectMany(s => s.Metrics.Select(m => (p.IsArabic ? s.NameAr : s.NameEn ?? s.Key, m))), 1);
+        MetricTable(groups, p, p.Report.Breakdowns.SelectMany(s => s.Metrics.Select(m => (p.IsArabic ? s.NameAr : s.NameEn ?? s.Key, m))), 1, ct);
         var details = Sheet(book, "05 Details", p.IsArabic);
         Header(details, 1, [T(p, "Resource", "المورد"), T(p, "Reference", "المرجع"), T(p, "Business date", "تاريخ العمل"),
             T(p, "Recorded UTC", "وقت التسجيل UTC"), T(p, "Status", "الحالة"), T(p, "Amount EGP", "القيمة جنيه"), T(p, "Practice ID", "معرف العيادة")]);
         var row = 2;
         foreach (var r in p.Report.Records)
         {
+            ct.ThrowIfCancellationRequested();
             Text(details.Cell(row, 1), ReportPresentationText.Resource(r.ResourceType, p.IsArabic)); Text(details.Cell(row, 2), r.Reference);
-            details.Cell(row, 3).Value = r.BusinessDate.ToDateTime(TimeOnly.MinValue); details.Cell(row, 3).Style.NumberFormat.Format = "yyyy-mm-dd";
-            details.Cell(row, 4).Value = r.RecordedAtUtc; details.Cell(row, 4).Style.NumberFormat.Format = "yyyy-mm-dd hh:mm:ss";
+            details.Cell(row, 3).Value = r.BusinessDate.ToDateTime(TimeOnly.MinValue);
+            details.Cell(row, 4).Value = r.RecordedAtUtc;
             Text(details.Cell(row, 5), ReportPresentationText.Status(r.Status, p.IsArabic)); if (r.Amount is { } amount) details.Cell(row, 6).Value = amount;
-            details.Cell(row, 6).Style.NumberFormat.Format = "#,##0.00;[Red](#,##0.00);-";
             Text(details.Cell(row, 7), r.PracticeId?.ToString() ?? ""); ++row;
+        }
+        if (row > 2)
+        {
+            details.Range(2, 3, row - 1, 3).Style.NumberFormat.Format = "yyyy-mm-dd";
+            details.Range(2, 4, row - 1, 4).Style.NumberFormat.Format = "yyyy-mm-dd hh:mm:ss";
+            details.Range(2, 6, row - 1, 6).Style.NumberFormat.Format = "#,##0.00;[Red](#,##0.00);-";
         }
         details.Range(1, 1, Math.Max(1, row - 1), 7).SetAutoFilter(); details.Columns(1, 7).Width = 24; details.Column(2).Width = 40; details.Column(7).Width = 40;
         details.Rows(2, Math.Max(2, row - 1)).Height = 28;
@@ -134,6 +163,7 @@ public sealed class ReportDocumentRenderer : IReportDocumentRenderer
         var comparisonRow = 2;
         foreach (var c in p.Report.PreviousPeriodComparisons ?? [])
         {
+            ct.ThrowIfCancellationRequested();
             var m = p.Report.Metrics.Single(x => x.MetricCode == c.MetricCode);
             Text(comparisons.Cell(comparisonRow, 1), p.IsArabic ? m.NameAr : m.NameEn);
             comparisons.Cell(comparisonRow, 2).Value = c.PreviousFromDate.ToDateTime(TimeOnly.MinValue);
@@ -150,7 +180,9 @@ public sealed class ReportDocumentRenderer : IReportDocumentRenderer
         }
         if (comparisonRow > 2) comparisons.Range(1, 1, comparisonRow - 1, 9).SetAutoFilter();
         else Text(comparisons.Cell(2, 1), T(p, "Previous-period comparison was not requested", "لم تُطلب المقارنة بالفترة السابقة"));
-        using var stream = new MemoryStream(); book.SaveAs(stream); return stream.ToArray();
+        ct.ThrowIfCancellationRequested();
+        book.SaveAs(stream);
+        ct.ThrowIfCancellationRequested();
     }
     public static ReportMetric[] ChartMetrics(ReportModel report) => report.Metrics.Where(m => m.Unit == "percent" && m.Value != null).Take(6).ToArray();
     public static string ChartDataUrl(ReportModel report) => "data:image/png;base64," + Convert.ToBase64String(ReportChartPngRenderer.Render(ChartMetrics(report).Select(m => m.Value!.Value).ToArray()));
@@ -175,7 +207,7 @@ public sealed class ReportDocumentRenderer : IReportDocumentRenderer
         var range = s.Range(row, 1, row, labels.Length); range.Style.Fill.BackgroundColor = XLColor.FromHtml("#143C50");
         range.Style.Font.FontColor = XLColor.White; range.Style.Font.Bold = true; s.Row(row).Height = 32;
     }
-    private static void MetricTable(IXLWorksheet s, ReportPresentation p, IEnumerable<(string Group, ReportMetric Metric)> metrics, int headerRow)
+    private static void MetricTable(IXLWorksheet s, ReportPresentation p, IEnumerable<(string Group, ReportMetric Metric)> metrics, int headerRow, CancellationToken ct)
     {
         Header(s, headerRow, [T(p, "Group / metric", "المجموعة أو المؤشر"), T(p, "Value", "القيمة"), T(p, "Unit", "الوحدة"), T(p, "Numerator", "البسط"),
             T(p, "Denominator", "المقام"), T(p, "Eligible", "المؤهل"), T(p, "Excluded", "المستبعد"), T(p, "Data status", "حالة البيانات"),
@@ -183,6 +215,7 @@ public sealed class ReportDocumentRenderer : IReportDocumentRenderer
         var row = headerRow + 1;
         foreach (var (group, m) in metrics)
         {
+            ct.ThrowIfCancellationRequested();
             Text(s.Cell(row, 1), (group == "" ? "" : group + " / ") + (p.IsArabic ? m.NameAr : m.NameEn));
             if (m.Value is { } value) s.Cell(row, 2).Value = m.Unit == "percent" ? value / 100 : value;
             s.Cell(row, 2).Style.NumberFormat.Format = m.Unit == "percent" ? "0.0%" : m.Unit == "EGP" ? "#,##0.00;[Red](#,##0.00);-" : "#,##0.##";

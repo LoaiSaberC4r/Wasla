@@ -50,6 +50,40 @@ public sealed class EmailOutbox(
             RequireUtc(clock.UtcNow), message.NotificationDeliveryId));
     }
 
+    public async Task QueueManyAsync(
+        IReadOnlyCollection<QueueEmailMessage> messages,
+        CancellationToken cancellationToken = default)
+    {
+        if (messages.Count == 0) return;
+
+        var known = dbContext.EmailOutboxMessages.Local
+            .Select(item => item.IdempotencyKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var batch in messages.Chunk(500))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var message in batch)
+            {
+                ArgumentNullException.ThrowIfNull(message);
+                Validate(message);
+            }
+
+            var keys = batch.Select(item => item.IdempotencyKey.Trim()).Distinct().ToArray();
+            var storedKeys = await dbContext.EmailOutboxMessages.AsNoTracking()
+                .Where(item => keys.Contains(item.IdempotencyKey))
+                .Select(item => item.IdempotencyKey).ToArrayAsync(cancellationToken);
+            known.UnionWith(storedKeys);
+
+            foreach (var message in batch)
+            {
+                var key = message.IdempotencyKey.Trim();
+                if (known.Add(key))
+                    dbContext.EmailOutboxMessages.Add(new EmailOutboxMessage(
+                        Guid.NewGuid(), key, message.RecipientEmail.Trim(), message.Subject.Trim(),
+                        message.HtmlBody, message.TextBody, RequireUtc(clock.UtcNow), message.NotificationDeliveryId));
+            }
+        }
+    }
+
     private static void Validate(QueueEmailMessage message)
     {
         var recipient = message.RecipientEmail?.Trim() ?? string.Empty;

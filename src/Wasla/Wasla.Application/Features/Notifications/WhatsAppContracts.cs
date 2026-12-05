@@ -77,6 +77,7 @@ public sealed class WhatsAppOutboxOptions
     public bool Enabled { get; set; } = true;
     public int PollingIntervalSeconds { get; set; } = 15;
     public int BatchSize { get; set; } = 10;
+    public int MaximumConcurrentDeliveries { get; set; } = 1;
     public int ClaimLeaseSeconds { get; set; } = 120;
     public int MaxAttempts { get; set; } = 5;
     public int InitialRetryDelaySeconds { get; set; } = 60;

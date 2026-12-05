@@ -166,7 +166,7 @@ internal sealed class StartVisitCommandHandler(
                 reservation.DoctorPracticeId,
                 reservation.DoctorId,
                 RefreshAvailability: true,
-                RefreshPopularity: true), cancellationToken);
+                RefreshPopularity: true, BusinessDate: reservation.BusinessDate), cancellationToken);
         }
 
         await unitOfWork.SaveChangesAsync(cancellationToken);

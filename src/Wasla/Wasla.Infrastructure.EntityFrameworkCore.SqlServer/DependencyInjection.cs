@@ -77,6 +77,7 @@ public static class DependencyInjection
             .Validate(
                 options => options.PollingIntervalSeconds > 0 &&
                            options.BatchSize is > 0 and <= 100 &&
+                           options.MaximumConcurrentDeliveries is >= 1 and <= 4 &&
                            options.MaxAttempts is > 0 and <= 20 &&
                            options.ClaimLeaseSeconds >= 120,
                 "Email outbox options are invalid.")
@@ -150,6 +151,7 @@ public static class DependencyInjection
                 o.ReportingPolicyRefreshIntervalSeconds is >= 30 and <= 86400 &&
                 o.PdfTimeoutSeconds is >= 5 and <= 120 && o.MaximumConcurrentPdfRenders is >= 1 and <= 4,
                 "Invalid Phase 18 reporting configuration.").ValidateOnStart();
+        services.AddScoped<IRequestAccessSnapshot, RequestAccessSnapshot>();
         services.AddScoped<IReportingAccessGuard, ReportingAccessGuard>();
         services.AddScoped<IReportingTimeScope, ReportingTimeScope>();
         services.AddScoped<ReportingQueryService>();

@@ -30,7 +30,31 @@ internal sealed class ReservationProjectionInvalidationOutbox(
             invalidation.DoctorId,
             invalidation.RefreshAvailability,
             invalidation.RefreshPopularity,
-            EnsureUtc(clock.UtcNow)));
+            EnsureUtc(clock.UtcNow), invalidation.BusinessDate, invalidation.PreviousBusinessDate, invalidation.FullPracticeRefresh));
+    }
+
+    public async Task QueueManyAsync(
+        IReadOnlyCollection<QueueReservationProjectionInvalidation> invalidations,
+        CancellationToken cancellationToken = default)
+    {
+        if (invalidations.Count == 0) return;
+
+        var known = dbContext.ReservationProjectionInvalidations.Local
+            .Select(item => item.IdempotencyKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var batch in invalidations.Chunk(500))
+        {
+            var keys = batch.Select(item => item.IdempotencyKey).Distinct().ToArray();
+            var storedKeys = await dbContext.ReservationProjectionInvalidations.AsNoTracking()
+                .Where(item => keys.Contains(item.IdempotencyKey))
+                .Select(item => item.IdempotencyKey).ToArrayAsync(cancellationToken);
+            known.UnionWith(storedKeys);
+
+            foreach (var item in batch)
+                if (known.Add(item.IdempotencyKey))
+                    dbContext.ReservationProjectionInvalidations.Add(new ReservationProjectionInvalidation(
+                        Guid.NewGuid(), item.IdempotencyKey, item.PracticeId, item.DoctorId,
+                        item.RefreshAvailability, item.RefreshPopularity, EnsureUtc(clock.UtcNow), item.BusinessDate, item.PreviousBusinessDate, item.FullPracticeRefresh));
+        }
     }
 
     private static DateTime EnsureUtc(DateTime value)

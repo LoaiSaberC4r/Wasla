@@ -262,6 +262,7 @@ internal sealed class CreateDoctorPracticeSchedulePeriodCommandHandler(
         }
 
         dataStore.Add(period.Value);
+        await projectionRefresher.AcquirePracticeRefreshLockAsync(request.PracticeId, cancellationToken);
         await dataStore.SaveChangesAsync(cancellationToken);
         await projectionRefresher.RefreshPracticesAsync([request.PracticeId], cancellationToken);
         return Result<DoctorPracticeSchedulePeriodResponse>.Ok(DoctorPracticeScheduleMapper.Map(period.Value));
@@ -369,6 +370,7 @@ internal sealed class UpdateDoctorPracticeSchedulePeriodCommandHandler(
         }
 
         dataStore.SetOriginalRowVersion(period, supplied.Value);
+        await projectionRefresher.AcquirePracticeRefreshLockAsync(request.PracticeId, cancellationToken);
         await dataStore.SaveChangesAsync(cancellationToken);
         await projectionRefresher.RefreshPracticesAsync([request.PracticeId], cancellationToken);
         return Result<DoctorPracticeSchedulePeriodResponse>.Ok(DoctorPracticeScheduleMapper.Map(period));
@@ -421,6 +423,7 @@ internal sealed class DeleteDoctorPracticeSchedulePeriodCommandHandler(
 
         dataStore.SetOriginalRowVersion(period, supplied.Value);
         dataStore.Remove(period);
+        await projectionRefresher.AcquirePracticeRefreshLockAsync(request.PracticeId, cancellationToken);
         await dataStore.SaveChangesAsync(cancellationToken);
         await projectionRefresher.RefreshPracticesAsync([request.PracticeId], cancellationToken);
         return Result.Ok();
@@ -482,8 +485,10 @@ internal sealed class CreateDoctorPracticeScheduleExceptionCommandHandler(
         }
 
         dataStore.Add(exception.Value);
+        await projectionRefresher.AcquirePracticeRefreshLockAsync(request.PracticeId, cancellationToken);
         await dataStore.SaveChangesAsync(cancellationToken);
-        await projectionRefresher.RefreshPracticesAsync([request.PracticeId], cancellationToken);
+        await projectionRefresher.RefreshPracticeDatesAsync(
+            new Dictionary<Guid, IReadOnlyCollection<DateOnly>> { [request.PracticeId] = [request.Date] }, cancellationToken);
         return Result<DoctorPracticeScheduleExceptionResponse>.Ok(DoctorPracticeScheduleMapper.Map(exception.Value));
     }
 
@@ -530,24 +535,21 @@ internal sealed class CreateDoctorPracticeScheduleExceptionCommandHandler(
             return Result.Ok();
         }
 
-        var targetRecurring = await dataStore.ListDoctorPracticeSchedulePeriodsAsync(practiceId, cancellationToken);
-        var targetExceptions = (await dataStore.ListDoctorPracticeScheduleExceptionsAsync(
-                practiceId, cancellationToken))
+        var schedules = await dataStore.ListDoctorSchedulesForDateAsync(doctorId, candidate.Date, cancellationToken);
+        var periods = schedules.Periods.ToLookup(item => item.DoctorPracticeId);
+        var exceptions = schedules.Exceptions.ToLookup(item => item.DoctorPracticeId);
+        var targetExceptions = exceptions[practiceId]
             .Where(item => item.Id != excludingId)
             .Append(candidate)
             .ToArray();
         var targetEffective = DoctorPracticeAvailabilityCalculator.GetEffectiveWorkingPeriods(
-            candidate.Date, targetRecurring, targetExceptions);
+            candidate.Date, periods[practiceId], targetExceptions);
 
-        var practices = await dataStore.ListDoctorPracticesAsync(doctorId, cancellationToken);
-        foreach (var otherPractice in practices.Where(item => item.Practice.Id != practiceId))
+        var relevantPractices = periods.Select(group => group.Key).Union(exceptions.Select(group => group.Key));
+        foreach (var otherPracticeId in relevantPractices.Where(id => id != practiceId))
         {
-            var otherRecurring = await dataStore.ListDoctorPracticeSchedulePeriodsAsync(
-                otherPractice.Practice.Id, cancellationToken);
-            var otherExceptions = await dataStore.ListDoctorPracticeScheduleExceptionsAsync(
-                otherPractice.Practice.Id, cancellationToken);
             var otherEffective = DoctorPracticeAvailabilityCalculator.GetEffectiveWorkingPeriods(
-                candidate.Date, otherRecurring, otherExceptions);
+                candidate.Date, periods[otherPracticeId], exceptions[otherPracticeId]);
             if (targetEffective.Any(target => otherEffective.Any(other =>
                     target.StartTime < other.EndTime && other.StartTime < target.EndTime)))
             {
@@ -621,6 +623,7 @@ internal sealed class UpdateDoctorPracticeScheduleExceptionCommandHandler(
             return Result<DoctorPracticeScheduleExceptionResponse>.Fail(crossPractice.Errors);
         }
 
+        var previousDate = exception.Date;
         var updated = exception.Update(
             request.Date, request.Type, request.StartTime, request.EndTime,
             request.SlotDurationMinutes, access.Value.ActorId);
@@ -644,8 +647,10 @@ internal sealed class UpdateDoctorPracticeScheduleExceptionCommandHandler(
         }
 
         dataStore.SetOriginalRowVersion(exception, supplied.Value);
+        await projectionRefresher.AcquirePracticeRefreshLockAsync(request.PracticeId, cancellationToken);
         await dataStore.SaveChangesAsync(cancellationToken);
-        await projectionRefresher.RefreshPracticesAsync([request.PracticeId], cancellationToken);
+        await projectionRefresher.RefreshPracticeDatesAsync(
+            new Dictionary<Guid, IReadOnlyCollection<DateOnly>> { [request.PracticeId] = [previousDate, request.Date] }, cancellationToken);
         return Result<DoctorPracticeScheduleExceptionResponse>.Ok(DoctorPracticeScheduleMapper.Map(exception));
     }
 }
@@ -697,8 +702,10 @@ internal sealed class DeleteDoctorPracticeScheduleExceptionCommandHandler(
 
         dataStore.SetOriginalRowVersion(exception, supplied.Value);
         dataStore.Remove(exception);
+        await projectionRefresher.AcquirePracticeRefreshLockAsync(request.PracticeId, cancellationToken);
         await dataStore.SaveChangesAsync(cancellationToken);
-        await projectionRefresher.RefreshPracticesAsync([request.PracticeId], cancellationToken);
+        await projectionRefresher.RefreshPracticeDatesAsync(
+            new Dictionary<Guid, IReadOnlyCollection<DateOnly>> { [request.PracticeId] = [exception.Date] }, cancellationToken);
         return Result.Ok();
     }
 }

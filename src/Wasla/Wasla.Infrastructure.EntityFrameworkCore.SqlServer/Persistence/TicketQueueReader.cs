@@ -139,10 +139,7 @@ internal sealed class TicketQueueReader(WaslaDbContext dbContext) : ITicketQueue
             patientsAhead,
             ticket.IsFastTrack,
             ticket.LastUpdatedOnUtc,
-            attempts
-                .OrderBy(item => item.CallCycle)
-                .ThenBy(item => item.AttemptNumber)
-                .Select(item => new TicketAttemptResponse(
+            attempts.Select(item => new TicketAttemptResponse(
                     item.CallCycle,
                     item.AttemptNumber,
                     item.Outcome,
@@ -173,41 +170,25 @@ internal sealed class TicketQueueReader(WaslaDbContext dbContext) : ITicketQueue
         DateOnly businessDate,
         CancellationToken cancellationToken = default)
     {
-        var active = await (from ticket in dbContext.Tickets.AsNoTracking()
-                .Include(item => item.CallAttempts)
-            join patient in dbContext.Patients.AsNoTracking()
-                on ticket.PatientId equals patient.Id
-            where ticket.DoctorPracticeId == doctorPracticeId &&
-                  (ticket.Status == TicketStatus.Called ||
-                   ticket.Status == TicketStatus.InProgress)
-            select new QueueProjection(ticket, patient.NameAr, patient.NameEn))
+        var active = await ProjectQueue(QueueWithPatient().Where(item =>
+                item.Ticket.DoctorPracticeId == doctorPracticeId &&
+                (item.Ticket.Status == TicketStatus.Called || item.Ticket.Status == TicketStatus.InProgress)))
             .ToArrayAsync(cancellationToken);
-        var waiting = await OrderedWaiting(doctorPracticeId, businessDate)
+        var waiting = await ProjectQueue(OrderedWaiting(doctorPracticeId, businessDate))
             .ToArrayAsync(cancellationToken);
-        var noShow = await (from ticket in dbContext.Tickets.AsNoTracking()
-                .Include(item => item.CallAttempts)
-            join patient in dbContext.Patients.AsNoTracking()
-                on ticket.PatientId equals patient.Id
-            where ticket.DoctorPracticeId == doctorPracticeId &&
-                  ticket.BusinessDate == businessDate &&
-                  ticket.Status == TicketStatus.NoShow
-            orderby ticket.NoShowOnUtc descending
-            select new QueueProjection(ticket, patient.NameAr, patient.NameEn))
+        var noShow = await ProjectQueue(QueueWithPatient().Where(item =>
+                item.Ticket.DoctorPracticeId == doctorPracticeId &&
+                item.Ticket.BusinessDate == businessDate && item.Ticket.Status == TicketStatus.NoShow)
+            .OrderByDescending(item => item.Ticket.NoShowOnUtc))
             .ToArrayAsync(cancellationToken);
 
         return new PracticeQueueResponse(
             doctorPracticeId,
             businessDate,
-            active.Where(item => item.Ticket.Status == TicketStatus.InProgress)
-                .Select(item => MapQueue(item.Ticket, item.PatientNameAr, item.PatientNameEn))
-                .SingleOrDefault(),
-            active.Where(item => item.Ticket.Status == TicketStatus.Called)
-                .Select(item => MapQueue(item.Ticket, item.PatientNameAr, item.PatientNameEn))
-                .SingleOrDefault(),
-            waiting.Select(item => MapQueue(
-                item.Ticket, item.PatientNameAr, item.PatientNameEn)).ToArray(),
-            noShow.Select(item => MapQueue(
-                item.Ticket, item.PatientNameAr, item.PatientNameEn)).ToArray());
+            active.SingleOrDefault(item => item.Status == TicketStatus.InProgress),
+            active.SingleOrDefault(item => item.Status == TicketStatus.Called),
+            waiting,
+            noShow);
     }
 
     public async Task<IReadOnlyList<MyActiveTicketResponse>> ListPatientActiveAsync(
@@ -224,58 +205,79 @@ internal sealed class TicketQueueReader(WaslaDbContext dbContext) : ITicketQueue
                    ticket.Status == TicketStatus.Called ||
                    ticket.Status == TicketStatus.InProgress ||
                    ticket.Status == TicketStatus.NoShow)
-            orderby ticket.LastUpdatedOnUtc descending
+            orderby ticket.LastUpdatedOnUtc descending, ticket.Id
             select new ActiveTicketProjection(
-                ticket,
+                ticket.Id, ticket.TicketNumber, ticket.Status, ticket.DoctorPracticeId, ticket.DoctorId, ticket.LastUpdatedOnUtc,
                 practice.NameAr,
                 practice.NameEn,
                 doctor.NameAr,
                 doctor.NameEn)).ToArrayAsync(cancellationToken);
 
-        var results = new List<MyActiveTicketResponse>(tickets.Length);
-        foreach (var item in tickets)
+        var waitingTickets = tickets.Where(item => item.Status == TicketStatus.Waiting).ToArray();
+        var positions = new Dictionary<Guid, int>();
+        foreach (var practiceBatch in waitingTickets.Select(item => item.PracticeId).Distinct().Chunk(200))
         {
-            var patientsAhead = await CountPatientsAheadAsync(
-                item.Ticket, cancellationToken);
-            results.Add(new MyActiveTicketResponse(
-                item.Ticket.Id,
-                item.Ticket.TicketNumber,
-                item.Ticket.Status,
-                item.Ticket.DoctorPracticeId,
-                item.PracticeNameAr,
-                item.PracticeNameEn,
-                item.Ticket.DoctorId,
-                item.DoctorNameAr,
-                item.DoctorNameEn,
-                patientsAhead,
-                item.Ticket.LastUpdatedOnUtc));
+            var patientWaiting = dbContext.Tickets.Where(item => item.PatientId == patientId && item.Status == TicketStatus.Waiting);
+            var queue = await OrderWaiting(QueueWithPatient().Where(item =>
+                    item.Ticket.Status == TicketStatus.Waiting && practiceBatch.Contains(item.Ticket.DoctorPracticeId) &&
+                    patientWaiting.Any(target => target.DoctorPracticeId == item.Ticket.DoctorPracticeId &&
+                        target.BusinessDate == item.Ticket.BusinessDate)))
+                .Select(item => new { item.Ticket.Id, item.Ticket.DoctorPracticeId, item.Ticket.BusinessDate, item.Ticket.PatientId })
+                .ToArrayAsync(cancellationToken);
+            // Active consultations are practice-wide, including ones carried over from an earlier day.
+            var activeCounts = await dbContext.Tickets.AsNoTracking()
+                .Where(item => practiceBatch.Contains(item.DoctorPracticeId) &&
+                    (item.Status == TicketStatus.Called || item.Status == TicketStatus.InProgress))
+                .GroupBy(item => item.DoctorPracticeId)
+                .Select(group => new { PracticeId = group.Key, Count = group.Count() })
+                .ToDictionaryAsync(item => item.PracticeId, item => item.Count, cancellationToken);
+            foreach (var group in queue.GroupBy(item => (item.DoctorPracticeId, item.BusinessDate)))
+            {
+                var position = activeCounts.GetValueOrDefault(group.Key.DoctorPracticeId);
+                foreach (var item in group)
+                {
+                    if (item.PatientId == patientId)
+                        positions[item.Id] = position;
+                    position++;
+                }
+            }
         }
 
-        return results;
+        return tickets.Select(item => new MyActiveTicketResponse(
+                item.Id,
+                item.TicketNumber,
+                item.Status,
+                item.PracticeId,
+                item.PracticeNameAr,
+                item.PracticeNameEn,
+                item.DoctorId,
+                item.DoctorNameAr,
+                item.DoctorNameEn,
+                item.Status == TicketStatus.Waiting ? positions.GetValueOrDefault(item.Id) : 0,
+                item.LastUpdatedOnUtc)).ToArray();
     }
 
     private IQueryable<QueueProjection> OrderedWaiting(
         Guid doctorPracticeId,
         DateOnly businessDate)
-        => (from ticket in dbContext.Tickets.AsNoTracking().Include(item => item.CallAttempts)
+        => OrderWaiting(QueueWithPatient().Where(item =>
+            item.Ticket.DoctorPracticeId == doctorPracticeId && item.Ticket.BusinessDate == businessDate &&
+            item.Ticket.Status == TicketStatus.Waiting));
+
+    private IQueryable<QueueProjection> QueueWithPatient()
+        => from ticket in dbContext.Tickets.AsNoTracking()
             join patient in dbContext.Patients.AsNoTracking()
                 on ticket.PatientId equals patient.Id
-            where ticket.DoctorPracticeId == doctorPracticeId &&
-                  ticket.BusinessDate == businessDate &&
-                  ticket.Status == TicketStatus.Waiting
-            orderby ticket.IsFastTrack descending,
-                ticket.IsFastTrack
-                    ? ticket.FastTrackGrantedOnUtc
-                    : null,
-                ticket.IsFastTrack
-                    ? int.MinValue
-                    : ticket.SegmentPrioritySnapshot descending,
-                ticket.IsFastTrack
-                    ? DateTime.MinValue
-                    : ticket.QueueOrderTimeUtc,
-                ticket.IsFastTrack ? string.Empty : patient.NameAr,
-                ticket.TicketNumber
-            select new QueueProjection(ticket, patient.NameAr, patient.NameEn));
+            select new QueueProjection { Ticket = ticket, PatientNameAr = patient.NameAr, PatientNameEn = patient.NameEn };
+
+    private static IQueryable<QueueProjection> OrderWaiting(IQueryable<QueueProjection> queue)
+        => queue.OrderByDescending(item => item.Ticket.IsFastTrack)
+            .ThenBy(item => item.Ticket.IsFastTrack ? item.Ticket.FastTrackGrantedOnUtc : null)
+            .ThenByDescending(item => item.Ticket.IsFastTrack ? int.MinValue : item.Ticket.SegmentPrioritySnapshot)
+            .ThenBy(item => item.Ticket.IsFastTrack ? DateTime.MinValue : item.Ticket.QueueOrderTimeUtc)
+            .ThenBy(item => item.Ticket.IsFastTrack ? string.Empty : item.PatientNameAr)
+            .ThenBy(item => item.Ticket.TicketNumber)
+            .ThenBy(item => item.Ticket.Id);
 
     private async Task<int> CountPatientsAheadAsync(
         Ticket ticket,
@@ -302,46 +304,35 @@ internal sealed class TicketQueueReader(WaslaDbContext dbContext) : ITicketQueue
         return index + activeConsultation;
     }
 
-    private static PracticeQueueTicketResponse MapQueue(
-        Ticket ticket,
-        string patientNameAr,
-        string? patientNameEn)
-    {
-        var currentAttempts = ticket.CallAttempts
-            .Where(item => item.CallCycle == ticket.CallCycle)
-            .OrderBy(item => item.AttemptNumber)
-            .ToArray();
-        return new PracticeQueueTicketResponse(
-            ticket.Id,
-            ticket.TicketNumber,
-            ticket.Status,
-            ticket.PatientId,
-            patientNameAr,
-            patientNameEn,
-            ticket.SegmentNameArSnapshot,
-            ticket.SegmentNameEnSnapshot,
-            ticket.SegmentPrioritySnapshot,
-            ticket.VisitTypeCodeSnapshot,
-            ticket.VisitTypeNameArSnapshot,
-            ticket.VisitTypeNameEnSnapshot,
-            ticket.CheckInTimeUtc,
-            ticket.QueueOrderTimeUtc,
-            ticket.IsFastTrack,
-            ticket.CallCycle,
-            currentAttempts.Length,
-            currentAttempts.LastOrDefault()?.Outcome,
-            TicketRowVersion(ticket.RowVersion));
-    }
+    private static IQueryable<PracticeQueueTicketResponse> ProjectQueue(IQueryable<QueueProjection> queue)
+        => queue.Select(item => new PracticeQueueTicketResponse(
+            item.Ticket.Id, item.Ticket.TicketNumber, item.Ticket.Status, item.Ticket.PatientId,
+            item.PatientNameAr, item.PatientNameEn, item.Ticket.SegmentNameArSnapshot, item.Ticket.SegmentNameEnSnapshot,
+            item.Ticket.SegmentPrioritySnapshot, item.Ticket.VisitTypeCodeSnapshot, item.Ticket.VisitTypeNameArSnapshot,
+            item.Ticket.VisitTypeNameEnSnapshot, item.Ticket.CheckInTimeUtc, item.Ticket.QueueOrderTimeUtc,
+            item.Ticket.IsFastTrack, item.Ticket.CallCycle,
+            item.Ticket.CallAttempts.Count(attempt => attempt.CallCycle == item.Ticket.CallCycle),
+            item.Ticket.CallAttempts.Where(attempt => attempt.CallCycle == item.Ticket.CallCycle)
+                .OrderByDescending(attempt => attempt.AttemptNumber).Select(attempt => (TicketCallAttemptOutcome?)attempt.Outcome)
+                .FirstOrDefault(),
+            TicketRowVersion(item.Ticket.RowVersion)));
 
     private static string TicketRowVersion(byte[] value) => Convert.ToBase64String(value);
 
-    private sealed record QueueProjection(
-        Ticket Ticket,
-        string PatientNameAr,
-        string? PatientNameEn);
+    private sealed class QueueProjection
+    {
+        public required Ticket Ticket { get; init; }
+        public required string PatientNameAr { get; init; }
+        public string? PatientNameEn { get; init; }
+    }
 
     private sealed record ActiveTicketProjection(
-        Ticket Ticket,
+        Guid Id,
+        int TicketNumber,
+        TicketStatus Status,
+        Guid PracticeId,
+        Guid DoctorId,
+        DateTime LastUpdatedOnUtc,
         string PracticeNameAr,
         string? PracticeNameEn,
         string DoctorNameAr,

@@ -93,6 +93,15 @@ public interface ISubscriptionPermissionGuard
     Task<bool> AllowedAsync(UserAccessSnapshot user, string permission, CancellationToken ct, SubscriptionResource? resource = null);
     Task<IReadOnlyDictionary<string, SubscriptionPermissionDecision>> EvaluateManyAsync(UserAccessSnapshot user,
         IReadOnlyCollection<string> permissions, CancellationToken ct, SubscriptionResource? resource = null);
+    async Task<IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, SubscriptionPermissionDecision>>> EvaluateReceptionPracticesAsync(
+        UserAccessSnapshot user, IReadOnlyCollection<Guid> practices, IReadOnlyCollection<string> permissions, CancellationToken ct)
+    {
+        var scopes = new Dictionary<Guid, IReadOnlyDictionary<string, SubscriptionPermissionDecision>>();
+        foreach (var practice in practices)
+            scopes.Add(practice, await EvaluateManyAsync(user, permissions, ct, new(SubscriptionResourceKind.Practice, practice)));
+        return scopes;
+    }
+
 }
 public sealed class SubscriptionPermissionGuard(ISubscriptionDataStore store, IWaslaDataStore doctors,
     ISubscriptionOperationalContinuityGuard continuity, IDateTimeProvider clock) : ISubscriptionPermissionGuard
@@ -110,20 +119,7 @@ public sealed class SubscriptionPermissionGuard(ISubscriptionDataStore store, IW
     public async Task<IReadOnlyDictionary<string, SubscriptionPermissionDecision>> EvaluateManyAsync(UserAccessSnapshot user,
         IReadOnlyCollection<string> permissions, CancellationToken ct, SubscriptionResource? resource = null)
     {
-        var decisions = new Dictionary<string, SubscriptionPermissionDecision>(StringComparer.Ordinal);
-        var commercial = new List<string>();
-        foreach (var permission in permissions.Distinct(StringComparer.Ordinal))
-        {
-            // Patient rights, catalog managers and platform governance retain their own authorization policies.
-            if (user.User.UserType is not (UserType.Doctor or UserType.Reception)) { decisions[permission] = new(true); continue; }
-            if (!user.User.IsActive || user.User.IsFirstLogin || !user.Permissions.Contains(permission, StringComparer.OrdinalIgnoreCase))
-            { decisions[permission] = new(false, "Subscription.PermissionDenied"); continue; }
-            if (!CommercialPermissionCatalog.All.TryGetValue(permission, out var classification))
-            { decisions[permission] = new(false, "Subscription.FeatureNotEntitled"); continue; }
-            if (classification.Category == SubscriptionPermissionCategory.CommercialFeature) commercial.Add(permission);
-            else decisions[permission] = classification.Category is SubscriptionPermissionCategory.SuperAdminGovernance or SubscriptionPermissionCategory.UniversalPatient
-                ? new(false, "Subscription.PermissionDenied") : new(true);
-        }
+        var (decisions, commercial) = Classify(user, permissions);
         if (commercial.Count == 0) return decisions;
         var reception = user.User.UserType == UserType.Reception ? await doctors.FindReceptionByApplicationUserIdAsync(user.User.Id, ct) : null;
         var doctorId = user.User.UserType == UserType.Reception ? reception?.OwnerDoctorId : user.DoctorId;
@@ -156,6 +152,81 @@ public sealed class SubscriptionPermissionGuard(ISubscriptionDataStore store, IW
         var now = clock.UtcNow;
         var windows = await store.ReadWindowsAsync(doctorId.Value, now, ct);
         var currentPracticePeriod = practiceId.HasValue ? await store.EffectivePracticePeriodAsync(doctorId.Value, practiceId.Value, now, ct) : null;
+        return await EvaluateCommercialAsync(user.User.UserType, decisions, commercial, rules, windows, doctorId.Value,
+            resource, commitment, practiceId, currentPracticePeriod?.Id, delegated, ct);
+    }
+
+    public async Task<IReadOnlyDictionary<Guid, IReadOnlyDictionary<string, SubscriptionPermissionDecision>>> EvaluateReceptionPracticesAsync(
+        UserAccessSnapshot user, IReadOnlyCollection<Guid> practices, IReadOnlyCollection<string> permissions, CancellationToken ct)
+    {
+        var result = new Dictionary<Guid, IReadOnlyDictionary<string, SubscriptionPermissionDecision>>();
+        if (practices.Count == 0) return result;
+
+        var (nonCommercial, commercial) = Classify(user, permissions);
+        var reception = await doctors.FindReceptionByApplicationUserIdAsync(user.User.Id, ct);
+        var doctorId = reception?.OwnerDoctorId;
+        if (doctorId.HasValue && commercial.Any(p => CommercialFeatures.RequiredAccess(p) == FeatureAccessLevel.Full))
+            await store.AcquireCommercialReadLockAsync(doctorId.Value, ct);
+        var doctor = doctorId.HasValue ? await doctors.FindDoctorByIdAsync(doctorId.Value, ct) : null;
+        var owner = doctor is null ? null : await doctors.FindUserByIdAsync(doctor.ApplicationUserId, ct);
+        var account = await doctors.FindUserByIdAsync(user.User.Id, ct);
+        var now = clock.UtcNow;
+        if (user.User.UserType != UserType.Reception || reception is null || doctor is not { ApprovalStatus: DoctorApprovalStatus.Approved } ||
+            owner is not { IsActive: true } || account is not { IsActive: true, IsFirstLogin: false })
+        {
+            foreach (var permission in permissions)
+                nonCommercial[permission] = new(false, "Subscription.PermissionDenied");
+            return practices.ToDictionary(id => id, _ => (IReadOnlyDictionary<string, SubscriptionPermissionDecision>)nonCommercial);
+        }
+
+        var delegated = await store.ReadReceptionPracticePermissionsAsync(doctor.Id, reception.Id, practices, now, ct);
+        var coverage = await store.ReadPracticeCoverageAsync(doctor.Id, practices, now, ct);
+        var rules = (await store.PermissionRulesAsync(commercial, ct)).ToDictionary(rule => rule.Permission, StringComparer.Ordinal);
+        var windows = await store.ReadWindowsAsync(doctor.Id, now, ct);
+        foreach (var practice in practices)
+        {
+            ct.ThrowIfCancellationRequested();
+            var decisions = new Dictionary<string, SubscriptionPermissionDecision>(nonCommercial, StringComparer.Ordinal);
+            if (!delegated.TryGetValue(practice, out var grants))
+            {
+                // A missing/inactive assignment or an unretained reception is a practice denial.
+                foreach (var permission in permissions) decisions[permission] = new(false, "Subscription.PermissionDenied");
+                result.Add(practice, decisions);
+                continue;
+            }
+            result.Add(practice, await EvaluateCommercialAsync(UserType.Reception, decisions, commercial, rules, windows,
+                doctor.Id, new(SubscriptionResourceKind.Practice, practice), new SubscriptionCommitment(doctor.Id, default, practice),
+                practice, coverage.GetValueOrDefault(practice).Period?.Id, grants, ct));
+        }
+        return result;
+    }
+
+    private static (Dictionary<string, SubscriptionPermissionDecision> Decisions, List<string> Commercial) Classify(
+        UserAccessSnapshot user, IReadOnlyCollection<string> permissions)
+    {
+        var decisions = new Dictionary<string, SubscriptionPermissionDecision>(StringComparer.Ordinal);
+        var commercial = new List<string>();
+        foreach (var permission in permissions.Distinct(StringComparer.Ordinal))
+        {
+            // Patient rights, catalog managers and platform governance retain their own authorization policies.
+            if (user.User.UserType is not (UserType.Doctor or UserType.Reception)) { decisions[permission] = new(true); continue; }
+            if (!user.User.IsActive || user.User.IsFirstLogin || !user.Permissions.Contains(permission, StringComparer.OrdinalIgnoreCase))
+            { decisions[permission] = new(false, "Subscription.PermissionDenied"); continue; }
+            if (!CommercialPermissionCatalog.All.TryGetValue(permission, out var classification))
+            { decisions[permission] = new(false, "Subscription.FeatureNotEntitled"); continue; }
+            if (classification.Category == SubscriptionPermissionCategory.CommercialFeature) commercial.Add(permission);
+            else decisions[permission] = classification.Category is SubscriptionPermissionCategory.SuperAdminGovernance or SubscriptionPermissionCategory.UniversalPatient
+                ? new(false, "Subscription.PermissionDenied") : new(true);
+        }
+        return (decisions, commercial);
+    }
+
+    private async Task<IReadOnlyDictionary<string, SubscriptionPermissionDecision>> EvaluateCommercialAsync(
+        UserType userType, Dictionary<string, SubscriptionPermissionDecision> decisions, List<string> commercial,
+        Dictionary<string, SubscriptionPermissionRule> rules, IReadOnlyList<SubscriptionReadWindow> windows, Guid doctorId,
+        SubscriptionResource? resource, SubscriptionCommitment? commitment, Guid? practiceId, Guid? currentPracticePeriodId,
+        IReadOnlySet<string> delegated, CancellationToken ct)
+    {
         foreach (var permission in commercial)
         {
             var classification = CommercialPermissionCatalog.All[permission];
@@ -167,7 +238,7 @@ public sealed class SubscriptionPermissionGuard(ISubscriptionDataStore store, IW
             var blockedReason = "Subscription.FeatureNotEntitled";
             if (resource?.Kind == SubscriptionResourceKind.FinancialCommitmentPreflight)
             {
-                allowed = user.User.UserType == UserType.Doctor && rule.FeatureCode is "OPERATING_EXPENSES" or "SALARY_MANAGEMENT" &&
+                allowed = userType == UserType.Doctor && rule.FeatureCode is "OPERATING_EXPENSES" or "SALARY_MANAGEMENT" &&
                     featureWindows.Any(w => w.AccessLevel == FeatureAccessLevel.Full);
                 decisions[permission] = new(allowed, allowed ? null : blockedReason, scope);
                 continue;
@@ -180,31 +251,31 @@ public sealed class SubscriptionPermissionGuard(ISubscriptionDataStore store, IW
                 decisions[permission] = new(allowed, allowed ? null : blockedReason, scope);
                 continue;
             }
-            if (permission == "DoctorPractices.ViewOwn" && user.User.UserType == UserType.Doctor && (resource is null || practiceId.HasValue)) { decisions[permission] = new(true); continue; }
+            if (permission == "DoctorPractices.ViewOwn" && userType == UserType.Doctor && (resource is null || practiceId.HasValue)) { decisions[permission] = new(true); continue; }
             if (resource is null && permission is "ReceptionUsers.ManageOwn" or "ReceptionUsers.ViewOwn" or "ReceptionUsers.ManageAccountStateOwn")
             { decisions[permission] = new(true); continue; }
             if (practiceId.HasValue)
             {
-                var feature = featureWindows.Where(w => w.Current && w.SubscriptionId == currentPracticePeriod?.Id)
+                var feature = featureWindows.Where(w => w.Current && w.SubscriptionId == currentPracticePeriodId)
                     .OrderByDescending(w => w.AccessLevel).FirstOrDefault();
                 allowed = feature?.AccessLevel >= rule.RequiredAccess;
-                blockedReason = currentPracticePeriod is null ? "Subscription.PracticeCommerciallyInactive" : feature is null ? "Subscription.FeatureNotEntitled" : "Subscription.AccessLevelInsufficient";
-                if (user.User.UserType == UserType.Reception) allowed &= delegated.Contains(permission);
+                blockedReason = currentPracticePeriodId is null ? "Subscription.PracticeCommerciallyInactive" : feature is null ? "Subscription.FeatureNotEntitled" : "Subscription.AccessLevelInsufficient";
+                if (userType == UserType.Reception) allowed &= delegated.Contains(permission);
                 // A linked reservation's original operational grant is immutable, including after a transfer to Full.
                 var originBound = commitment?.ReservationId is not null && rule.RequiredAccess == FeatureAccessLevel.Full &&
                     rule.FeatureCode is "CHECKIN_WALKIN" or "TICKET_QUEUE" or "MEDICAL_ENCOUNTER" or "DIAGNOSIS" or "PRESCRIPTION" or "LAB_RADIOLOGY" or "FOLLOWUP_ELIGIBILITY" or "PAYMENT_COLLECTION";
                 if (originBound || !allowed && rule.RequiredAccess == FeatureAccessLevel.Full && (commitment?.ReservationId is not null || commitment?.TicketId is not null))
                 {
-                    allowed = resource is not null && (await continuity.EvaluateAsync(doctorId.Value, rule.FeatureCode, resource, ct)).IsSuccess;
-                    if (allowed && user.User.UserType == UserType.Reception)
+                    allowed = resource is not null && (await continuity.EvaluateAsync(doctorId, rule.FeatureCode, resource, ct)).IsSuccess;
+                    if (allowed && userType == UserType.Reception)
                         allowed = delegated.Contains(permission);
                 }
                 if (!allowed && rule.RequiredAccess == FeatureAccessLevel.ReadOnly && commitment is not null)
                     allowed = resource?.Kind == SubscriptionResourceKind.Practice
-                        ? (currentPracticePeriod is null || CommercialFeatures.IsArchivePermission(permission) || IsModuleHistoricalRead(rule.FeatureCode)) &&
+                        ? (currentPracticePeriodId is null || CommercialFeatures.IsArchivePermission(permission) || IsModuleHistoricalRead(rule.FeatureCode)) &&
                             HistoricalCollectionReadAllowed(rule.FeatureCode, permission) && scope.HasAccess
                         : scope.Covers(commitment.CreatedOnUtc, practiceId);
-                if (user.User.UserType == UserType.Reception) allowed &= delegated.Contains(permission);
+                if (userType == UserType.Reception) allowed &= delegated.Contains(permission);
             }
             else if (resource is null && rule.RequiredAccess == FeatureAccessLevel.ReadOnly)
                 allowed = featureWindows.Any(w => w.Current) || HistoricalCollectionReadAllowed(rule.FeatureCode, permission) && scope.HasAccess;

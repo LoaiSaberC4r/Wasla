@@ -115,10 +115,13 @@ internal sealed partial class MedicalRecordReadService(WaslaDbContext db, IMedic
         var patient = await db.Patients.AsNoTracking().Where(p => p.Id == s.PatientId).Select(p => new MedicalRecordPatient(p.Id, p.NameAr, p.NameEn, p.DateOfBirth, p.Gender)).SingleOrDefaultAsync(ct);
         if (patient is null) return null;
         var sources = Authorized(s); var events = Candidates(sources);
-        var summary = new RecordSummary(await sources.CountAsync(ct), await events.CountAsync(e => e.Kind == 3, ct),
-            await events.CountAsync(e => e.Kind == 5, ct), await events.CountAsync(e => e.Kind == 7, ct),
+        var counts = await events.Where(e => e.Kind == 1 || e.Kind == 3 || e.Kind == 5 || e.Kind == 7)
+            .GroupBy(e => e.Kind).Select(group => new { Kind = group.Key, Count = group.Count() })
+            .ToDictionaryAsync(group => group.Kind, group => group.Count, ct);
+        var summary = new RecordSummary(counts.GetValueOrDefault(1), counts.GetValueOrDefault(3),
+            counts.GetValueOrDefault(5), counts.GetValueOrDefault(7),
             s.Mode == MedicalRecordMode.TreatingDoctor ? await Completed(s).CountAsync(e => e.DoctorId != s.DoctorId && e.Visibility == EncounterVisibility.Hidden && !sources.Any(a => a.Id == e.Id), ct) : 0);
-        var timeline = await TimelineAsync(s, f, ct);
+        var timeline = await TimelineAsync(s, f, ct, version);
         if (await VersionAsync(s, ct) != version) return null;
         return new(patient, new(s.Mode, s.TicketId, s.TreatingEncounterId, s.TicketId is null ? null : "InProgress"), summary,
             timeline, Capabilities(s), MedicalRecordInput.Filters);
@@ -126,18 +129,29 @@ internal sealed partial class MedicalRecordReadService(WaslaDbContext db, IMedic
     private async Task<string> VersionAsync(MedicalRecordScope s, CancellationToken ct)
     {
         // Small aggregate watermark: changing any current clinical/visibility state invalidates old cursors.
-        var e = await Completed(s).SumAsync(e => (long?)e.Revision + e.VisibilityRevision + 1, ct) ?? 0;
-        var p = await db.Prescriptions.Where(p => p.PatientId == s.PatientId).SumAsync(p => (long?)p.Revision + 1, ct) ?? 0;
-        var l = await db.LabRequests.Where(p => p.PatientId == s.PatientId).SumAsync(p => (long?)p.Revision + 1, ct) ?? 0;
-        var lr = await db.LabResults.Where(p => p.PatientId == s.PatientId).SumAsync(p => (long?)p.Revision + 1, ct) ?? 0;
-        var r = await db.RadiologyRequests.Where(p => p.PatientId == s.PatientId).SumAsync(p => (long?)p.Revision + 1, ct) ?? 0;
-        var rr = await db.RadiologyResults.Where(p => p.PatientId == s.PatientId).SumAsync(p => (long?)p.Revision + 1, ct) ?? 0;
-        var grants = s.TicketId.HasValue ? await db.Set<HiddenEncounterAccessRequest>().Where(r => r.RequestingTicketId == s.TicketId)
-            .SumAsync(r => (long?)r.Status + 1, ct) ?? 0 : 0;
+        var aggregates = Completed(s).GroupBy(_ => 1)
+            .Select(rows => new { Source = 0, Revision = rows.Sum(e => (long)e.Revision + e.VisibilityRevision + 1) })
+            .Concat(db.Prescriptions.Where(p => p.PatientId == s.PatientId).GroupBy(_ => 1)
+                .Select(rows => new { Source = 1, Revision = rows.Sum(p => (long)p.Revision + 1) }))
+            .Concat(db.LabRequests.Where(p => p.PatientId == s.PatientId).GroupBy(_ => 1)
+                .Select(rows => new { Source = 2, Revision = rows.Sum(p => (long)p.Revision + 1) }))
+            .Concat(db.LabResults.Where(p => p.PatientId == s.PatientId).GroupBy(_ => 1)
+                .Select(rows => new { Source = 3, Revision = rows.Sum(p => (long)p.Revision + 1) }))
+            .Concat(db.RadiologyRequests.Where(p => p.PatientId == s.PatientId).GroupBy(_ => 1)
+                .Select(rows => new { Source = 4, Revision = rows.Sum(p => (long)p.Revision + 1) }))
+            .Concat(db.RadiologyResults.Where(p => p.PatientId == s.PatientId).GroupBy(_ => 1)
+                .Select(rows => new { Source = 5, Revision = rows.Sum(p => (long)p.Revision + 1) }));
+        if (s.TicketId.HasValue)
+            aggregates = aggregates.Concat(db.Set<HiddenEncounterAccessRequest>()
+                .Where(r => r.RequestingTicketId == s.TicketId).GroupBy(_ => 1)
+                .Select(rows => new { Source = 6, Revision = rows.Sum(r => (long)r.Status + 1) }));
+        var revisions = await aggregates.ToDictionaryAsync(row => row.Source, row => row.Revision, ct);
         var historicalAllowed = await HistoricalAllowedAsync(s, ct);
         var h = historicalAllowed ? await db.Set<PatientHistoricalDocument>().Where(d => d.SubjectPatientId == s.PatientId)
             .SumAsync(d => (long?)d.CurrentVersionNumber + (int)d.State, ct) ?? 0 : 0;
-        return $"{e}:{p}:{l}:{lr}:{r}:{rr}:{grants}:{s.AccessVersion}:{historicalAllowed}:{h}";
+        return $"{revisions.GetValueOrDefault(0)}:{revisions.GetValueOrDefault(1)}:{revisions.GetValueOrDefault(2)}:" +
+            $"{revisions.GetValueOrDefault(3)}:{revisions.GetValueOrDefault(4)}:{revisions.GetValueOrDefault(5)}:" +
+            $"{revisions.GetValueOrDefault(6)}:{s.AccessVersion}:{historicalAllowed}:{h}";
     }
     private async Task<bool> HistoricalAllowedAsync(MedicalRecordScope scope, CancellationToken ct)
         => scope.Mode != MedicalRecordMode.TreatingDoctor && await historical.ScopeAsync(scope.Mode == MedicalRecordMode.Dependent ? scope.PatientId : null,
@@ -171,9 +185,10 @@ internal sealed partial class MedicalRecordReadService(WaslaDbContext db, IMedic
             select new TimelineCandidate { Time = v.ReviewedAtUtc, Kind = 7, Key = x.Id.ToString().ToLower(), SourceId = x.Id, EncounterId = e.Id, Status = v.VersionNumber > 1 ? "Corrected" : "Official", HasAttachments = true, HistoricalCategory = null, DocumentDate = null, DateUnknown = false };
         return visits.Concat(diagnoses).Concat(prescriptions).Concat(labs).Concat(labResults).Concat(radiology).Concat(radioResults);
     }
-    private async Task<RecordPage<TimelineEntry>> TimelineAsync(MedicalRecordScope s, MedicalRecordFilter f, CancellationToken ct)
+    private async Task<RecordPage<TimelineEntry>> TimelineAsync(MedicalRecordScope s, MedicalRecordFilter f,
+        CancellationToken ct, string? overviewVersion = null)
     {
-        var version = await VersionAsync(s, ct);
+        var version = overviewVersion ?? await VersionAsync(s, ct);
         var scope = $"{s.ActorId}:{s.PatientId}:{s.Mode}:{s.TicketId}:{f.Types}:{f.FromDate}:{f.ToDate}:{f.EncounterId}";
         var key = f.Cursor is null ? null : tokens.Read<RecordCursor>("Timeline", f.Cursor);
         if (f.Cursor is not null && (key is null || key.Scope != scope || key.Version != version || key.Snapshot < clock.UtcNow.AddHours(-1)))
@@ -219,8 +234,9 @@ internal sealed partial class MedicalRecordReadService(WaslaDbContext db, IMedic
             .Concat(hidden.Select(e => (e.Date.ToDateTime(TimeOnly.MinValue), 0, e.Key, Entry: (TimelineEntry)MapHidden(e, s))))
             .OrderByDescending(e => e.Item1).ThenBy(e => e.Item2).ThenBy(e => e.Key, StringComparer.Ordinal).Take(f.PageSize + 1).ToArray();
         var page = merged.Take(f.PageSize).ToArray(); var more = merged.Length > f.PageSize;
-        // No state changes between watermark and disclosure are accepted; refresh restarts pagination.
-        if (await VersionAsync(s, ct) != version) throw new ArgumentException("Record changed while paging.", nameof(f));
+        // Overview checks the version again after both the summary and timeline have been read.
+        if (overviewVersion is null && await VersionAsync(s, ct) != version)
+            throw new ArgumentException("Record changed while paging.", nameof(f));
         return new(page.Select(e => e.Entry).ToArray(), more ? tokens.Protect("Timeline", new RecordCursor(scope, version, snapshot, page[^1].Item1, page[^1].Item2, page[^1].Key)) : null, more);
     }
     private static TimelineEntry Map(TimelineCandidate e)

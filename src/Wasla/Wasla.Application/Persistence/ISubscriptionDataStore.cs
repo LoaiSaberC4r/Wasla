@@ -5,6 +5,13 @@ namespace Wasla.Application.Persistence;
 public sealed record SubscriptionCatalogData(IReadOnlyList<CommercialProduct> Products, IReadOnlyList<CommercialPlan> Plans,
     IReadOnlyList<CommercialFeature> Features, IReadOnlyList<PlanFeatureEntitlement> Entitlements);
 public sealed record SubscriptionUsage(int PracticeCount, int ReceptionCount);
+public sealed record SubscriptionContractReadData(
+    ILookup<Guid, PracticeSubscriptionAllocation> Allocations,
+    IReadOnlyDictionary<Guid, int> ReceptionCounts,
+    ILookup<Guid, SubscriptionFeatureSnapshot> Features,
+    ILookup<Guid, SubscriptionChangeRequest> Changes,
+    ILookup<Guid, PracticeAddOnPeriod> AddOns,
+    IReadOnlyDictionary<Guid, PracticeAddOnCredit> Credits);
 public sealed record SubscriptionListFilter(int PageNumber = 1, int PageSize = 20, string? Search = null,
     string? ProductCode = null, string? PlanCode = null, SubscriptionStatus? Status = null,
     DateTime? CreatedFromUtc = null, DateTime? CreatedToUtc = null, DateTime? EndsFromUtc = null, DateTime? EndsToUtc = null);
@@ -14,15 +21,21 @@ public interface ISubscriptionDataStore
     Task<SubscriptionContract?> ContractAsync(Guid id, CancellationToken ct);
     Task<DoctorSubscription?> EffectivePeriodAsync(Guid contractId, DateTime now, CancellationToken ct);
     Task<DoctorSubscription?> EffectivePracticePeriodAsync(Guid doctorId, Guid practiceId, DateTime now, CancellationToken ct);
+    Task<IReadOnlyDictionary<Guid, (PracticeSubscriptionAllocation Allocation, DoctorSubscription? Period)>> ReadPracticeCoverageAsync(
+        Guid doctorId, IReadOnlyCollection<Guid> practiceIds, DateTime now, CancellationToken ct);
     Task<PracticeSubscriptionAllocation?> AllocationAsync(Guid practiceId, CancellationToken ct);
     Task<IReadOnlyList<PracticeSubscriptionAllocation>> AllocationsAsync(Guid contractId, CancellationToken ct);
     Task<SubscriptionUsage> ContractUsageAsync(Guid contractId, CancellationToken ct);
+    Task<SubscriptionContractReadData> ReadContractDetailsAsync(IReadOnlyCollection<Guid> contractIds,
+        IReadOnlyCollection<Guid> periodIds, CancellationToken ct);
     Task<IReadOnlyList<Wasla.Domain.Practices.ReceptionPracticeAssignment>> AssignmentsAsync(Guid practiceId, CancellationToken ct);
     Task<IReadOnlyList<Guid>> ActiveReceptionIdsAsync(Guid contractId, Guid? exceptPracticeId, CancellationToken ct);
     Task<SubscriptionMutationReceipt?> ReceiptAsync(string key, CancellationToken ct);
     Task<ReservationCommercialProvenance?> ProvenanceAsync(Guid reservationId, CancellationToken ct);
     Task<SubscriptionAllocationSelection?> AllocationSelectionAsync(Guid periodId, CancellationToken ct);
     Task ApplyDueSelectionsAsync(Guid doctorId, DateTime now, Guid actorId, CancellationToken ct);
+    Task<IReadOnlyDictionary<Guid, IReadOnlySet<string>>> ReadReceptionPracticePermissionsAsync(Guid doctorId,
+        Guid receptionId, IReadOnlyCollection<Guid> practiceIds, DateTime now, CancellationToken ct);
     Task<bool> ReceptionRetainedAsync(Guid practiceId, Guid receptionId, DateTime now, CancellationToken ct);
     Task<IReadOnlyList<Wasla.Application.Features.Subscriptions.SubscriptionPermissionRule>> PermissionRulesAsync(IReadOnlyCollection<string> permissions, CancellationToken ct);
     Task<IReadOnlyList<Wasla.Application.Features.Subscriptions.SubscriptionReadWindow>> ReadWindowsAsync(Guid doctorId, DateTime now, CancellationToken ct);

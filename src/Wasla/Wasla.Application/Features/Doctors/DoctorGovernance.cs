@@ -519,12 +519,13 @@ internal sealed class DoctorLifecycleService(
             _ => throw new InvalidOperationException("Unsupported doctor lifecycle email event.")
         };
         var email = await emailFactory.CreateAsync(delivery.Model, cancellationToken);
-        await emailOutbox.QueueAsync(new QueueEmailMessage(
+        var emails = new List<QueueEmailMessage> { new(
             $"doctor-{delivery.EventName}:{doctor.Id}:{historyId}",
             user.Email!,
             email.Subject,
             email.HtmlBody,
-            email.TextBody), cancellationToken);
+            email.TextBody) };
+        var invalidations = new List<QueueReservationProjectionInvalidation>();
         var cancelledReservationCount = 0;
         if (emailEvent == DoctorEmailEvent.Suspended)
         {
@@ -559,21 +560,32 @@ internal sealed class DoctorLifecycleService(
                     {
                         var recipientHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
                             System.Text.Encoding.UTF8.GetBytes(recipient)))[..12];
-                        await emailOutbox.QueueAsync(new QueueEmailMessage(
+                        emails.Add(new QueueEmailMessage(
                             $"reservation-doctor-suspended:{reservation.Id:N}:{reservationHistoryId:N}:{recipientHash}",
-                            recipient, cancellation.Subject, cancellation.HtmlBody, cancellation.TextBody),
-                            cancellationToken);
+                            recipient, cancellation.Subject, cancellation.HtmlBody, cancellation.TextBody));
                     }
                 }
 
-                await projectionOutbox.QueueAsync(new QueueReservationProjectionInvalidation(
+                invalidations.Add(new QueueReservationProjectionInvalidation(
                     $"reservation-doctor-suspended:{reservation.Id:N}:{reservation.History.Last().Id:N}",
                     reservation.DoctorPracticeId,
                     reservation.DoctorId,
                     RefreshAvailability: true,
-                    RefreshPopularity: true), cancellationToken);
+                    RefreshPopularity: true, FullPracticeRefresh: true));
             }
         }
+        // Eligibility also changes at practices without a reservation to cancel.
+        if (emailEvent is DoctorEmailEvent.Approved or DoctorEmailEvent.Suspended or DoctorEmailEvent.Reactivated)
+        {
+            var coveredPractices = invalidations.Select(invalidation => invalidation.PracticeId).ToHashSet();
+            var practices = await dataStore.ListDoctorPracticesAsync(doctor.Id, cancellationToken);
+            foreach (var item in practices.Where(item => item.Practice.IsActive && coveredPractices.Add(item.Practice.Id)))
+                invalidations.Add(new($"doctor-eligibility:{doctor.Id:N}:{item.Practice.Id:N}:{historyId:N}",
+                    item.Practice.Id, doctor.Id, true, true, FullPracticeRefresh: true));
+        }
+
+        await emailOutbox.QueueManyAsync(emails, cancellationToken);
+        await projectionOutbox.QueueManyAsync(invalidations, cancellationToken);
         await dataStore.SaveChangesAsync(cancellationToken);
 
         return Result<DoctorLifecycleResponse>.Ok(new DoctorLifecycleResponse(

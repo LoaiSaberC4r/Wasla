@@ -25,8 +25,12 @@ public sealed class DoctorPatientsSqlTests(ITestOutputHelper output)
     public async Task Archive_move_preserves_membership_and_large_directory_uses_bounded_sql_pages()
     {
         await using var f = await Phase13ApiFixture.CreateAsync(true); using var doctor = await f.ClientAsync("doctor"); using var reception = await f.ClientAsync("reception");
+        var empty = await GetAsync(doctor, "/api/v1/doctors/me/patients");
+        Assert.Equal(0, empty.GetProperty("totalCount").GetInt64());
+        AssertSummary(empty, 0, 0, 0);
         await f.CompleteAsync(doctor, await f.StartAsync(doctor, await f.WalkInAsync(reception)));
         var before = await GetAsync(doctor, "/api/v1/doctors/me/patients");
+        AssertSummary(before, 1, 1, 0);
         f.Clock.UtcNow = f.Clock.UtcNow.AddDays(1);
         var flags = f.Services.GetRequiredService<IOptions<ArchiveOptions>>().Value; flags.Enabled = true; flags.ReadModelsVerified = true;
         using (var scope = f.Services.CreateScope())
@@ -36,6 +40,10 @@ public sealed class DoctorPatientsSqlTests(ITestOutputHelper output)
         }
         var after = await GetAsync(doctor, "/api/v1/doctors/me/patients");
         Assert.Equal(before.GetProperty("items")[0].GetProperty("attendanceCount").GetInt32(), after.GetProperty("items")[0].GetProperty("attendanceCount").GetInt32());
+        AssertSummary(after, 1, 1, 0);
+        f.Clock.UtcNow = f.Clock.UtcNow.AddDays(30);
+        var inactive = await GetAsync(doctor, "/api/v1/doctors/me/patients");
+        AssertSummary(inactive, 1, 0, 0);
         var history = await GetAsync(doctor, $"/api/v1/doctors/me/patients/{f.PatientId}/attendances");
         Assert.True(history.GetProperty("items")[0].GetProperty("isArchived").GetBoolean());
         var seed = Stopwatch.StartNew();
@@ -72,7 +80,8 @@ public sealed class DoctorPatientsSqlTests(ITestOutputHelper output)
         var actor = new DoctorPatientActor(f.DoctorUserId, f.DoctorId, PermissionNames.All);
         var start = Stopwatch.GetTimestamp(); var page = await reader.DirectoryAsync(actor, new(PageSize: 100), TestContext.Current.CancellationToken);
         var elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-        Assert.Equal(2001, page.TotalCount); Assert.Equal(100, page.Items.Count); Assert.Equal(5, probe.Count);
+        Assert.Equal(2001, page.TotalCount); Assert.Equal(100, page.Items.Count); Assert.Equal(new DoctorPatientsSummary(2001, 2000, 2000), page.Summary);
+        Assert.Equal(3, probe.Count);
         Assert.Contains("GROUP BY", probe.Sql, StringComparison.Ordinal); Assert.Contains("FETCH NEXT", probe.Sql, StringComparison.Ordinal);
         Assert.DoesNotContain("ClinicalNotes", probe.Sql, StringComparison.Ordinal); Assert.DoesNotContain("PersonalId", probe.Sql, StringComparison.Ordinal);
         var seen = page.Items.Select(p => p.PatientId).ToHashSet();
@@ -92,9 +101,17 @@ public sealed class DoctorPatientsSqlTests(ITestOutputHelper output)
         var folder = new DirectoryInfo(AppContext.BaseDirectory); while (folder is not null && !File.Exists(Path.Combine(folder.FullName, "Wasla.sln"))) folder = folder.Parent;
         var qa = Path.Combine(folder!.FullName, "_local-data", "doctor-patients-validation"); Directory.CreateDirectory(qa);
         await File.WriteAllTextAsync(Path.Combine(qa, "directory-query.sql"), capturedSql, TestContext.Current.CancellationToken);
-        var evidence = $"SQL Server: 2,001 patients; 20,002 tickets after concurrent admission; 2 owned Practices; live/archive mix; page size 100; 21 distinct pages; first page {elapsed:F1} ms; exactly 5 reader queries; seed {seed.Elapsed.TotalSeconds:F1} s.";
+        var evidence = $"SQL Server: 2,001 patients; 20,002 tickets after concurrent admission; 2 owned Practices; live/archive mix; page size 100; 21 distinct pages; first page {elapsed:F1} ms; exactly 3 reader queries; seed {seed.Elapsed.TotalSeconds:F1} s.";
         await File.WriteAllTextAsync(Path.Combine(qa, "performance.txt"), evidence, TestContext.Current.CancellationToken); output.WriteLine(evidence);
     }
+    private static void AssertSummary(System.Text.Json.JsonElement page, long unique, long recent, long repeat)
+    {
+        var summary = page.GetProperty("summary");
+        Assert.Equal(unique, summary.GetProperty("allTimeUniquePatients").GetInt64());
+        Assert.Equal(recent, summary.GetProperty("attendedLast30Days").GetInt64());
+        Assert.Equal(repeat, summary.GetProperty("returningPatients").GetInt64());
+    }
+
     private sealed class QueryProbe : DbCommandInterceptor
     {
         public int Count { get; private set; }

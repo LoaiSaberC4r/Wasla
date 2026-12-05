@@ -60,8 +60,9 @@ internal sealed class DoctorPatientReadService(WaslaDbContext db, IDateTimeProvi
             Count = g.Count(), Practices = g.Select(t => t.DoctorPracticeId).Distinct().Count()
         });
         var cutoff = asOf.AddDays(-30);
-        var summary = patientId.HasValue ? new DoctorPatientsSummary(0, 0, 0) : new DoctorPatientsSummary(await groups.LongCountAsync(ct),
-            await groups.LongCountAsync(g => g.Last >= cutoff, ct), await groups.LongCountAsync(g => g.Count >= 2, ct));
+        var summary = patientId.HasValue ? null : await groups.GroupBy(_ => 1)
+            .Select(rows => new DoctorPatientsSummary(rows.LongCount(), rows.LongCount(g => g.Last >= cutoff),
+                rows.LongCount(g => g.Count >= 2))).SingleOrDefaultAsync(ct);
         var clinical = a.Has(PermissionNames.MedicalEncountersViewOwn);
         var appointments = a.Has(PermissionNames.DoctorPracticeReservationsViewOwn);
         var now = clock.UtcNow;
@@ -110,7 +111,8 @@ internal sealed class DoctorPatientReadService(WaslaDbContext db, IDateTimeProvi
         return new(page.Select(r => new DoctorPatientListItem(r.Id, r.NameAr, r.NameEn, r.PhoneNumber, r.Email,
             r.DateOfBirth, Age(r.DateOfBirth, today), r.Gender, Utc(r.g.First), Utc(r.g.Last), r.BusinessDate, r.g.Count,
             r.Completed, r.g.Practices, new(r.PracticeId, r.PracticeNameAr, r.PracticeNameEn, r.IsActive), r.Upcoming,
-            r.HistoricalOnly, Capabilities(a, !r.HistoricalOnly || Historical(a)))).ToArray(), total, q.PageNumber, q.PageSize, summary, asOf);
+            r.HistoricalOnly, Capabilities(a, !r.HistoricalOnly || Historical(a)))).ToArray(), total, q.PageNumber, q.PageSize,
+            summary ?? new DoctorPatientsSummary(0, 0, 0), asOf);
     }
     private static int Age(DateOnly dob, DateOnly today) => today.Year - dob.Year - (dob.AddYears(today.Year - dob.Year) > today ? 1 : 0);
     private static DoctorPatientCapabilities Capabilities(DoctorPatientActor a, bool scope)

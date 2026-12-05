@@ -19,6 +19,89 @@ namespace Wasla.Tests.Integration;
 public sealed class Phase18DoctorReportingApiTests
 {
     private const string Base = "/api/v1/doctors/me";
+
+    [Fact]
+    public async Task Sql_export_checks_exact_pdf_and_xlsx_limits_before_enriching_oversized_queue_details()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var app = await Phase13ApiFixture.CreateAsync(sqlServer: true);
+        var date = app.Today.AddDays(-1);
+        var recorded = app.Clock.UtcNow.AddDays(-1);
+        var filter = new ReportFilter(date, date, PracticeId: app.PracticeId);
+        var commands = new ReportingCommands();
+        var scope = new ReportScope(ReportActor.Doctor, app.DoctorUserId, app.DoctorId, null, [app.PracticeId],
+            [Phase18PermissionNames.DoctorReports, PermissionNames.DoctorPracticeTicketsViewOwn]);
+        var time = new ReportingTimeScope(app.Clock, Options.Create(new Phase18Options()));
+        await app.WithDbAsync(async db =>
+        {
+            await using var observed = Observe(db, app, commands);
+            var service = QueryService(observed, new FixedReportingGuard(scope), time);
+            var seeded = 0;
+            foreach (var (format, limit) in new[] { ("pdf", 5_000), ("xlsx", 25_000) })
+            {
+                await SeedThroughAsync(limit);
+                var accepted = await service.BuildExportAsync(ReportActor.Doctor, "queue", filter, format, ct);
+                Assert.True(accepted.IsSuccess);
+                Assert.Equal(limit, accepted.Value.DetailRowCount);
+                Assert.Equal(limit, accepted.Value.Records.Count);
+
+                await SeedThroughAsync(limit + 1);
+                commands.Texts.Clear();
+                var rejected = await service.BuildExportAsync(ReportActor.Doctor, "queue", filter, format, ct);
+                Assert.True(rejected.IsFailure);
+                Assert.Contains(rejected.Errors, error => error.Code == "Report.ExportTooLarge");
+                Assert.DoesNotContain(commands.Texts, sql => sql.Contains("[TicketHistories]", StringComparison.Ordinal));
+                Assert.Equal(0, commands.ArchiveLookups);
+            }
+
+            commands.Texts.Clear();
+            var page = await service.GetAsync(ReportActor.Doctor, "queue", filter with { PageNumber = 2, PageSize = 3 }, ct);
+            Assert.True(page.IsSuccess);
+            Assert.Equal(25_001, page.Value.DetailRowCount);
+            Assert.Equal(3, page.Value.Records.Count);
+            Assert.Contains(commands.Texts, sql => sql.Contains("FETCH NEXT", StringComparison.Ordinal));
+
+            commands.Texts.Clear();
+            var attendance = await service.DrilldownAsync(ReportActor.Doctor, "queue", "CheckIns",
+                filter with { PageNumber = 2, PageSize = 3 }, ct);
+            Assert.True(attendance.IsSuccess);
+            Assert.Equal(25_001, attendance.Value.TotalCount);
+            Assert.Equal(page.Value.Records.Select(r => r.Id), attendance.Value.Items.Select(r => r.Id));
+            Assert.Single(commands.Texts, sql => sql.Contains("COUNT_BIG", StringComparison.Ordinal));
+            Assert.Single(commands.Texts, sql => sql.Contains("FETCH NEXT", StringComparison.Ordinal));
+            Assert.DoesNotContain(commands.Texts, sql => sql.Contains("[TicketHistories]", StringComparison.Ordinal) ||
+                sql.Contains("[ReservationHistories]", StringComparison.Ordinal));
+
+            async Task SeedThroughAsync(int total)
+            {
+                // The fixtures are terminal tickets with immutable timestamps and without a reservation.
+                // Seed the live reporting source in one statement for each boundary.
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    DECLARE @tickets table ([Id] uniqueidentifier NOT NULL, [TicketNumber] int NOT NULL);
+                    INSERT INTO @tickets ([Id], [TicketNumber])
+                    SELECT TOP ({total - seeded}) NEWID(), {seeded} + ROW_NUMBER() OVER (ORDER BY a.object_id, b.object_id)
+                    FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b
+                    ORDER BY a.object_id, b.object_id;
+
+                    INSERT INTO [TicketRegistry] ([Id], [DoctorId], [DoctorPracticeId], [PatientId], [BusinessDate], [TicketNumber], [IsArchived])
+                    SELECT [Id], {app.DoctorId}, {app.PracticeId}, {app.PatientId}, {date}, [TicketNumber], 0 FROM @tickets;
+
+                    INSERT INTO [Tickets] ([Id], [DoctorId], [DoctorPracticeId], [PatientId], [BusinessDate], [TicketNumber],
+                        [Source], [SegmentId], [SegmentNameArSnapshot], [SegmentPrioritySnapshot], [VisitTypeId],
+                        [VisitTypeCodeSnapshot], [VisitTypeNameArSnapshot], [PriceSnapshot], [PracticeTimeZoneIdSnapshot],
+                        [CheckInTimeUtc], [QueueOrderTimeUtc], [CheckInMode], [Status], [IsOperationallyOpen], [IsFastTrack],
+                        [CallCycle], [CompletedOnUtc], [CreatedByApplicationUserId], [LastUpdatedOnUtc], [CreatedOnUtc])
+                    SELECT [Id], {app.DoctorId}, {app.PracticeId}, {app.PatientId}, {date}, [TicketNumber], {(int)TicketSource.WalkIn},
+                        {app.SegmentId}, N'Synthetic segment', 0, {app.ConsultationTypeId}, N'NewConsultation', N'Synthetic visit',
+                        300, N'Africa/Cairo', {recorded}, {recorded}, {(int)CheckInMode.WalkIn}, {(int)TicketStatus.Completed},
+                        0, 0, 1, {recorded}, {app.DoctorUserId}, {recorded}, {recorded}
+                    FROM @tickets;
+                    """, ct);
+                seeded = total;
+            }
+        });
+    }
+
     [Theory] [InlineData(false)] [InlineData(true)]
     public async Task ReportingCritical_Financial_asof_preserves_old_amounts_and_excludes_later_settlements(bool sql)
     {
@@ -72,9 +155,13 @@ public sealed class Phase18DoctorReportingApiTests
             Assert.True(result.IsSuccess); Assert.Equal(1, result.Value.TotalCount);
             Assert.Equal(-650, Assert.Single(result.Value.Items).MetricValue);
             Assert.Equal(1, commands.FinancialSourceReads);
+            commands.Texts.Clear();
             var historical = await service.DrilldownAsync(ReportActor.Doctor, "operating-finance", "AllOutstandingAsOf",
                 filter with { AsOfUtc = recorded }, TestContext.Current.CancellationToken);
             Assert.True(historical.IsSuccess); Assert.Equal(500, Assert.Single(historical.Value.Items).MetricValue);
+            Assert.Equal(0, commands.FinancialSourceReads);
+            Assert.DoesNotContain(commands.Texts, sql => sql.Contains("FROM [Payments]", StringComparison.Ordinal) ||
+                sql.Contains("FROM [Refunds]", StringComparison.Ordinal));
             historical = await service.DrilldownAsync(ReportActor.Doctor, "operating-finance", "NetOperatingCashResult",
                 filter with { AsOfUtc = recorded }, TestContext.Current.CancellationToken);
             Assert.True(historical.IsSuccess); Assert.Equal(0, historical.Value.TotalCount); Assert.Empty(historical.Value.Items);
@@ -191,8 +278,14 @@ public sealed class Phase18DoctorReportingApiTests
             Assert.Equal(5, result.Value.TotalCount);
             Assert.Equal(ids.Skip(2).Take(2), result.Value.Items.Select(r => r.Id));
             Assert.All(result.Value.Items, r => { Assert.True(r.IsArchived); Assert.NotNull(r.DetailRoute); });
-            // Only the operational source query selects the ticket's time-zone snapshot.
-            Assert.Single(commands.Texts, s => s.Contains("PracticeTimeZoneIdSnapshot", StringComparison.Ordinal));
+            // The SQL fast path counts the cohort and retrieves only its selected page.
+            Assert.Single(commands.Texts, s => s.Contains("PracticeTimeZoneIdSnapshot", StringComparison.Ordinal) &&
+                !s.Contains("COUNT_BIG", StringComparison.Ordinal));
+            if (sql)
+            {
+                Assert.Single(commands.Texts, s => s.Contains("COUNT_BIG", StringComparison.Ordinal));
+                Assert.Single(commands.Texts, s => s.Contains("FETCH NEXT", StringComparison.Ordinal));
+            }
             Assert.Equal(1, commands.ArchiveLookups);
             var preview = await service.GetAsync(ReportActor.Doctor, "queue", filter with { ComparePreviousPeriod = true }, TestContext.Current.CancellationToken);
             Assert.True(preview.IsSuccess);

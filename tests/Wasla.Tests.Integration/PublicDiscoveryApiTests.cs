@@ -119,6 +119,7 @@ public sealed class PublicDiscoveryApiTests
         Assert.DoesNotContain("rowVersion", rawDetails, StringComparison.OrdinalIgnoreCase);
         var details = JsonDocument.Parse(rawDetails).RootElement;
         Assert.Equal("استشاري قلب", details.GetProperty("bio").GetString());
+        Assert.Contains(factory.ExecutedSql, sql => sql.Contains("\"Bio\"", StringComparison.Ordinal));
         Assert.Equal(
             [1, 2],
             details.GetProperty("qualifications").EnumerateArray()
@@ -228,7 +229,14 @@ public sealed class PublicDiscoveryApiTests
 
         Assert.Equal(candidateCount, payload.GetProperty("totalCount").GetInt64());
         Assert.Equal(pageSize, payload.GetProperty("items").GetArrayLength());
-        Assert.Equal(13, factory.ExecutedSelectCount);
+        Assert.Equal(12, factory.ExecutedSelectCount);
+        Assert.DoesNotContain(factory.ExecutedSql, sql =>
+            sql.Contains("DoctorQualifications", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(factory.ExecutedSql, sql => sql.Contains("\"Bio\"", StringComparison.Ordinal));
+        var configuration = Assert.Single(factory.ExecutedSql,
+            sql => sql.Contains("\nFROM \"DoctorPracticeConfigurations\"", StringComparison.Ordinal));
+        Assert.Contains("\"MaximumDailyPatients\"", configuration, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"CheckInOpenBeforeMinutes\"", configuration, StringComparison.Ordinal);
         var hydratedPracticeCount = payload.GetProperty("items").EnumerateArray()
             .Sum(item => item.GetProperty("practices").GetArrayLength());
         Assert.Equal(hydratedPracticeCount, factory.LastOccupancyPracticeIds.Count);

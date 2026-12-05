@@ -173,6 +173,12 @@ public sealed class NotificationEligibility(WaslaDbContext db, IWaslaDataStore s
         if (channel is not (NotificationChannel.Email or NotificationChannel.InApp)) return ("Channel.Unsupported", "ar");
         var preference = recipient.UserId is { } user ? await db.NotificationPreferences.AsNoTracking()
             .SingleOrDefaultAsync(p => p.ApplicationUserId == user && p.Category == source.Category && p.Channel == channel, ct) : null;
+        return EvaluateChannel(source, recipient, channel, preference);
+    }
+
+    internal (string? Denial, string Language) EvaluateChannel(NotificationEvent source, NotificationRecipient recipient,
+        NotificationChannel channel, NotificationPreference? preference)
+    {
         var language = NotificationPolicy.Language(preference?.PreferredLanguage);
         if (channel == NotificationChannel.InApp && recipient.UserId is null) return ("Recipient.NoAccount", language);
         if (channel == NotificationChannel.Email && recipient.TrustedEmail is null) return ("Recipient.NoTrustedEmail", language);

@@ -149,12 +149,13 @@ public sealed partial class SubscriptionManager(ISubscriptionDataStore store, IW
         var doctor = (await doctors.FindDoctorByIdAsync(s.DoctorId, ct))!;
         var user = (await doctors.FindUserByIdAsync(doctor.ApplicationUserId, ct))!;
         var addOns = await store.AddOnPeriodsAsync(null, s.Id, ct);
+        var periods = await store.PeriodsAsync(s.DoctorId, ct);
         var now = clock.UtcNow;
         return new(s,
         await store.ContractUsageAsync(s.SubscriptionContractId, ct), await store.FeaturesAsync(s.Id, ct), await store.ChangesAsync(s.Id, ct),
         admin ? await store.PaymentsAsync(s.Id, ct) : null, admin ? await store.HistoryAsync(s.Id, ct) : null,
-        Convert.ToBase64String(s.RowVersion), (await store.PeriodsAsync(s.DoctorId, ct)).SingleOrDefault(p => p.SubscriptionContractId == s.SubscriptionContractId && p.Status == SubscriptionStatus.Pending),
-        (await store.PeriodsAsync(s.DoctorId, ct)).SingleOrDefault(p => p.SubscriptionContractId == s.SubscriptionContractId && p.Status == SubscriptionStatus.Scheduled),
+        Convert.ToBase64String(s.RowVersion), periods.SingleOrDefault(p => p.SubscriptionContractId == s.SubscriptionContractId && p.Status == SubscriptionStatus.Pending),
+        periods.SingleOrDefault(p => p.SubscriptionContractId == s.SubscriptionContractId && p.Status == SubscriptionStatus.Scheduled),
         new(doctor.Id, doctor.NameAr, doctor.NameEn, user.Email!, doctor.ApprovalStatus),
         addOns.Select(p => AddOnPeriodView(p, now)).ToArray(), await store.AddOnCreditsAsync(addOns.Select(p => p.Id).ToArray(), ct));
     }

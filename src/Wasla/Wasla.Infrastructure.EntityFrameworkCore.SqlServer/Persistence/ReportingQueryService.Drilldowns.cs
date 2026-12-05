@@ -10,29 +10,30 @@ internal sealed partial class ReportingQueryService
     private static bool SupportsDrilldown(ReportScope scope, string metric) => scope.Actor == ReportActor.SuperAdmin
         ? metric is "RegisteredDoctors" or "PendingDoctors" or "ApprovedDoctors" or "RejectedDoctors" or "SuspendedDoctors" or "DoctorAcquisition"
         : OperationalDrilldownMetrics.Contains(metric) || FinancialDrilldownMetrics.Contains(metric) ||
-            metric is "CapacityMinutes" or "UnusedCapacityMinutes" or "MaximumDailyPatientCapacity" or "BookedUtilization" or "ActualServiceUtilization" or "SegmentQuotaUtilization" ||
+            CapacityDrilldownMetrics.Contains(metric) ||
             scope.Actor == ReportActor.Doctor && scope.Permissions.Contains(Wasla.Domain.Security.PermissionNames.MedicalEncountersViewOwn) && metric == "ClinicalWorkflowCompleted" || scope.Actor == ReportActor.Doctor &&
             metric is "UniqueDoctorPatients" or "NewToDoctorPatients" or "ReturningDoctorPatients" or "PatientRetention90d";
     private static readonly HashSet<string> FinancialDrilldownMetrics = ["GrossCollected", "Refunds", "NetCollected", "PaidOperatingExpenses",
         "OutstandingDueInPeriod", "AllOutstandingAsOf", "OverdueAsOf", "NetOperatingCashResult", "ProjectedResultForPeriod"];
     private static ReportRecord[] FinancialDrilldown(FinancialSources source, ReportScope scope, ReportingWindow w, string metric)
     {
-        var records = FinancialRecords(source, scope, w with { FromDate = DateOnly.MinValue, ToDate = DateOnly.MaxValue });
-        var outstanding = source.Obligations.Where(o => o.Unsettled && o.Status != Wasla.Domain.OperatingFinance.OperatingObligationStatus.Cancelled);
-        var due = outstanding.Where(o => OperationalKpiCalculator.InWindow(o.DueDate, w)).Select(o => o.Id).ToHashSet();
-        var open = outstanding.Select(o => o.Id).ToHashSet();
-        var overdue = outstanding.Where(o => o.DueDate < OperationalKpiCalculator.LocalDate(w.AsOfUtc, w.ReportTimeZoneId)).Select(o => o.Id).ToHashSet();
-        bool Include(ReportRecord r) => metric switch
+        var localToday = OperationalKpiCalculator.LocalDate(w.AsOfUtc, w.ReportTimeZoneId);
+        var obligations = source.Obligations.Where(o => o.Unsettled && o.Status != Wasla.Domain.OperatingFinance.OperatingObligationStatus.Cancelled)
+            .Where(o => metric switch
+            {
+                "AllOutstandingAsOf" => true,
+                "OverdueAsOf" => o.DueDate < localToday,
+                "OutstandingDueInPeriod" or "ProjectedResultForPeriod" => OperationalKpiCalculator.InWindow(o.DueDate, w),
+                _ => false
+            }).ToArray();
+        var supporting = source with { Obligations = obligations };
+        return FinancialRecords(supporting, scope, w with { FromDate = DateOnly.MinValue, ToDate = DateOnly.MaxValue })
+            .Select(r => r with
         {
-            "GrossCollected" => r.ResourceType == "Payment", "Refunds" => r.ResourceType == "Refund",
-            "NetCollected" => r.ResourceType is "Payment" or "Refund", "PaidOperatingExpenses" => r.ResourceType is "OperatingSettlement" or "OperatingReversal",
-            "AllOutstandingAsOf" => r.ResourceType == "OperatingObligation" && open.Contains(r.Id),
-            "OutstandingDueInPeriod" => r.ResourceType == "OperatingObligation" && due.Contains(r.Id),
-            "OverdueAsOf" => r.ResourceType == "OperatingObligation" && overdue.Contains(r.Id),
-            "NetOperatingCashResult" => r.ResourceType != "OperatingObligation", _ => r.ResourceType != "OperatingObligation" || due.Contains(r.Id)
-        };
-        return records.Where(Include).Select(r => r with { SourceRecordId = r.Id, MetricValue = r.Amount *
-            (metric == "Refunds" || metric is "NetOperatingCashResult" or "ProjectedResultForPeriod" && r.ResourceType is not ("Payment" or "Refund") ? -1 : 1) }).ToArray();
+            SourceRecordId = r.Id,
+            MetricValue = r.Amount * (metric == "Refunds" || metric is "NetOperatingCashResult" or "ProjectedResultForPeriod" &&
+                r.ResourceType is not ("Payment" or "Refund") ? -1 : 1)
+        }).ToArray();
     }
     private async Task<ReportRecord[]> PlatformDrilldownAsync(ReportScope scope, string code, ReportingWindow w, string metric, CancellationToken ct)
     {
@@ -44,33 +45,44 @@ internal sealed partial class ReportingQueryService
             "RejectedDoctors" => r.Status == "Rejected", _ => r.Status == "Suspended"
         }).Select(r => r with { MetricValue = 1, SourceRecordId = r.Id }).ToArray();
     }
+    private static readonly HashSet<string> CapacityDrilldownMetrics = ["CapacityMinutes", "UnusedCapacityMinutes",
+        "MaximumDailyPatientCapacity", "BookedUtilization", "ActualServiceUtilization", "SegmentQuotaUtilization"];
     private static readonly HashSet<string> OperationalDrilldownMetrics =
     ["BookingsCreated", "AppointmentsScheduled", "CancellationsByEvent", "CancellationRateScheduledCohort", "ReservationNoShowRate", "TicketNoShowRate",
         "RescheduleEvents", "RescheduledReservations", "ReservationToTicketConversion", "BookingLeadTimeMinutes", "PunctualArrival",
         "CheckIns", "WalkIns", "WalkInShare", "Waiting", "Called", "InProgress", "TicketsCompleted", "TicketsCancelled", "TicketsNoShow",
         "WaitToFirstCall", "WaitToServiceStart", "CallToStart", "ServiceDuration", "CallAttempts", "Recalls", "OperationalExceptions", "FollowUpActivity", "ReceptionActivity"];
+    private static readonly HashSet<string> ReservationOnlyDrilldowns = ["BookingsCreated", "AppointmentsScheduled",
+        "CancellationsByEvent", "CancellationRateScheduledCohort", "ReservationNoShowRate", "RescheduleEvents",
+        "RescheduledReservations", "BookingLeadTimeMinutes"];
+
+    private static bool NeedsReservationFacts(string? metric) => metric is null or "ReservationToTicketConversion" or "PunctualArrival" or "ReceptionActivity" ||
+        ReservationOnlyDrilldowns.Contains(metric) || CapacityDrilldownMetrics.Contains(metric);
+
     private async Task<ReportRecord[]> OperationalDrilldownAsync(ReportScope scope, string metric, OperationalSources source, ReportFilter filter, ReportingWindow w, CancellationToken ct)
     {
-        var original = (await RecordsAsync(scope, "overview", source, filter, w with { FromDate = DateOnly.MinValue, ToDate = DateOnly.MaxValue }, ct))
-            .ToDictionary(r => (r.ResourceType, r.Id));
-        List<ReportRecord> rows = [];
-        if (metric == "ReceptionActivity") return await ReceptionActivityRowsAsync(scope, source, original, w, ct);
-        if (metric is "CapacityMinutes" or "UnusedCapacityMinutes" or "MaximumDailyPatientCapacity" or "BookedUtilization" or "ActualServiceUtilization" or "SegmentQuotaUtilization")
+        if (CapacityDrilldownMetrics.Contains(metric))
             return await CapacityDrilldownAsync(scope, source, filter, w, metric, ct);
         if (metric == "ClinicalWorkflowCompleted") return await ClinicalDrilldownAsync(scope, w, ct);
+        var access = await OperationalDetailAccessAsync(scope, source.Reservations.Count > 0, source.Tickets.Count > 0, ct);
+        if (metric == "ReceptionActivity") return await ReceptionActivityRowsAsync(scope, source, access, w, ct);
         if (metric is "UniqueDoctorPatients" or "NewToDoctorPatients" or "ReturningDoctorPatients" or "PatientRetention90d")
-            return await PatientDrilldownAsync(scope, source, original, w, metric, ct);
+            return await PatientDrilldownAsync(scope, source, access, w, metric, ct);
+        List<ReportRecord> rows = [];
+        var converted = metric == "ReservationToTicketConversion" ? source.Tickets.Where(t => t.ReservationId.HasValue)
+            .Select(t => t.ReservationId!.Value).ToHashSet() : [];
+        var reservationsById = metric == "PunctualArrival" ? source.Reservations.ToDictionary(r => r.Id) : null;
         void Reservation(ReservationReportingFact r, DateOnly basis, decimal? value, decimal? denominator = null,
             ReservationReportingEvent? e = null, string? excluded = null)
         {
-            var row = original[("Reservation", r.Id)];
+            var row = access.Reservation(r);
             rows.Add(row with { Id = e is { Id: var eventId } && eventId != Guid.Empty ? eventId : r.Id, SourceRecordId = r.Id,
                 ResourceType = e == null ? "Reservation" : "ReservationEvent", BusinessDate = basis,
                 RecordedAtUtc = e?.RecordedAtUtc ?? r.CreatedAtUtc, MetricValue = value, MetricDenominator = denominator, ExclusionReasonCode = excluded });
         }
         void Ticket(TicketReportingFact t, DateOnly basis, decimal? value, decimal? denominator = null, TicketReportingEvent? e = null, string? excluded = null)
         {
-            var row = original[("Ticket", t.Id)];
+            var row = access.Ticket(t);
             rows.Add(row with { Id = e is { Id: var eventId } && eventId != Guid.Empty ? eventId : t.Id, SourceRecordId = t.Id,
                 ResourceType = e == null ? "Ticket" : "TicketEvent", BusinessDate = basis, RecordedAtUtc = e?.RecordedAtUtc ?? t.CheckInAtUtc,
                 MetricValue = value, MetricDenominator = denominator, ExclusionReasonCode = excluded });
@@ -94,7 +106,7 @@ internal sealed partial class ReportingQueryService
                     else if (r.GraceMinutes == null) Reservation(r, r.ScheduledBusinessDate, null, excluded: "Report.HistoricalGraceNotRecorded");
                     break;
                 case "ReservationToTicketConversion" when matured:
-                    Reservation(r, r.ScheduledBusinessDate, source.Tickets.Any(t => t.ReservationId == r.Id && t.CheckInAtUtc <= w.AsOfUtc) ? 1 : 0, 1); break;
+                    Reservation(r, r.ScheduledBusinessDate, converted.Contains(r.Id) ? 1 : 0, 1); break;
                 case "BookingLeadTimeMinutes" when created:
                     Reservation(r, r.CreatedBusinessDate, r.OriginalStartUtc >= r.CreatedAtUtc ? (decimal?)(r.OriginalStartUtc.Value - r.CreatedAtUtc).TotalMinutes : null,
                         r.OriginalStartUtc >= r.CreatedAtUtc ? 1 : null, excluded: r.OriginalStartUtc >= r.CreatedAtUtc ? null : "Report.OriginalScheduleNotRecorded"); break;
@@ -153,7 +165,7 @@ internal sealed partial class ReportingQueryService
                     }
                     Ticket(t, t.BusinessDate, value, value != null ? 1 : null, excluded: value == null ? "Report.RequiredLifecycleEventNotRecorded" : null); break;
                 case "PunctualArrival" when t.ReservationId != null:
-                    var reservation = source.Reservations.SingleOrDefault(r => r.Id == t.ReservationId);
+                    var reservation = reservationsById!.GetValueOrDefault(t.ReservationId.Value);
                     var scheduled = reservation?.Events.Where(e => e.EventType == ReservationHistoryEventType.Rescheduled && e.RecordedAtUtc <= t.CheckInAtUtc)
                         .OrderBy(e => e.RecordedAtUtc).LastOrDefault()?.NewStartUtc ?? reservation?.OriginalStartUtc;
                     Ticket(t, t.BusinessDate, scheduled == null ? null : t.CheckInAtUtc <= scheduled.Value.AddMinutes(5) ? 1 : 0,

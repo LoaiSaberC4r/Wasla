@@ -47,22 +47,15 @@ internal sealed partial class ReservationProjectionInvalidationProcessor(
 
         try
         {
-            var practiceIds = claimed.Where(item => item.RefreshAvailability)
-                .Select(item => item.PracticeId).Distinct().ToArray();
-            if (practiceIds.Length != 0)
-            {
-                // RefreshPractices also refreshes the affected doctors' ranking.
-                await projectionRefresher.RefreshPracticesAsync(practiceIds, cancellationToken);
-            }
-
-            var practiceDoctors = claimed.Where(item => item.RefreshAvailability)
-                .Select(item => item.DoctorId).ToHashSet();
-            var doctorIds = claimed.Where(item => item.RefreshPopularity && !practiceDoctors.Contains(item.DoctorId))
+            var availability = claimed.Where(item => item.RefreshAvailability).ToLookup(item => item.PracticeId);
+            var full = availability.Where(group => group.Any(item => item.FullPracticeRefresh || item.BusinessDate == null))
+                .Select(group => group.Key).ToHashSet();
+            var dates = availability.Where(group => !full.Contains(group.Key)).ToDictionary(group => group.Key,
+                group => (IReadOnlyCollection<DateOnly>)group.SelectMany(item => new[] { item.BusinessDate, item.PreviousBusinessDate })
+                    .OfType<DateOnly>().Distinct().Order().ToArray());
+            var doctorIds = claimed.Where(item => item.RefreshPopularity || item.RefreshAvailability)
                 .Select(item => item.DoctorId).Distinct().ToArray();
-            if (doctorIds.Length != 0)
-            {
-                await projectionRefresher.RefreshDoctorsAsync(doctorIds, cancellationToken);
-            }
+            await projectionRefresher.RefreshAffectedAsync(full, dates, doctorIds, cancellationToken);
 
             var processedOnUtc = DateTime.UtcNow;
             await dbContext.ReservationProjectionInvalidations

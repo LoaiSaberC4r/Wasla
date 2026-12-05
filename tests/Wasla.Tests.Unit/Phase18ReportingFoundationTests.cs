@@ -99,6 +99,9 @@ public sealed class Phase18ReportingFoundationTests
             }).ToArray();
         }
         var window = new ReportingWindow(new(2025, 12, 30), new(2026, 2, 3), asOf, asOf.AddDays(20), "Africa/Cairo");
+        var allMetrics = calculator.Calculate(reservations, tickets, window);
+        Assert.All(allMetrics, metric => Assert.Equal(metric,
+            Assert.Single(calculator.Calculate(reservations, tickets, window, metric.MetricCode))));
         var sourceType = typeof(ReportingQueryService).GetNestedType("OperationalSources", BindingFlags.NonPublic)!;
         var source = Activator.CreateInstance(sourceType, [reservations, tickets, 0L]);
         var build = typeof(ReportingQueryService).GetMethod("BuildSeries", BindingFlags.NonPublic | BindingFlags.Instance)!;

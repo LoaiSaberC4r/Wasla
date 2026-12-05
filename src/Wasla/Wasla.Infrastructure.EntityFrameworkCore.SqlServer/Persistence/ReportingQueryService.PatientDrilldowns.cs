@@ -16,7 +16,7 @@ internal sealed partial class ReportingQueryService
             .Select(t => new FirstDoctorVisit(t.PatientId, t.BusinessDate)).First()).ToArrayAsync(ct);
 
     private async Task<ReportRecord[]> PatientDrilldownAsync(ReportScope scope, OperationalSources source,
-        Dictionary<(string ResourceType, Guid Id), ReportRecord> original, ReportingWindow w, string metric, CancellationToken ct)
+        OperationalDetailAccess access, ReportingWindow w, string metric, CancellationToken ct)
     {
         var current = source.Tickets.Where(t => OperationalKpiCalculator.InWindow(t.BusinessDate, w)).GroupBy(t => t.PatientId)
             .ToDictionary(g => g.Key, g => g.OrderBy(t => t.CheckInAtUtc).First());
@@ -34,10 +34,10 @@ internal sealed partial class ReportingQueryService
                 MetricValue: current.ContainsKey(t.PatientId) ? 1 : 0, MetricDenominator: 1, SourceRecordId: t.Id)).ToArray();
         }
         var ids = current.Keys.ToArray();
-        var first = await FirstDoctorVisitsAsync(scope, ids, w.AsOfUtc, false, ct);
-        var selected = metric == "UniqueDoctorPatients" ? ids.ToHashSet() : first.Where(p => metric == "NewToDoctorPatients"
+        var selected = metric == "UniqueDoctorPatients" ? ids.ToHashSet() :
+            (await FirstDoctorVisitsAsync(scope, ids, w.AsOfUtc, false, ct)).Where(p => metric == "NewToDoctorPatients"
             ? OperationalKpiCalculator.InWindow(p.BusinessDate, w) : p.BusinessDate < w.FromDate).Select(p => p.PatientId).ToHashSet();
-        return current.Where(c => selected.Contains(c.Key)).Select(c => original[("Ticket", c.Value.Id)] with { ResourceType = "PatientActivityCohort", MetricValue = 1, SourceRecordId = c.Value.Id }).ToArray();
+        return current.Where(c => selected.Contains(c.Key)).Select(c => access.Ticket(c.Value) with { ResourceType = "PatientActivityCohort", MetricValue = 1, SourceRecordId = c.Value.Id }).ToArray();
     }
     private async Task<IReadOnlyDictionary<Guid, ReportMetric[]>> PracticePatientMetricsAsync(ReportScope scope,
         OperationalSources source, ReportingWindow w, bool export, CancellationToken ct)

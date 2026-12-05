@@ -13,16 +13,28 @@ internal sealed class DrugCatalogImportService(WaslaDbContext db) : IDrugCatalog
     {
         var parsed = DrugImportParser.Parse(file);
         if (parsed.IsFailure) return Result<DrugCatalogImportBatch>.Fail(parsed.Errors);
-        // Full materialization is restricted to controlled imports, never runtime Doctor search.
-        var existing = await db.DrugCatalogs.AsNoTracking().ToArrayAsync(ct);
-        var identities = existing.Where(d => d.SourceIdentityFingerprint is not null).ToDictionary(d => d.SourceIdentityFingerprint!, StringComparer.Ordinal);
-        var names = existing.ToLookup(d => d.NormalizedCommercialNameEn, StringComparer.Ordinal);
-        var scientific = existing.Where(d => !string.IsNullOrWhiteSpace(d.NormalizedScientificName) && !string.IsNullOrWhiteSpace(d.NormalizedManufacturer))
-            .ToLookup(d => (d.NormalizedScientificName, d.NormalizedManufacturer));
+        var matches = db.DrugCatalogs.AsNoTracking();
+        var fingerprints = parsed.Value.Select(row => row.IdentityFingerprint).Distinct().ToArray();
+        var identities = await matches.Where(drug => drug.SourceIdentityFingerprint != null &&
+                EF.Parameter(fingerprints).Contains(drug.SourceIdentityFingerprint))
+            .Select(drug => new { drug.Id, drug.SourceIdentityFingerprint, drug.SourceContentHash,
+                drug.IsPriceManuallyOverridden, drug.RowVersion })
+            .ToDictionaryAsync(drug => drug.SourceIdentityFingerprint!, StringComparer.Ordinal, ct);
+        var commercialNames = parsed.Value.Select(row => MedicationText.Normalize(row.Data.CommercialNameEn)).Distinct().ToArray();
+        var scientificNames = parsed.Value.Where(row => !string.IsNullOrWhiteSpace(row.Data.ScientificName) &&
+                !string.IsNullOrWhiteSpace(row.Data.Manufacturer))
+            .Select(row => MedicationText.Normalize(row.Data.ScientificName)).Distinct().ToArray();
+        var names = (await matches.Where(drug => EF.Parameter(commercialNames).Contains(drug.NormalizedCommercialNameEn))
+            .Select(drug => drug.NormalizedCommercialNameEn).ToArrayAsync(ct)).ToHashSet(StringComparer.Ordinal);
+        var scientific = (await matches.Where(drug => drug.NormalizedScientificName != "" &&
+                drug.NormalizedManufacturer != "" && EF.Parameter(scientificNames).Contains(drug.NormalizedScientificName))
+            .Select(drug => new { drug.NormalizedScientificName, drug.NormalizedManufacturer }).ToArrayAsync(ct))
+            .Select(drug => (drug.NormalizedScientificName, drug.NormalizedManufacturer)).ToHashSet();
         var seenContent = new HashSet<string>(StringComparer.Ordinal); var seenIdentity = new HashSet<string>(StringComparer.Ordinal);
         var batch = DrugCatalogImportBatch.Stage(Convert.ToHexString(SHA256.HashData(file)), sourceVersion, commit, actor, now);
         foreach (var row in parsed.Value)
         {
+            ct.ThrowIfCancellationRequested();
             identities.TryGetValue(row.IdentityFingerprint, out var match);
             DrugImportChangeType change;
             if (!seenContent.Add(row.ContentHash)) change = DrugImportChangeType.ExactDuplicate;
@@ -32,16 +44,19 @@ internal sealed class DrugCatalogImportService(WaslaDbContext db) : IDrugCatalog
                     match.IsPriceManuallyOverridden ? DrugImportChangeType.PossibleDuplicate : DrugImportChangeType.PriceChange;
             else
             {
-                var candidates = names[MedicationText.Normalize(row.Data.CommercialNameEn)].ToArray();
-                if (candidates.Length == 0 && !string.IsNullOrWhiteSpace(row.Data.ScientificName) && !string.IsNullOrWhiteSpace(row.Data.Manufacturer))
-                    candidates = scientific[(MedicationText.Normalize(row.Data.ScientificName), MedicationText.Normalize(row.Data.Manufacturer))].ToArray();
+                var hasCandidate = names.Contains(MedicationText.Normalize(row.Data.CommercialNameEn)) ||
+                    (!string.IsNullOrWhiteSpace(row.Data.ScientificName) && !string.IsNullOrWhiteSpace(row.Data.Manufacturer) &&
+                        scientific.Contains((MedicationText.Normalize(row.Data.ScientificName), MedicationText.Normalize(row.Data.Manufacturer))));
                 // Clinical identity candidates are staged and never overwrite or merge existing data.
-                change = candidates.Length > 0 ? DrugImportChangeType.PossibleDuplicate :
+                change = hasCandidate ? DrugImportChangeType.PossibleDuplicate :
                     DrugCatalog.InitialStatus(row.Data).Status == DrugCatalogStatus.NeedsReview ? DrugImportChangeType.NeedsReview : DrugImportChangeType.New;
             }
             batch.AddRecord(row.RowNumber, row.Data, row.IdentityFingerprint, row.ContentHash, change, match?.Id, match?.RowVersion, now);
         }
-        foreach (var drug in existing.Where(d => d.OriginType == DrugOriginType.MedicianDB && d.SourceIdentityFingerprint is not null && !seenIdentity.Contains(d.SourceIdentityFingerprint)))
+        var seen = seenIdentity.ToArray();
+        var missing = await matches.Where(drug => drug.OriginType == DrugOriginType.MedicianDB &&
+                drug.SourceIdentityFingerprint != null && !EF.Parameter(seen).Contains(drug.SourceIdentityFingerprint)).ToArrayAsync(ct);
+        foreach (var drug in missing)
             batch.AddRecord(0, drug.Data(), drug.SourceIdentityFingerprint!, drug.SourceContentHash ?? string.Empty,
                 DrugImportChangeType.MissingFromSource, drug.Id, drug.RowVersion, now);
         db.DrugCatalogImportBatches.Add(batch);
@@ -54,16 +69,25 @@ internal sealed class DrugCatalogImportService(WaslaDbContext db) : IDrugCatalog
         if (batch is null) return Result<DrugCatalogImportBatch>.Fail(MedicationErrors.NotFound("DrugCatalogImport.BatchNotFound"));
         if (batch.Status == DrugImportStatus.Applied) return Result<DrugCatalogImportBatch>.Ok(batch);
         if (batch.Status != DrugImportStatus.Staged) return Result<DrugCatalogImportBatch>.Fail(MedicationErrors.Conflict("DrugCatalogImport.BatchNotReady"));
-        var drugs = await db.DrugCatalogs.ToArrayAsync(ct);
+        var input = batch.Records.Where(r => r.SourceRowNumber > 0).OrderBy(r => r.SourceRowNumber).ToArray();
+        var sourceIdentities = input.Select(r => r.IdentityFingerprint).Distinct().ToArray();
+        var matchedIds = batch.Records.Where(r => r.MatchedDrugCatalogId.HasValue)
+            .Select(r => r.MatchedDrugCatalogId!.Value).Distinct().ToArray();
+        var drugs = await db.DrugCatalogs.Where(drug => EF.Parameter(matchedIds).Contains(drug.Id) ||
+            (drug.OriginType == DrugOriginType.MedicianDB && drug.SourceIdentityFingerprint != null &&
+                drug.IsMissingFromLatestSource == EF.Parameter(sourceIdentities).Contains(drug.SourceIdentityFingerprint))).ToArrayAsync(ct);
         var byId = drugs.ToDictionary(d => d.Id);
-        var identities = drugs.Where(d => d.SourceIdentityFingerprint is not null).ToDictionary(d => d.SourceIdentityFingerprint!, StringComparer.Ordinal);
+        var identities = (await db.DrugCatalogs.AsNoTracking()
+            .Where(drug => drug.SourceIdentityFingerprint != null && EF.Parameter(sourceIdentities).Contains(drug.SourceIdentityFingerprint))
+            .Select(drug => drug.SourceIdentityFingerprint!).ToArrayAsync(ct)).ToHashSet(StringComparer.Ordinal);
+        var sourceIdentitySet = sourceIdentities.ToHashSet(StringComparer.Ordinal);
         // A preview is a reviewable plan. Catalog changes after staging require a new preview.
         foreach (var row in batch.Records.Where(r => r.MatchedDrugCatalogId is not null))
             if (!byId.TryGetValue(row.MatchedDrugCatalogId!.Value, out var drug) || row.MatchedRowVersion is null || !drug.RowVersion.SequenceEqual(row.MatchedRowVersion))
                 return Result<DrugCatalogImportBatch>.Fail(MedicationErrors.Conflict("DrugCatalogImport.ConcurrencyConflict"));
-        var input = batch.Records.Where(r => r.SourceRowNumber > 0).OrderBy(r => r.SourceRowNumber).ToArray();
         foreach (var row in input)
         {
+            ct.ThrowIfCancellationRequested();
             if (row.ChangeType == DrugImportChangeType.ExactDuplicate) continue;
             if (row.MatchedDrugCatalogId is { } matched)
             {
@@ -71,7 +95,7 @@ internal sealed class DrugCatalogImportService(WaslaDbContext db) : IDrugCatalog
                 if (row.ChangeType == DrugImportChangeType.PriceChange) drug.ApplyImportPrice(row.PriceEgp, row.ContentHash, actor, now);
                 drug.MarkSourcePresence(true, batchId, actor, now); continue;
             }
-            if (identities.ContainsKey(row.IdentityFingerprint))
+            if (identities.Contains(row.IdentityFingerprint))
             {
                 // A second price variant of the same identity is retained in staging for review.
                 if (row.ChangeType == DrugImportChangeType.PossibleDuplicate) continue;
@@ -85,11 +109,10 @@ internal sealed class DrugCatalogImportService(WaslaDbContext db) : IDrugCatalog
                 // A review candidate is not automatically prescribable; it preserves the complete source row.
                 created.Value.RequireImportReview(actor, now);
             }
-            identities.Add(row.IdentityFingerprint, created.Value); db.DrugCatalogs.Add(created.Value);
+            identities.Add(row.IdentityFingerprint); db.DrugCatalogs.Add(created.Value);
         }
-        var sourceIdentities = input.Select(r => r.IdentityFingerprint).ToHashSet(StringComparer.Ordinal);
         foreach (var drug in drugs.Where(d => d.OriginType == DrugOriginType.MedicianDB && d.SourceIdentityFingerprint is not null))
-            drug.MarkSourcePresence(sourceIdentities.Contains(drug.SourceIdentityFingerprint!), batchId, actor, now);
+            drug.MarkSourcePresence(sourceIdentitySet.Contains(drug.SourceIdentityFingerprint!), batchId, actor, now);
         var applied = batch.MarkApplied(now);
         if (applied.IsFailure) return Result<DrugCatalogImportBatch>.Fail(applied.Errors);
         // EF batches statements; no per-record SaveChanges and no runtime source/network dependency.

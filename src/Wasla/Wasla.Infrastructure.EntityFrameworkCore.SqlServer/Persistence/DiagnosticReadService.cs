@@ -160,9 +160,12 @@ internal sealed class DiagnosticReadService(WaslaDbContext db) : IDiagnosticRead
         var d = await db.Doctors.AsNoTracking().Where(x => x.Id == r.DoctorId).Select(x => new ClinicalPartyResponse(x.Id, x.NameAr, x.NameEn)).SingleAsync(ct);
         var practice = await db.DoctorPractices.AsNoTracking().Where(x => x.Id == r.DoctorPracticeId).Select(x => new ClinicalPartyResponse(x.Id, x.NameAr, x.NameEn)).SingleAsync(ct);
         var items = await db.Set<LabRequestItem>().AsNoTracking().Where(x => x.RequestId == id).OrderBy(x => x.Id).ToArrayAsync(ct);
-        var results = await LabResults(owner, patient, p).Where(x => x.RequestId == id).Include(x => x.Versions.Where(v => v.Status == DiagnosticVersionStatus.Finalized)).ThenInclude(v => v.Attachments)
+        var results = !Has(p, patient ? "LabResults.ViewOwnCurrent" : "LabResults.ViewOwn") ? [] :
+            await LabResults(owner, patient, p).Where(x => x.RequestId == id &&
+                db.Set<LabResultVersion>().Any(v => v.ResultId == x.Id && v.VersionNumber == x.CurrentVersionNumber &&
+                    v.Status == DiagnosticVersionStatus.Finalized)).Include(x => x.Versions.Where(v => v.Status == DiagnosticVersionStatus.Finalized)).ThenInclude(v => v.Attachments)
             .Include(x => x.Versions.Where(v => v.Status == DiagnosticVersionStatus.Finalized)).ThenInclude(v => v.Coverage).AsSplitQuery().ToArrayAsync(ct);
-        var submissions = await LabSubmissions(owner, patient, p).Where(x => x.RequestId == id).OrderBy(x => x.SubmittedAtUtc)
+        var submissions = !Has(p, "LabResultSubmissions.ViewOwn") ? [] : await LabSubmissions(owner, patient, p).Where(x => x.RequestId == id).OrderBy(x => x.SubmittedAtUtc)
             .Select(x => new DiagnosticSubmissionSummary(x.Id, x.RequestId, x.Status, x.SubmittedAtUtc)).ToArrayAsync(ct);
         var draft = r.Status == DiagnosticRequestStatus.Draft;
         var manage = !patient && draft && Has(p, "LabRequests.ManageOwnDraft"); var cancel = !patient && !draft && Has(p, "LabRequests.CancelOwn");
@@ -170,8 +173,8 @@ internal sealed class DiagnosticReadService(WaslaDbContext db) : IDiagnosticRead
             items.Select(i => new DiagnosticItemResponse(i.Id, i.NameArSnapshot, i.NameEnSnapshot, i.LoincCodeSnapshot, i.ModalitySnapshot, i.AnatomicLocationSnapshot, i.LateralitySnapshot, i.DoctorInstructions, i.Status, i.CancellationReason,
                 new(manage, manage, cancel && i.Status == DiagnosticItemStatus.Requested, i.Status == DiagnosticItemStatus.Completed), patient ? null : i.CatalogId, patient ? null : i.CatalogRequestId)).ToArray(),
             new(manage, cancel && items.Any(i => i.Status == DiagnosticItemStatus.Requested), !patient && !draft && items.Any(i => i.Status == DiagnosticItemStatus.Requested) && Has(p, "LabResults.UploadOwn")),
-            Has(p, patient ? "LabResults.ViewOwnCurrent" : "LabResults.ViewOwn") ? results.Where(x => x.Current is not null).Select(x => MapLabResult(x, p, patient)).ToArray() : [],
-            Has(p, "LabResultSubmissions.ViewOwn") ? submissions : [], patient ? null : r.PostVisitReason);
+            results.Where(x => x.Current is not null).Select(x => MapLabResult(x, p, patient)).ToArray(),
+            submissions, patient ? null : r.PostVisitReason);
     }
     private static DiagnosticVersionResponse MapLabVersion(LabResultVersion v, bool patient)
         => new(v.Id, v.VersionNumber, v.Status, v.ExternalProviderName, v.ExternalReportDate, v.OriginallyUploadedBy, v.OriginallyUploadedAtUtc, v.ReviewedByDoctorId, v.ReviewedAtUtc,
@@ -344,9 +347,12 @@ internal sealed class DiagnosticReadService(WaslaDbContext db) : IDiagnosticRead
         var d = await db.Doctors.AsNoTracking().Where(x => x.Id == r.DoctorId).Select(x => new ClinicalPartyResponse(x.Id, x.NameAr, x.NameEn)).SingleAsync(ct);
         var practice = await db.DoctorPractices.AsNoTracking().Where(x => x.Id == r.DoctorPracticeId).Select(x => new ClinicalPartyResponse(x.Id, x.NameAr, x.NameEn)).SingleAsync(ct);
         var items = await db.Set<RadiologyRequestItem>().AsNoTracking().Where(x => x.RequestId == id).OrderBy(x => x.Id).ToArrayAsync(ct);
-        var results = await RadiologyResults(owner, patient, p).Where(x => x.RequestId == id).Include(x => x.Versions.Where(v => v.Status == DiagnosticVersionStatus.Finalized)).ThenInclude(v => v.Attachments)
+        var results = !Has(p, patient ? "RadiologyResults.ViewOwnCurrent" : "RadiologyResults.ViewOwn") ? [] :
+            await RadiologyResults(owner, patient, p).Where(x => x.RequestId == id &&
+                db.Set<RadiologyResultVersion>().Any(v => v.ResultId == x.Id && v.VersionNumber == x.CurrentVersionNumber &&
+                    v.Status == DiagnosticVersionStatus.Finalized)).Include(x => x.Versions.Where(v => v.Status == DiagnosticVersionStatus.Finalized)).ThenInclude(v => v.Attachments)
             .Include(x => x.Versions.Where(v => v.Status == DiagnosticVersionStatus.Finalized)).ThenInclude(v => v.Coverage).AsSplitQuery().ToArrayAsync(ct);
-        var submissions = await RadiologySubmissions(owner, patient, p).Where(x => x.RequestId == id).OrderBy(x => x.SubmittedAtUtc)
+        var submissions = !Has(p, "RadiologyResultSubmissions.ViewOwn") ? [] : await RadiologySubmissions(owner, patient, p).Where(x => x.RequestId == id).OrderBy(x => x.SubmittedAtUtc)
             .Select(x => new DiagnosticSubmissionSummary(x.Id, x.RequestId, x.Status, x.SubmittedAtUtc)).ToArrayAsync(ct);
         var draft = r.Status == DiagnosticRequestStatus.Draft;
         var manage = !patient && draft && Has(p, "RadiologyRequests.ManageOwnDraft"); var cancel = !patient && !draft && Has(p, "RadiologyRequests.CancelOwn");
@@ -354,8 +360,8 @@ internal sealed class DiagnosticReadService(WaslaDbContext db) : IDiagnosticRead
             items.Select(i => new DiagnosticItemResponse(i.Id, i.NameArSnapshot, i.NameEnSnapshot, i.LoincCodeSnapshot, i.ModalitySnapshot, i.AnatomicLocationSnapshot, i.LateralitySnapshot, i.DoctorInstructions, i.Status, i.CancellationReason,
                 new(manage, manage, cancel && i.Status == DiagnosticItemStatus.Requested, i.Status == DiagnosticItemStatus.Completed), patient ? null : i.CatalogId, patient ? null : i.CatalogRequestId)).ToArray(),
             new(manage, cancel && items.Any(i => i.Status == DiagnosticItemStatus.Requested), !patient && !draft && items.Any(i => i.Status == DiagnosticItemStatus.Requested) && Has(p, "RadiologyResults.UploadOwn")),
-            Has(p, patient ? "RadiologyResults.ViewOwnCurrent" : "RadiologyResults.ViewOwn") ? results.Where(x => x.Current is not null).Select(x => MapRadiologyResult(x, p, patient)).ToArray() : [],
-            Has(p, "RadiologyResultSubmissions.ViewOwn") ? submissions : [], patient ? null : r.PostVisitReason);
+            results.Where(x => x.Current is not null).Select(x => MapRadiologyResult(x, p, patient)).ToArray(),
+            submissions, patient ? null : r.PostVisitReason);
     }
     private static DiagnosticVersionResponse MapRadiologyVersion(RadiologyResultVersion v, bool patient)
         => new(v.Id, v.VersionNumber, v.Status, v.ExternalProviderName, v.ExternalReportDate, v.OriginallyUploadedBy, v.OriginallyUploadedAtUtc, v.ReviewedByDoctorId, v.ReviewedAtUtc,

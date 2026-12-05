@@ -7,6 +7,7 @@ public sealed class EmailOutboxOptions
     public bool Enabled { get; set; } = true;
     public int PollingIntervalSeconds { get; set; } = 15;
     public int BatchSize { get; set; } = 20;
+    public int MaximumConcurrentDeliveries { get; set; } = 1;
     public int MaxAttempts { get; set; } = 5;
     public int ClaimLeaseSeconds { get; set; } = 300;
 }

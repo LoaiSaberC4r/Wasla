@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Email;
 using Wasla.Domain.Doctors;
 using Wasla.Domain.Patients;
@@ -156,46 +157,71 @@ public sealed partial class WaslaDbContext(DbContextOptions<WaslaDbContext> opti
     public DbSet<ReceptionPracticeAssignmentPermission> ReceptionPracticeAssignmentPermissions
         => Set<ReceptionPracticeAssignmentPermission>();
 
+    // Keep EF synchronous callers on the same guarded persistence path. Application workflows use SaveChangesAsync.
     public override int SaveChanges(bool acceptAllChangesOnSuccess)
         => SaveChangesAsync(acceptAllChangesOnSuccess, CancellationToken.None).GetAwaiter().GetResult();
 
     public override async Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
     {
-        await using var notificationTransaction = HasNotificationSourceChanges && Database.CurrentTransaction is null
+        var tracked = ChangeTracker.Entries().ToArray();
+        var initialChanges = tracked.Where(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted).ToArray();
+        await using var notificationTransaction = HasNotificationSourceChanges(initialChanges) && Database.CurrentTransaction is null
             ? await Database.BeginTransactionAsync(cancellationToken) : null;
-        await CaptureNotificationsAsync(cancellationToken);
-        await CaptureVerifiedNotificationContactsAsync(cancellationToken);
-        var hasNewArchiveIdentities = HasNewArchiveIdentities;
+        await CaptureNotificationsAsync(initialChanges, cancellationToken);
+        if (initialChanges.Any(e => e.Entity is PatientOnboardingChallenge))
+            await CaptureVerifiedNotificationContactsAsync(cancellationToken);
+        var hasNewArchiveIdentities = initialChanges.Any(e => e.State == EntityState.Added && e.Entity is Ticket or Reservation);
         await using var identityTransaction = hasNewArchiveIdentities && Database.CurrentTransaction is null
             ? await Database.BeginTransactionAsync(cancellationToken) : null;
-        if (ChangeTracker.Entries<PatientClaimHistory>().Any(e => e.State is EntityState.Modified or EntityState.Deleted) ||
-            ChangeTracker.Entries<AccountRecoveryHistory>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))
+        if (initialChanges.Any(e => e.State is EntityState.Modified or EntityState.Deleted &&
+            e.Entity is PatientClaimHistory or AccountRecoveryHistory))
             throw new InvalidOperationException("Patient claim history is append-only; aggregate retention uses the restricted worker.");
-        PrepareArchiveIdentities();
-        await CaptureArchiveGovernanceAsync(cancellationToken);
-        var diagnosticCorrection = ChangeTracker.Entries<LabResultVersion>().Any(e => e.State == EntityState.Modified && e.Entity.Status == DiagnosticVersionStatus.Superseded) ||
-            ChangeTracker.Entries<RadiologyResultVersion>().Any(e => e.State == EntityState.Modified && e.Entity.Status == DiagnosticVersionStatus.Superseded);
+        PrepareArchiveIdentities(tracked, initialChanges);
+        if (initialChanges.Any(e => e.Entity is RolePermission or ReceptionPracticeAssignment or ReceptionPracticeAssignmentPermission))
+            await CaptureArchiveGovernanceAsync(cancellationToken);
+        var diagnosticCorrection = initialChanges.Any(e => e.State == EntityState.Modified &&
+            e.Entity is LabResultVersion { Status: DiagnosticVersionStatus.Superseded } or
+                RadiologyResultVersion { Status: DiagnosticVersionStatus.Superseded });
         await using var diagnosticTransaction = diagnosticCorrection && Database.CurrentTransaction is null
             ? await Database.BeginTransactionAsync(cancellationToken) : null;
-        var reportingPractices = ChangedReportingPractices();
+        var reportingPractices = ChangedReportingPractices(initialChanges);
         await using var reportingTransaction = reportingPractices.Length > 0 && Database.CurrentTransaction is null
             ? await Database.BeginTransactionAsync(cancellationToken) : null;
-        await SynchronizeFollowUpReleasesAsync(cancellationToken);
-        await SynchronizeMedicalRecordExpiryAsync(cancellationToken);
-        await PrepareFamilyMedicalAsync(cancellationToken);
-        await GuardCompletedDiagnosisDeletionAsync(cancellationToken);
-        await GuardPrescriptionHistoryAsync(cancellationToken);
-        await GuardDiagnosticContentAsync(cancellationToken);
-        await GuardDiagnosticHistoryAsync(cancellationToken);
-        AddDiagnosticDraftHistory();
-        EnsureFinancialHistoryIsAppendOnly();
+        if (initialChanges.Any(e => e.State == EntityState.Modified && e.Entity is Ticket or Reservation))
+            await SynchronizeFollowUpReleasesAsync(cancellationToken);
+        if (initialChanges.Any(e => e.State == EntityState.Modified && e.Entity is Ticket) ||
+            tracked.Any(e => e.Entity is HiddenEncounterAccessRequest or HiddenEncounterAccessRequestHistory))
+            await SynchronizeMedicalRecordExpiryAsync(cancellationToken);
+        await PrepareFamilyMedicalAsync(tracked, initialChanges, cancellationToken);
+
+        // Release/expiry and family preparation can attach or modify dependent records.
+        // Reclassify after those stages before running the remaining invariants.
+        var guardedEntries = ChangeTracker.Entries().ToArray();
+        var guardedChanges = guardedEntries.Where(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted).ToArray();
+        if (guardedChanges.Any(e => e.State == EntityState.Deleted && e.Entity is Diagnosis))
+            await GuardCompletedDiagnosisDeletionAsync(cancellationToken);
+        if (guardedChanges.Any(e => e.Entity is Prescription or PrescriptionVersion or PrescriptionItem))
+            await GuardPrescriptionHistoryAsync(cancellationToken);
+        if (guardedChanges.Any(e => e.Entity is LabRequest or RadiologyRequest or LabRequestItem or RadiologyRequestItem or
+            LabResult or RadiologyResult or PatientLabResultSubmission or PatientRadiologyResultSubmission or
+            LabCatalogImportBatch or RadiologyCatalogImportBatch or LabCatalogImportRecord or RadiologyCatalogImportRecord or
+            LabResultCoverage or RadiologyResultCoverage or LabResultAttachment or RadiologyResultAttachment or
+            PatientLabResultSubmissionAttachment or PatientRadiologyResultSubmissionAttachment))
+            await GuardDiagnosticContentAsync(cancellationToken);
+        await GuardDiagnosticHistoryAsync(guardedChanges, cancellationToken);
+        if (guardedEntries.Any(e => e.Entity is LabRequest or RadiologyRequest))
+            AddDiagnosticDraftHistory();
+        EnsureFinancialHistoryIsAppendOnly(guardedChanges);
         await CaptureReportingPoliciesAsync(reportingPractices, cancellationToken);
-        EnsureOperatingFinanceIsAppendOnly();
-        AddPrescriptionAuditEvents();
-        var trackedVisibility = ChangeTracker.Entries<EncounterVisibilityHistory>().Select(e => e.Entity.Id).ToHashSet();
-        Set<EncounterVisibilityHistory>().AddRange(ChangeTracker.Entries<MedicalEncounter>().SelectMany(e => e.Entity.VisibilityHistory).Where(h => !trackedVisibility.Contains(h.Id)).ToArray());
-        if (ChangeTracker.Entries<EncounterVisibilityHistory>().Any(e => e.State is EntityState.Modified or EntityState.Deleted))
+        EnsureOperatingFinanceIsAppendOnly(guardedChanges);
+        if (guardedEntries.Any(e => e.Entity is Prescription))
+            AddPrescriptionAuditEvents();
+        if (guardedChanges.Any(e => e.State is EntityState.Modified or EntityState.Deleted && e.Entity is EncounterVisibilityHistory))
             throw new InvalidOperationException("Visibility history is immutable.");
+        var trackedVisibility = guardedEntries.Select(e => e.Entity).OfType<EncounterVisibilityHistory>().Select(h => h.Id).ToHashSet();
+        var missingVisibility = guardedEntries.Select(e => e.Entity).OfType<MedicalEncounter>()
+            .SelectMany(e => e.VisibilityHistory).Where(h => trackedVisibility.Add(h.Id)).ToArray();
+        if (missingVisibility.Length > 0) Set<EncounterVisibilityHistory>().AddRange(missingVisibility);
         PrepareSqliteRowVersions();
         // Release the filtered current-version key before acquiring it for the correction.
         var superseded = ChangeTracker.Entries<PrescriptionVersion>().Where(e => e.State == EntityState.Modified &&
@@ -214,20 +240,31 @@ public sealed partial class WaslaDbContext(DbContextOptions<WaslaDbContext> opti
         if (reportingPractices.Length > 0 || hasNewArchiveIdentities)
         {
             var observedNow = reportingClock?.UtcNow ?? DateTime.UtcNow;
+            var reservationDates = ChangeTracker.Entries<Reservation>().ToLookup(x => x.Entity.DoctorPracticeId, x => x.Entity.BusinessDate);
             var observedPractices = reportingPractices.Concat(ChangeTracker.Entries<Ticket>().Select(x => x.Entity.DoctorPracticeId))
-                .Concat(ChangeTracker.Entries<Reservation>().Select(x => x.Entity.DoctorPracticeId)).Distinct().ToArray();
-            foreach (var practiceId in observedPractices)
+                .Concat(reservationDates.Select(group => group.Key)).Distinct();
+            foreach (var practices in observedPractices.Chunk(100))
             {
-                var config = await DoctorPracticeConfigurations.AsNoTracking().SingleOrDefaultAsync(x => x.DoctorPracticeId == practiceId, cancellationToken);
-                if (config == null || !TimeZoneInfo.TryFindSystemTimeZoneById(config.TimeZoneId, out var zone)) continue;
-                var currentDay = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(observedNow, DateTimeKind.Utc), zone));
-                var dates = await PracticeOperationalDays.AsNoTracking().Where(x => x.DoctorPracticeId == practiceId && x.ClosedAtUtc == null && x.EndsAtUtc > observedNow)
-                    .Select(x => x.BusinessDate).ToArrayAsync(cancellationToken);
-                foreach (var businessDate in dates.Append(currentDay).Concat(ChangeTracker.Entries<Reservation>().Where(x => x.Entity.DoctorPracticeId == practiceId).Select(x => x.Entity.BusinessDate)).Distinct())
-                    await ArchiveOperationalDays.ObserveAsync(this, practiceId, businessDate, observedNow, cancellationToken);
+                var timeZones = await DoctorPracticeConfigurations.AsNoTracking()
+                    .Where(x => practices.Contains(x.DoctorPracticeId)).Select(x => new { x.DoctorPracticeId, x.TimeZoneId })
+                    .ToDictionaryAsync(x => x.DoctorPracticeId, x => x.TimeZoneId, cancellationToken);
+                var openDays = await PracticeOperationalDays.AsNoTracking()
+                    .Where(x => practices.Contains(x.DoctorPracticeId) && x.ClosedAtUtc == null && x.EndsAtUtc > observedNow)
+                    .Select(x => new { x.DoctorPracticeId, x.BusinessDate }).ToArrayAsync(cancellationToken);
+                var dates = openDays.ToLookup(x => x.DoctorPracticeId, x => x.BusinessDate);
+                foreach (var practiceId in practices)
+                {
+                    if (!timeZones.TryGetValue(practiceId, out var timezone) || !TimeZoneInfo.TryFindSystemTimeZoneById(timezone, out var zone)) continue;
+                    var currentDay = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(observedNow, DateTimeKind.Utc), zone));
+                    foreach (var businessDate in dates[practiceId].Append(currentDay).Concat(reservationDates[practiceId]).Distinct())
+                        await ArchiveOperationalDays.ObserveAsync(this, practiceId, businessDate, observedNow, cancellationToken);
+                }
             }
-            PrepareSqliteRowVersions();
-            result += await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+            if (!acceptAllChangesOnSuccess || ChangeTracker.HasChanges())
+            {
+                PrepareSqliteRowVersions();
+                result += await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+            }
         }
         if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
         if (diagnosticTransaction is not null) await diagnosticTransaction.CommitAsync(cancellationToken);
@@ -244,53 +281,57 @@ public sealed partial class WaslaDbContext(DbContextOptions<WaslaDbContext> opti
         var trackedRadiology = ChangeTracker.Entries<RadiologyRequestHistory>().Select(e => e.Entity.Id).ToHashSet();
         Set<RadiologyRequestHistory>().AddRange(ChangeTracker.Entries<RadiologyRequest>().SelectMany(e => e.Entity.History).Where(e => !trackedRadiology.Contains(e.Id)).ToArray());
     }
-    private async Task GuardDiagnosticHistoryAsync(CancellationToken ct)
+    private async Task GuardDiagnosticHistoryAsync(EntityEntry[] changes, CancellationToken ct)
     {
-        foreach (var entry in ChangeTracker.Entries())
+        foreach (var entry in changes)
         {
             if (entry.State is EntityState.Modified or EntityState.Deleted && entry.Entity is LabTestCatalogHistory or LabCatalogRequestHistory or LabRequestHistory or LabResultHistory or LabResultCoverage or PatientLabResultSubmissionHistory or LabResultAttachment or PatientLabResultSubmissionAttachment or LabCatalogImportRecord or RadiologyProcedureCatalogHistory or RadiologyCatalogRequestHistory or RadiologyRequestHistory or RadiologyResultHistory or RadiologyResultCoverage or PatientRadiologyResultSubmissionHistory or RadiologyResultAttachment or PatientRadiologyResultSubmissionAttachment or RadiologyCatalogImportRecord)
                 throw new InvalidOperationException("Diagnostic history is immutable.");
             if (entry.State == EntityState.Deleted && entry.Entity is LabTestCatalog or RadiologyProcedureCatalog or LabCatalogRequest or RadiologyCatalogRequest or LabResult or RadiologyResult or PatientLabResultSubmission or PatientRadiologyResultSubmission or LabCatalogImportBatch or RadiologyCatalogImportBatch)
                 throw new InvalidOperationException("Diagnostic records cannot be deleted.");
         }
-        foreach (var entry in ChangeTracker.Entries<LabRequest>().Where(e => e.State == EntityState.Deleted))
-            if (entry.Entity.Status != DiagnosticRequestStatus.Draft || entry.Entity.Items.Count != 0)
+        foreach (var request in changes.Where(e => e.State == EntityState.Deleted).Select(e => e.Entity).OfType<LabRequest>())
+            if (request.Status != DiagnosticRequestStatus.Draft || request.Items.Count != 0)
                 throw new InvalidOperationException("Issued diagnostic orders cannot be deleted.");
-        foreach (var entry in ChangeTracker.Entries<LabResultVersion>())
+        foreach (var entry in changes.Where(e => e.Entity is LabResultVersion))
         {
             if (entry.State == EntityState.Deleted) throw new InvalidOperationException("Result versions cannot be deleted.");
             if (entry.State != EntityState.Modified) continue;
-            var original = entry.Property(x => x.Status).OriginalValue;
-            var allowed = original == DiagnosticVersionStatus.Finalized && entry.Entity.Status is DiagnosticVersionStatus.Superseded or DiagnosticVersionStatus.Voided;
-            var fields = entry.Entity.Status == DiagnosticVersionStatus.Superseded ? new[] { "Status" } : new[] { "Status", "VoidReason", "VoidedAtUtc" };
+            var entity = (LabResultVersion)entry.Entity;
+            var status = entry.Property(nameof(LabResultVersion.Status));
+            var original = (DiagnosticVersionStatus)status.OriginalValue!;
+            var allowed = original == DiagnosticVersionStatus.Finalized && entity.Status is DiagnosticVersionStatus.Superseded or DiagnosticVersionStatus.Voided;
+            var fields = entity.Status == DiagnosticVersionStatus.Superseded ? new[] { "Status" } : new[] { "Status", "VoidReason", "VoidedAtUtc" };
             if (!allowed || entry.Properties.Any(p => p.IsModified && !fields.Contains(p.Metadata.Name)))
                 throw new InvalidOperationException("Finalized result content is immutable.");
-            if (entry.Entity.Status == DiagnosticVersionStatus.Superseded)
+            if (entity.Status == DiagnosticVersionStatus.Superseded)
             {
-                var count = await Database.ExecuteSqlInterpolatedAsync($"UPDATE [LabResultVersions] SET [Status] = 2 WHERE [Id] = {entry.Entity.Id} AND [Status] = 1", ct);
+                var count = await Database.ExecuteSqlInterpolatedAsync($"UPDATE [LabResultVersions] SET [Status] = 2 WHERE [Id] = {entity.Id} AND [Status] = 1", ct);
                 if (count != 1) throw new DbUpdateConcurrencyException("LabResult.ConcurrencyConflict");
-                entry.Property(x => x.Status).OriginalValue = DiagnosticVersionStatus.Superseded;
-                entry.Property(x => x.Status).IsModified = false;
+                status.OriginalValue = DiagnosticVersionStatus.Superseded;
+                status.IsModified = false;
             }
         }
-        foreach (var entry in ChangeTracker.Entries<RadiologyRequest>().Where(e => e.State == EntityState.Deleted))
-            if (entry.Entity.Status != DiagnosticRequestStatus.Draft || entry.Entity.Items.Count != 0)
+        foreach (var request in changes.Where(e => e.State == EntityState.Deleted).Select(e => e.Entity).OfType<RadiologyRequest>())
+            if (request.Status != DiagnosticRequestStatus.Draft || request.Items.Count != 0)
                 throw new InvalidOperationException("Issued diagnostic orders cannot be deleted.");
-        foreach (var entry in ChangeTracker.Entries<RadiologyResultVersion>())
+        foreach (var entry in changes.Where(e => e.Entity is RadiologyResultVersion))
         {
             if (entry.State == EntityState.Deleted) throw new InvalidOperationException("Result versions cannot be deleted.");
             if (entry.State != EntityState.Modified) continue;
-            var original = entry.Property(x => x.Status).OriginalValue;
-            var allowed = original == DiagnosticVersionStatus.Finalized && entry.Entity.Status is DiagnosticVersionStatus.Superseded or DiagnosticVersionStatus.Voided;
-            var fields = entry.Entity.Status == DiagnosticVersionStatus.Superseded ? new[] { "Status" } : new[] { "Status", "VoidReason", "VoidedAtUtc" };
+            var entity = (RadiologyResultVersion)entry.Entity;
+            var status = entry.Property(nameof(RadiologyResultVersion.Status));
+            var original = (DiagnosticVersionStatus)status.OriginalValue!;
+            var allowed = original == DiagnosticVersionStatus.Finalized && entity.Status is DiagnosticVersionStatus.Superseded or DiagnosticVersionStatus.Voided;
+            var fields = entity.Status == DiagnosticVersionStatus.Superseded ? new[] { "Status" } : new[] { "Status", "VoidReason", "VoidedAtUtc" };
             if (!allowed || entry.Properties.Any(p => p.IsModified && !fields.Contains(p.Metadata.Name)))
                 throw new InvalidOperationException("Finalized result content is immutable.");
-            if (entry.Entity.Status == DiagnosticVersionStatus.Superseded)
+            if (entity.Status == DiagnosticVersionStatus.Superseded)
             {
-                var count = await Database.ExecuteSqlInterpolatedAsync($"UPDATE [RadiologyResultVersions] SET [Status] = 2 WHERE [Id] = {entry.Entity.Id} AND [Status] = 1", ct);
+                var count = await Database.ExecuteSqlInterpolatedAsync($"UPDATE [RadiologyResultVersions] SET [Status] = 2 WHERE [Id] = {entity.Id} AND [Status] = 1", ct);
                 if (count != 1) throw new DbUpdateConcurrencyException("RadiologyResult.ConcurrencyConflict");
-                entry.Property(x => x.Status).OriginalValue = DiagnosticVersionStatus.Superseded;
-                entry.Property(x => x.Status).IsModified = false;
+                status.OriginalValue = DiagnosticVersionStatus.Superseded;
+                status.IsModified = false;
             }
         }
     }
@@ -379,9 +420,9 @@ public sealed partial class WaslaDbContext(DbContextOptions<WaslaDbContext> opti
             throw new InvalidOperationException("Completed diagnoses must be corrected or voided through an amendment.");
     }
 
-    private void EnsureFinancialHistoryIsAppendOnly()
+    private static void EnsureFinancialHistoryIsAppendOnly(EntityEntry[] changes)
     {
-        foreach (var entry in ChangeTracker.Entries())
+        foreach (var entry in changes)
         {
             if (entry.State is EntityState.Modified or EntityState.Deleted && entry.Entity is
                 PatientHistoricalDocumentVersion or PatientHistoricalDocumentAttachment or PatientHistoricalDocumentHistory or HistoricalDocumentOperation or DependentProfileChange or Wasla.Domain.Media.PrivateMediaReconciliationRun)

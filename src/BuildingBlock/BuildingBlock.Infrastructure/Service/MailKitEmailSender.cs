@@ -11,16 +11,24 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MimeKit;
 using System.Net.Sockets;
+using ISmtpClient = BuildingBlock.Infrastructure.Email.ISmtpClient;
 
 namespace BuildingBlock.Infrastructure.Service
 {
-    internal sealed class MailKitEmailSender : IEmailSender
+    internal sealed class MailKitEmailSender : IEmailSender, IDisposable
     {
         private static readonly Action<ILogger, int, int, Exception?> EmailSent =
             LoggerMessage.Define<int, int>(
                 LogLevel.Information,
                 new EventId(2300, nameof(EmailSent)),
                 "Email sent. RecipientCount={RecipientCount} AttachmentCount={AttachmentCount}");
+
+        private static readonly TimeSpan MaxIdle = TimeSpan.FromSeconds(30);
+        private readonly SemaphoreSlim _sendGate = new(1, 1);
+        private readonly object _sessionLock = new();
+        private ISmtpClient? _client;
+        private long _lastSend;
+        private bool _disposed;
 
         private readonly SmtpOptions _options;
         private readonly ISmtpClientFactory _smtpClientFactory;
@@ -46,24 +54,7 @@ namespace BuildingBlock.Infrastructure.Service
                 ValidateMessage(message);
                 var mime = BuildMimeMessage(message);
 
-                await using var client = _smtpClientFactory.Create();
-                client.Timeout = _options.TimeoutMilliseconds;
-                client.CheckCertificateRevocation = true;
-
-                var secureSocket = _options.UseSsl
-                    ? SecureSocketOptions.SslOnConnect
-                    : _options.RequireStartTls
-                        ? SecureSocketOptions.StartTls
-                        : SecureSocketOptions.StartTlsWhenAvailable;
-
-                await client.ConnectAsync(_options.Host, _options.Port, secureSocket, ct);
-                if (!string.IsNullOrWhiteSpace(_options.UserName))
-                {
-                    await client.AuthenticateAsync(_options.UserName, _options.Password, ct);
-                }
-
-                await client.SendAsync(mime, ct);
-                await client.DisconnectAsync(true, ct);
+                await SendMimeAsync(mime, ct);
 
                 BuildingBlockDiagnostics.RecordEmailSent();
                 if (_logger.IsEnabled(LogLevel.Information))
@@ -113,6 +104,14 @@ namespace BuildingBlock.Infrastructure.Service
                     "SMTP protocol failure occurred.",
                     exception);
             }
+            catch (ServiceNotConnectedException exception)
+            {
+                BuildingBlockDiagnostics.RecordEmailFailure("Connection");
+                throw Failure(
+                    ExternalServiceErrorCodes.Email.ConnectionFailed,
+                    "SMTP connection failed.",
+                    exception);
+            }
             catch (SocketException exception)
             {
                 BuildingBlockDiagnostics.RecordEmailFailure("Connection");
@@ -137,6 +136,84 @@ namespace BuildingBlock.Infrastructure.Service
                 }
             }
         }
+
+        private async Task<ISmtpClient> ConnectAsync(CancellationToken ct)
+        {
+            var client = _smtpClientFactory.Create();
+            try
+            {
+                client.Timeout = _options.TimeoutMilliseconds;
+                client.CheckCertificateRevocation = true;
+                var secureSocket = _options.UseSsl ? SecureSocketOptions.SslOnConnect :
+                    _options.RequireStartTls ? SecureSocketOptions.StartTls : SecureSocketOptions.StartTlsWhenAvailable;
+                await client.ConnectAsync(_options.Host, _options.Port, secureSocket, ct);
+                if (!string.IsNullOrWhiteSpace(_options.UserName))
+                    await client.AuthenticateAsync(_options.UserName, _options.Password, ct);
+                return client;
+            }
+            catch
+            {
+                client.Dispose();
+                throw;
+            }
+        }
+
+        private async Task SendMimeAsync(MimeMessage message, CancellationToken ct)
+        {
+            await _sendGate.WaitAsync(ct);
+            try
+            {
+                var client = await GetClientAsync(ct);
+                await client.SendAsync(message, ct);
+                _lastSend = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+            catch
+            {
+                // A send may have reached the SMTP server. Discard the session and let
+                // the existing outbox handle the outcome instead of sending it again here.
+                CloseClient(disposing: false);
+                throw;
+            }
+            finally { _sendGate.Release(); }
+        }
+
+        private async Task<ISmtpClient> GetClientAsync(CancellationToken ct)
+        {
+            ISmtpClient? expired;
+            lock (_sessionLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_client is { IsConnected: true } &&
+                    System.Diagnostics.Stopwatch.GetElapsedTime(_lastSend) <= MaxIdle)
+                    return _client;
+                expired = _client;
+                _client = null;
+            }
+
+            expired?.Dispose();
+            var connected = await ConnectAsync(ct);
+            lock (_sessionLock)
+            {
+                if (!_disposed) return _client = connected;
+            }
+
+            connected.Dispose();
+            throw new ObjectDisposedException(nameof(MailKitEmailSender));
+        }
+
+        private void CloseClient(bool disposing)
+        {
+            ISmtpClient? client;
+            lock (_sessionLock)
+            {
+                _disposed |= disposing;
+                client = _client;
+                _client = null;
+            }
+            client?.Dispose();
+        }
+
+        public void Dispose() => CloseClient(disposing: true);
 
         private MimeMessage BuildMimeMessage(EmailMessage message)
         {

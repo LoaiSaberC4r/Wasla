@@ -8,6 +8,7 @@ using Wasla.Domain.Archives;
 using Wasla.Domain.Practices;
 using Wasla.Domain.Tickets;
 using Wasla.Domain.Reservations;
+using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Notifications;
 
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
@@ -44,28 +45,52 @@ public sealed class ArchiveOperationalDays(WaslaDbContext db, IDateTimeProvider 
         if (existing == null || revised) db.ArchiveAuditEvents.Add(new(existing == null ? "OperationalDayObserved" : "OperationalDayRevised", "OperationalDay", existing?.Id, practiceId, null, now));
     }
 
-    public async Task ProcessAsync(CancellationToken ct)
+    private async Task ObserveCurrentDaysAsync(DateTime now, CancellationToken ct)
     {
-        var now = DateTime.SpecifyKind(clock.UtcNow, DateTimeKind.Utc);
-        await using (var observationTransaction = await db.Database.BeginTransactionAsync(ct))
+        // The session lock owns the observation cursor. Only one practice-day
+        // lock is held at a time, and its evidence and progress commit together.
+        await using var observation = await NotificationSourceLock.SessionAsync(db, "Wasla:OperationalObservation", ct);
+        const string progressId = "OperationalObservation";
+        var progress = await db.ArchiveProgress.SingleOrDefaultAsync(x => x.Id == progressId, ct);
+        if (progress == null)
         {
-            if (db.Database.IsSqlServer()) await db.Database.ExecuteSqlRawAsync("DECLARE @r int; EXEC @r=sp_getapplock @Resource=N'Wasla:OperationalObservation', @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=1000; IF @r<0 THROW 51000, 'Archive.ObservationBusy',1;",ct);
-            var progress = await db.ArchiveProgress.SingleOrDefaultAsync(x => x.Id == "OperationalObservation", ct);
-            if (progress == null) { progress = new("OperationalObservation"); db.ArchiveProgress.Add(progress); }
-            var query = db.DoctorPracticeConfigurations.AsNoTracking();
-            if (progress.LastId is { } last) query = query.Where(x => x.DoctorPracticeId.CompareTo(last) > 0);
-            var configurations = await query.OrderBy(x => x.DoctorPracticeId).Take(100).ToArrayAsync(ct);
-            foreach (var config in configurations)
+            progress = new(progressId);
+            db.ArchiveProgress.Add(progress);
+        }
+
+        var query = db.DoctorPracticeConfigurations.AsNoTracking();
+        if (progress.LastId is { } last) query = query.Where(x => x.DoctorPracticeId.CompareTo(last) > 0);
+        var configurations = await query.OrderBy(x => x.DoctorPracticeId).Take(100)
+            .Select(x => new { x.DoctorPracticeId, x.TimeZoneId }).ToArrayAsync(ct);
+        if (configurations.Length == 0)
+        {
+            progress.Advance(null, null);
+            await db.SaveChangesAsync(ct);
+        }
+
+        foreach (var config in configurations)
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            if (TimeZoneInfo.TryFindSystemTimeZoneById(config.TimeZoneId, out var zone))
             {
-                progress.Advance(null, config.DoctorPracticeId);
-                if (!TimeZoneInfo.TryFindSystemTimeZoneById(config.TimeZoneId, out var zone)) continue;
                 var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(now, zone));
                 await queueLock.AcquirePracticeDayAsync(config.DoctorPracticeId, today, ct);
                 await ObserveAsync(db, config.DoctorPracticeId, today, now, ct);
             }
-            if (configurations.Length == 0) progress.Advance(null, null);
-            await db.SaveChangesAsync(ct); await observationTransaction.CommitAsync(ct); db.ChangeTracker.Clear();
+
+            progress.Advance(null, config.DoctorPracticeId);
+            await db.SaveChangesAsync(ct);
+            await transaction.CommitAsync(ct);
+            foreach (var entry in db.ChangeTracker.Entries().Where(entry => entry.Entity != progress).ToArray())
+                entry.State = EntityState.Detached;
         }
+        db.Entry(progress).State = EntityState.Detached;
+    }
+
+    public async Task ProcessAsync(CancellationToken ct)
+    {
+        var now = DateTime.SpecifyKind(clock.UtcNow, DateTimeKind.Utc);
+        await ObserveCurrentDaysAsync(now, ct);
         var legacyProgress = await db.ArchiveProgress.SingleOrDefaultAsync(x => x.Id == "LegacyClosure", ct);
         if (legacyProgress == null) { legacyProgress = new("LegacyClosure"); db.ArchiveProgress.Add(legacyProgress); await db.SaveChangesAsync(ct); }
         var legacyDate = legacyProgress.LastDate; var legacyId = legacyProgress.LastId;
@@ -103,8 +128,12 @@ public sealed class ArchiveOperationalDays(WaslaDbContext db, IDateTimeProvider 
             foreach (var ticket in tickets) ticket.CancelForOperationalDay(now);
             var reservations = await db.Reservations.Include(x => x.History).Where(x => x.DoctorPracticeId == day.DoctorPracticeId && x.BusinessDate == day.BusinessDate && x.Status == ReservationStatus.Active)
                 .OrderBy(x => x.Id).Take(100).ToArrayAsync(ct);
-            foreach (var reservation in reservations)
-                if (reservation.Expire(now).IsSuccess) await QueueExpiryAsync(reservation, ct);
+            var invalidations = reservations.Where(reservation => reservation.Expire(now).IsSuccess)
+                .Select(reservation => new QueueReservationProjectionInvalidation(
+                    $"reservation-expired:{reservation.Id:N}:{reservation.History.Last().Id:N}",
+                    reservation.DoctorPracticeId, reservation.DoctorId, RefreshAvailability: true, RefreshPopularity: true, BusinessDate: reservation.BusinessDate))
+                .ToArray();
+            await projectionOutbox.QueueManyAsync(invalidations, ct);
             var noShows = await db.Tickets.Where(x => x.DoctorPracticeId == day.DoctorPracticeId && x.BusinessDate == day.BusinessDate && x.Status == TicketStatus.NoShow && x.IsOperationallyOpen)
                 .OrderBy(x => x.Id).Take(100).ToArrayAsync(ct);
             foreach (var noShow in noShows)
@@ -116,7 +145,4 @@ public sealed class ArchiveOperationalDays(WaslaDbContext db, IDateTimeProvider 
             db.ChangeTracker.Clear();
         }
     }
-    private Task QueueExpiryAsync(Reservation reservation, CancellationToken ct) => projectionOutbox.QueueAsync(new QueueReservationProjectionInvalidation(
-        $"reservation-expired:{reservation.Id:N}:{reservation.History.Last().Id:N}", reservation.DoctorPracticeId, reservation.DoctorId, RefreshAvailability:true,RefreshPopularity:true), ct);
-
 }

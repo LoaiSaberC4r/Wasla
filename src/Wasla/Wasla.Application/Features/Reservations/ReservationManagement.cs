@@ -647,7 +647,7 @@ internal static class ReservationProjectionInvalidations
             reservation.DoctorPracticeId,
             reservation.DoctorId,
             refreshAvailability,
-            RefreshPopularity: true), cancellationToken);
+            RefreshPopularity: true, BusinessDate: reservation.BusinessDate), cancellationToken);
 }
 
 internal enum ReservationOperationScope
@@ -1264,7 +1264,7 @@ internal sealed partial class ReservationApplicationService(
         var accessible = await ResolveAccessiblePatientsAsync(
             PermissionNames.ReservationsViewOwn,
             PermissionNames.ReservationsViewDependents,
-            cancellationToken);
+            cancellationToken, request.PatientId);
         if (accessible.IsFailure)
         {
             return Result<ReservationPagedResponse>.Fail(accessible.Errors);
@@ -1290,8 +1290,8 @@ internal sealed partial class ReservationApplicationService(
             scheduledBeforeUtc = clock.UtcNow;
         }
 
-        var historyAccess = currentUser.UserId is { } historyActor ? await dataStore.GetAccessSnapshotAsync(historyActor, cancellationToken) : null;
-        var includeArchived = scheduledBeforeUtc != null && historyAccess?.Permissions.Contains(Phase18PartTwoPermissionNames.ReservationsOwn) == true;
+        var includeArchived = scheduledBeforeUtc != null && currentUser.UserId is { } historyActor &&
+            (await dataStore.GetAccessSnapshotAsync(historyActor, cancellationToken))?.Permissions.Contains(Phase18PartTwoPermissionNames.ReservationsOwn) == true;
         var records = await dataStore.ListReservationViewsAsync(
             patientIds,
             null,
@@ -2273,7 +2273,8 @@ internal sealed partial class ReservationApplicationService(
     private async Task<Result<IReadOnlyList<BookablePatientResponse>>> ResolveAccessiblePatientsAsync(
         string ownPermission,
         string dependentPermission,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? requestedPatientId = null)
     {
         if (!currentUser.IsAuthenticated || currentUser.UserId is not { } actorId)
         {
@@ -2295,7 +2296,7 @@ internal sealed partial class ReservationApplicationService(
         {
             new(patient.Id, patient.NameAr, patient.NameEn, patient.DateOfBirth, patient.Gender, true, null)
         };
-        if (!snapshot.Permissions.Contains(dependentPermission, StringComparer.OrdinalIgnoreCase))
+        if (requestedPatientId == patient.Id || !snapshot.Permissions.Contains(dependentPermission, StringComparer.OrdinalIgnoreCase))
         {
             return Result<IReadOnlyList<BookablePatientResponse>>.Ok(result);
         }
@@ -2307,9 +2308,16 @@ internal sealed partial class ReservationApplicationService(
         }
 
         var members = await dataStore.ListActiveFamilyMembersAsync(actorMember.FamilyId, cancellationToken);
-        foreach (var member in members.Where(item => item.Member.PatientId != patient.Id))
+        var dependentsToCheck = members.Where(item => item.Member.PatientId != patient.Id &&
+            (!requestedPatientId.HasValue || item.Member.PatientId == requestedPatientId)).ToArray();
+        if (dependentsToCheck.Length == 0)
+            return Result<IReadOnlyList<BookablePatientResponse>>.Ok(result);
+        var authority = await dependents.SnapshotAsync(dependentsToCheck.Select(item => item.Patient.Id).ToArray(), cancellationToken);
+        foreach (var member in dependentsToCheck)
         {
-            if ((await dependents.AuthorizeAsync(member.Patient.Id, dependentPermission, cancellationToken)).IsSuccess)
+            if (authority.Allows(member.Patient.Id, dependentPermission) &&
+                authority.Scopes[member.Patient.Id].AdultPatientId == patient.Id &&
+                authority.Scopes[member.Patient.Id].FamilyId == actorMember.FamilyId)
             {
                 result.Add(new BookablePatientResponse(
                     member.Patient.Id,
@@ -2792,7 +2800,8 @@ internal sealed partial class ReservationApplicationService(
             reservation.DoctorPracticeId,
             reservation.DoctorId,
             RefreshAvailability: true,
-            RefreshPopularity: true), cancellationToken);
+            RefreshPopularity: true, BusinessDate: reservation.BusinessDate,
+            PreviousBusinessDate: reservation.History.Last().OldBusinessDate), cancellationToken);
 
     private static string Fingerprint(params object?[] values)
     {

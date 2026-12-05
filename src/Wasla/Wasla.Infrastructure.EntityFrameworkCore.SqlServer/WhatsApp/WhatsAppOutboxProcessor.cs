@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using System.Data;
 using System.Diagnostics;
 using BuildingBlock.Application.Time;
@@ -12,7 +13,8 @@ using Wasla.Infrastructure.WhatsApp;
 namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.WhatsApp;
 
 public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppDeliveryGuard guard, WhatsAppConfiguration configuration,
-    IWhatsAppSender sender, IDateTimeProvider clock, ILogger<WhatsAppOutboxProcessor> logger, IWhatsAppReadinessProbe readinessProbe)
+    IWhatsAppSender sender, IDateTimeProvider clock, ILogger<WhatsAppOutboxProcessor> logger, IWhatsAppReadinessProbe readinessProbe,
+    IServiceScopeFactory? scopeFactory = null)
 {
     public async Task<int> ProcessBatchAsync(CancellationToken ct = default)
     {
@@ -21,6 +23,22 @@ public sealed partial class WhatsAppOutboxProcessor(WaslaDbContext db, WhatsAppD
         var now = clock.UtcNow;
         var ids = await Available(now).OrderBy(m => m.NextAttemptAtUtc).ThenBy(m => m.Id)
             .Select(m => m.Id).Take(options.Outbox.BatchSize).ToArrayAsync(ct);
+        var workers = Math.Min(options.Outbox.MaximumConcurrentDeliveries, ids.Length);
+        if (workers > 1 && scopeFactory is not null)
+        {
+            var counts = await Task.WhenAll(Enumerable.Range(0, workers).Select(async index =>
+            {
+                await using var scope = scopeFactory.CreateAsyncScope();
+                var processor = scope.ServiceProvider.GetRequiredService<WhatsAppOutboxProcessor>();
+                return await processor.ProcessCandidatesAsync(ids.Where((_, position) => position % workers == index), options, ct);
+            }));
+            return counts.Sum();
+        }
+        return await ProcessCandidatesAsync(ids, options, ct);
+    }
+
+    private async Task<int> ProcessCandidatesAsync(IEnumerable<Guid> ids, WhatsAppOptions options, CancellationToken ct)
+    {
         var handled = 0;
         foreach (var id in ids)
         {

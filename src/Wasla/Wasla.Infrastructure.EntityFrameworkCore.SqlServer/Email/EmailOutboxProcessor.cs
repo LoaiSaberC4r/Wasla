@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Options;
 using Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 using BuildingBlock.Application.Email;
@@ -16,7 +17,8 @@ public sealed partial class EmailOutboxProcessor(
     IOptions<EmailOutboxOptions> options,
     ILogger<EmailOutboxProcessor> logger,
     Notifications.NotificationEmailGuard? notificationGuard = null,
-    SubscriptionEmailGuard? subscriptionGuard = null)
+    SubscriptionEmailGuard? subscriptionGuard = null,
+    IServiceScopeFactory? scopeFactory = null)
 {
     private readonly EmailOutboxOptions _options = options.Value;
 
@@ -32,7 +34,7 @@ public sealed partial class EmailOutboxProcessor(
                 message.Status == EmailOutboxStatus.Processing &&
                 message.NextAttemptOnUtc != null &&
                 message.NextAttemptOnUtc <= nowUtc)
-            .OrderBy(message => message.CreatedOnUtc)
+            .OrderBy(message => message.CreatedOnUtc).ThenBy(message => message.Id)
             .Select(message => message.Id)
             .Take(_options.BatchSize)
             .ToListAsync(cancellationToken);
@@ -42,6 +44,32 @@ public sealed partial class EmailOutboxProcessor(
             return 0;
         }
 
+        var workers = Math.Min(_options.MaximumConcurrentDeliveries, candidateIds.Count);
+        if (workers > 1 && scopeFactory is not null)
+        {
+            var counts = await Task.WhenAll(Enumerable.Range(0, workers).Select(async index =>
+            {
+                await using var scope = scopeFactory.CreateAsyncScope();
+                var processor = scope.ServiceProvider.GetRequiredService<EmailOutboxProcessor>();
+                var candidates = candidateIds.Where((_, position) => position % workers == index);
+                return await processor.ProcessCandidatesAsync(candidates, claimSize: 1, cancellationToken);
+            }));
+            return counts.Sum();
+        }
+
+        return await ProcessCandidatesAsync(candidateIds, candidateIds.Count, cancellationToken);
+    }
+
+    private async Task<int> ProcessCandidatesAsync(IEnumerable<Guid> candidates, int claimSize, CancellationToken ct)
+    {
+        var sent = 0;
+        foreach (var ids in candidates.Chunk(claimSize))
+            sent += await ProcessClaimAsync(ids, ct);
+        return sent;
+    }
+
+    private async Task<int> ProcessClaimAsync(Guid[] candidateIds, CancellationToken cancellationToken)
+    {
         var claimedOnUtc = RequireUtc(clock.UtcNow);
         var leaseUntilUtc = claimedOnUtc.AddSeconds(_options.ClaimLeaseSeconds);
         var processingToken = Guid.NewGuid();

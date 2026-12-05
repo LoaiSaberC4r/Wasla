@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore;
 using Wasla.Domain.Families;
 
@@ -5,9 +6,9 @@ namespace Wasla.Infrastructure.EntityFrameworkCore.SqlServer.Persistence;
 
 public sealed partial class WaslaDbContext
 {
-    private async Task PrepareFamilyMedicalAsync(CancellationToken ct)
+    private async Task PrepareFamilyMedicalAsync(EntityEntry[] tracked, EntityEntry[] changes, CancellationToken ct)
     {
-        foreach (var e in ChangeTracker.Entries().Where(e => e.State is EntityState.Modified or EntityState.Deleted))
+        foreach (var e in changes.Where(e => e.State is EntityState.Modified or EntityState.Deleted))
         {
             if (e.Entity is FamilyJoinInvitation && (e.State == EntityState.Deleted || e.Property("ConsumedAtUtc").OriginalValue is not null || e.Property("RevokedAtUtc").OriginalValue is not null ||
                 e.Properties.Any(p => p.IsModified && p.Metadata.Name is not ("ConsumedAtUtc" or "RedeemedByUserId" or "RedemptionKey" or "RedemptionFingerprint" or "RelationshipRequestId" or "GovernanceCaseId" or "RevokedAtUtc" or "RevocationKey"))))
@@ -31,7 +32,7 @@ public sealed partial class WaslaDbContext
                 throw new InvalidOperationException("Private child intake is retained and immutable.");
             if (e.Entity is ChildOnboardingRequest intake && e.Properties.Any(p => p.IsModified && p.Metadata.Name is "NameAr" or "NameEn" or "DateOfBirth" or "Gender" or "PhoneNumber" or "ContactNameAr" or "ContactPhone" or "IntentHash") &&
                 !(e.Property("Status").OriginalValue is ChildOnboardingStatus.ModificationRequested && intake.Status == ChildOnboardingStatus.PendingReview &&
-                    e.Property("Revision").OriginalValue is int previous && intake.Revision == previous + 1 && ChangeTracker.Entries<ChildOnboardingRevision>().Any(v => v.Entity.RequestId == intake.Id && v.Entity.Revision == previous)))
+                    e.Property("Revision").OriginalValue is int previous && intake.Revision == previous + 1 && tracked.Select(v => v.Entity).OfType<ChildOnboardingRevision>().Any(v => v.RequestId == intake.Id && v.Revision == previous)))
                 throw new InvalidOperationException("Intake corrections require a retained revision and requested resubmission.");
             if (e.Entity is VerifiedParentChildRelationship && (e.State == EntityState.Deleted ||
                 e.Properties.Any(p => p.IsModified && p.Metadata.Name is not ("Status" or "RevokedAtUtc"))))
@@ -46,14 +47,14 @@ public sealed partial class WaslaDbContext
                     throw new InvalidOperationException("Family medical relationship scope is immutable.");
             }
         }
-        var added = ChangeTracker.Entries<FamilyMember>().Where(e => e.State == EntityState.Added).Select(e => e.Entity).ToArray();
+        var added = changes.Where(e => e.State == EntityState.Added).Select(e => e.Entity).OfType<FamilyMember>().ToArray();
         if (added.Length == 0) return;
         var ids = added.Select(m => m.FamilyId).Distinct().ToArray();
         var members = (await FamilyMembers.AsNoTracking().Where(m => ids.Contains(m.FamilyId) && m.IsActive).ToArrayAsync(ct))
             .Concat(added).DistinctBy(m => m.Id).ToArray();
         var existing = await Set<FamilyMedicalEligibilityReview>().AsNoTracking().Where(r => ids.Contains(r.FamilyId)).Select(r => new { r.FamilyId, r.AdultPatientId, r.ChildPatientId }).ToArrayAsync(ct);
         var known = existing.Select(r => (r.FamilyId, r.AdultPatientId, r.ChildPatientId)).ToHashSet();
-        foreach (var r in ChangeTracker.Entries<FamilyMedicalEligibilityReview>().Select(e => e.Entity)) known.Add((r.FamilyId, r.AdultPatientId, r.ChildPatientId));
+        foreach (var r in tracked.Select(e => e.Entity).OfType<FamilyMedicalEligibilityReview>()) known.Add((r.FamilyId, r.AdultPatientId, r.ChildPatientId));
         foreach (var adult in members.Where(m => m.IsActive && m.Role is FamilyMemberRole.Guardian or FamilyMemberRole.LegalGuardian))
         foreach (var child in members.Where(m => m.FamilyId == adult.FamilyId && m.Role == FamilyMemberRole.Child))
         {

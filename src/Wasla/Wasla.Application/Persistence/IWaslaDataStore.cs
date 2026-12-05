@@ -247,6 +247,8 @@ public interface IWaslaDataStore
     Task<DoctorPractice?> FindDoctorPracticeLocationAsync(Guid doctorId, CancellationToken cancellationToken);
     Task<DoctorPracticeLocationViewRecord?> GetDoctorPracticeLocationAsync(Guid doctorId, CancellationToken cancellationToken);
     Task<IReadOnlyList<DoctorPracticeViewRecord>> ListDoctorPracticesAsync(Guid doctorId, CancellationToken cancellationToken);
+    Task<IReadOnlyDictionary<Guid, DoctorPractice>> ReadDoctorPracticesAsync(IReadOnlyCollection<Guid> practiceIds,
+        CancellationToken cancellationToken);
     Task<DoctorPractice?> FindDoctorPracticeAsync(Guid practiceId, CancellationToken cancellationToken);
     Task<DoctorPracticeViewRecord?> GetDoctorPracticeAsync(Guid practiceId, CancellationToken cancellationToken);
     Task<DoctorPracticeConfiguration?> FindDoctorPracticeConfigurationAsync(
@@ -255,9 +257,13 @@ public interface IWaslaDataStore
     Task<DoctorPracticeBranding?> FindDoctorPracticeBrandingAsync(
         Guid practiceId,
         CancellationToken cancellationToken);
+    Task<IReadOnlySet<Guid>> ReadPracticeLogoIdsAsync(IReadOnlyCollection<Guid> practiceIds, CancellationToken cancellationToken);
     Task<IReadOnlyList<DoctorPracticeSchedulePeriod>> ListDoctorPracticeSchedulePeriodsAsync(
         Guid practiceId,
         CancellationToken cancellationToken);
+
+    Task<(IReadOnlyList<DoctorPracticeSchedulePeriod> Periods, IReadOnlyList<DoctorPracticeScheduleException> Exceptions)>
+        ListDoctorSchedulesForDateAsync(Guid doctorId, DateOnly businessDate, CancellationToken cancellationToken);
     Task<DoctorPracticeSchedulePeriod?> FindDoctorPracticeSchedulePeriodAsync(
         Guid periodId,
         CancellationToken cancellationToken);
@@ -306,6 +312,8 @@ public interface IWaslaDataStore
     Task<IReadOnlyList<ReceptionPracticeAssignment>> ListReceptionAssignmentsAsync(
         Guid receptionId,
         CancellationToken cancellationToken);
+    Task<ILookup<Guid, ReceptionPracticeAssignment>> ListReceptionAssignmentsAsync(
+        IReadOnlyCollection<Guid> receptionIds, CancellationToken cancellationToken);
     Task<ReceptionPracticeAssignment?> FindReceptionAssignmentAsync(
         Guid assignmentId,
         CancellationToken cancellationToken);
@@ -316,6 +324,8 @@ public interface IWaslaDataStore
     Task<IReadOnlyList<ReceptionPracticeAssignmentPermission>> ListReceptionAssignmentPermissionsAsync(
         Guid assignmentId,
         CancellationToken cancellationToken);
+    Task<ILookup<Guid, Permission>> ReadReceptionAssignmentPermissionsAsync(
+        IReadOnlyCollection<Guid> assignmentIds, CancellationToken cancellationToken);
     Task ReplaceReceptionAssignmentPermissionsAsync(
         Guid assignmentId,
         IReadOnlyCollection<ReceptionPracticeAssignmentPermission> replacements,
